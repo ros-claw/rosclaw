@@ -45,7 +45,7 @@ from rosclaw.memory.repository import complete_rows
 from .envelope import ApplicabilityEnvelope, EnvelopeType
 from .features import compute_window
 from .persistence import ApplicabilityStore
-from .session_samples import extract_samples, load_session_events, session_scope
+from .session_samples import extract_samples, read_hand_session
 
 BUILDER_TAG = "session_envelope_backfill.v2"
 
@@ -296,9 +296,8 @@ def build_session_envelopes(
     ``store`` is a knowledge-store client (the same backend the memories
     live in).  Returns a JSON-able summary; idempotent per session.
     """
-    events = load_session_events(session_dir)
     try:
-        scope = session_scope(events, hand)
+        scope, events = read_hand_session(session_dir, hand)
     except ValueError as exc:
         return {"ok": False, "reason": str(exc), "session_dir": str(session_dir)}
     samples = extract_samples(events, hand=hand)

@@ -25,10 +25,15 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.memory.gate import MemoryWriteGate
-from rosclaw.memory.models import MemoryItem, MemoryType
+from rosclaw.memory.models import MemoryItem, MemoryStatus, MemoryType
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.types import recording_time
-from rosclaw.practice.storage.events import iter_recording_events
+from rosclaw.practice.storage.events import (
+    RECORDING_FIELDS,
+    RecordingIdentityError,
+    read_session,
+    recording_identity,
+)
 
 logger = logging.getLogger("rosclaw.memory.v2.distill")
 
@@ -44,6 +49,12 @@ class SessionContext:
     body_id: str | None = None
     task_id: str | None = None
     skill_id: str | None = None
+    manifest_hash: str = ""
+    tenant_id: str | None = None
+    project_id: str | None = None
+    site_id: str | None = None
+    policy_id: str | None = None
+    fact_verify: dict[str, Any] | None = None
 
 
 @dataclass
@@ -66,22 +77,11 @@ class DistillResult:
 
 
 def load_session_events(session_dir: str | Path) -> tuple[SessionContext, list[dict[str, Any]]]:
-    """Load events.jsonl and derive the session context from the first event."""
-    events_path = Path(session_dir) / "raw" / "events.jsonl"
-    events = list(iter_recording_events(events_path))
-    if not events:
-        raise ValueError(f"no events found in {events_path}")
-    first = events[0]
-    context = SessionContext(
-        practice_id=first.get("practice_id", "unknown"),
-        session_id=first.get("session_id"),
-        episode_id=first.get("episode_id"),
-        robot_id=first.get("robot_id", "unknown"),
-        body_id=first.get("body_id"),
-        task_id=first.get("task_id"),
-        skill_id=first.get("skill_id"),
-    )
-    return context, events
+    """Bind each candidate to the recording, including sparse legacy event headers."""
+    identity, events = read_session(session_dir)
+    if not identity["practice_id"] or not identity["robot_id"]:
+        raise RecordingIdentityError("missing practice_id or robot_id in recording")
+    return SessionContext(**identity), events
 
 
 def _event_time(event: dict[str, Any]) -> float:
@@ -392,6 +392,10 @@ def build_candidates(context: SessionContext, events: list[dict[str, Any]]) -> l
     """
     from rosclaw.memory.adapters import adapter_for
 
+    identity = recording_identity(vars(context), events)
+    for key, value in identity.items():
+        if value != getattr(context, key):
+            raise RecordingIdentityError(f"missing {key} in session context")
     adapter = adapter_for(context, events)
     episode_items = extract_episode_memory(context, events)
     if adapter is not None:
@@ -414,6 +418,15 @@ def build_candidates(context: SessionContext, events: list[dict[str, Any]]) -> l
     candidates.extend(body)
     candidates.extend(extract_intervention_memories(context, events))
     candidates.extend(extract_skill_memories(context, events))
+    for candidate in candidates:
+        for key in RECORDING_FIELDS:
+            # A gesture-specific memory may name a subskill within this task.
+            if key == "skill_id" and candidate.skill_id:
+                continue
+            if getattr(candidate, key) not in (None, identity[key]):
+                raise RecordingIdentityError(f"candidate {key} conflicts with recording")
+            setattr(candidate, key, identity[key])
+        candidate.content_hash = candidate.compute_content_hash()
     return candidates
 
 
@@ -442,6 +455,8 @@ def write_candidates(
     repository: MemoryRepository,
 ) -> DistillResult:
     """Apply the same evidence, gate and persistence rules for CLI and background runs."""
+    if any(c.practice_id not in (None, practice_id) for c in candidates):
+        raise RecordingIdentityError("candidate practice_id does not match the write batch")
     result = DistillResult(practice_id=practice_id, candidates=len(candidates))
     for candidate in candidates:
         if not candidate.evidence_refs and not candidate.artifact_refs:
@@ -459,6 +474,10 @@ def write_candidates(
         )
         memory_id = repository.apply_decision(candidate, decision)
         if memory_id is None:
+            # Replaying after a lineage failure must repair links even when
+            # the memory and its evidence were already committed.
+            if decision.target_memory_id:
+                result.decisions[-1]["memory_id"] = decision.target_memory_id
             result.ignored += 1
             continue
         result.decisions[-1]["memory_id"] = memory_id
@@ -473,6 +492,45 @@ def write_candidates(
     return result
 
 
+_SAFETY_CRITICAL = ("collision", "overcurrent", "overtemperature", "estop", "e-stop", "emergency")
+
+
+def verify_candidates(
+    session_dir: str | Path,
+    context: SessionContext,
+    candidates: list[MemoryItem],
+    notice: dict[str, Any] | None = None,
+) -> None:
+    """A later notification or recovery must never upgrade failed evidence."""
+    from rosclaw.practice.verifier import PracticeVerifier
+
+    directory = Path(session_dir)
+    passed = warned = False
+    if directory.parent.name == "sessions":
+        if directory.name != context.practice_id:
+            raise RecordingIdentityError("session_dir does not match practice_id")
+        report = PracticeVerifier(directory.parent.parent).verify(context.practice_id)
+        passed = report.passed
+        warned = any(issue.level == "warning" for issue in report.issues)
+    for source in (context.fact_verify, notice):
+        if source is None:
+            continue
+        if not isinstance(source, dict) or source.get("passed") is not True or source.get("errors"):
+            passed = False
+        elif source.get("warnings"):
+            warned = True
+    for candidate in candidates:
+        if passed:
+            if warned:
+                candidate.quality_score = round(candidate.quality_score * 0.7, 4)
+        elif any(
+            term in f"{candidate.title} {candidate.document}".lower() for term in _SAFETY_CRITICAL
+        ):
+            candidate.metadata = {**candidate.metadata, "evidence_quality": "degraded"}
+        else:
+            candidate.status = MemoryStatus.QUARANTINED.value
+
+
 def distill_session_dir(
     session_dir: str | Path,
     *,
@@ -481,7 +539,9 @@ def distill_session_dir(
 ) -> DistillResult:
     """Load a practice session directory and distill it."""
     context, events = load_session_events(session_dir)
-    return distill_events(context, events, gate=gate, repository=repository)
+    candidates = build_candidates(context, events)
+    verify_candidates(session_dir, context, candidates)
+    return write_candidates(context.practice_id, candidates, gate=gate, repository=repository)
 
 
 def iter_session_dirs(data_root: str | Path) -> Iterable[Path]:

@@ -18,6 +18,7 @@ from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 from rosclaw.practice.config import PracticeConfig, SourceConfig
 from rosclaw.practice.coordinator import PracticeCoordinator
+from rosclaw.practice.storage.events import manifest_digest, read_session
 from rosclaw.storage.reconciler import DataReconciler
 
 
@@ -53,9 +54,9 @@ def _reconciler(store, data_root, **kw):
 
 def test_catalog_has_reconcile_columns(tmp_path):
     summary = _make_session(tmp_path)
-    rows = DataReconciler(
-        structured_store=_store(), data_root=tmp_path
-    )._catalog_rows(summary.practice_id)
+    rows = DataReconciler(structured_store=_store(), data_root=tmp_path)._catalog_rows(
+        summary.practice_id
+    )
     assert rows, "practice row missing"
     for col in (
         "fact_ingested",
@@ -142,13 +143,14 @@ def test_case2_structured_down_marks_and_recovers(tmp_path):
     # fake a stored memory
     repo = MemoryRepository(dead)
     svc = MemoryDistillationService(None, repo, MemoryWriteGate(repo))
+    directory = tmp_path / "sessions" / summary.practice_id
+    identity, _ = read_session(directory)
     svc._work(
         {
-            "practice_id": summary.practice_id,
-            "session_id": "sess_1",
-            "episode_id": "ep_1",
-            "session_dir": str(tmp_path / "sessions" / summary.practice_id),
-            "manifest_hash": "",
+            **identity,
+            "session_dir": str(directory),
+            "manifest_hash": manifest_digest(directory),
+            "fact_verify": summary.fact_verify,
         }
     )
     assert inner.count("memory_items", {}) == 0, "no fake memory stored while down"
@@ -157,6 +159,7 @@ def test_case2_structured_down_marks_and_recovers(tmp_path):
     )[0]
     assert row["reconcile_required"] == 1
     assert row["memory_distilled"] == 0
+    assert "structured store down" in row["memory_distill_error"]
 
     # store recovers: reconcile catches everything up
     dead.alive = True
@@ -303,7 +306,7 @@ def test_cmd_data_reconcile_json(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("rosclaw.storage.cli._create_client", lambda cfg: store)
     rc = cmd_data_reconcile(args)
     out = capsys.readouterr().out
-    report = json.loads(out[out.index("{"):])
+    report = json.loads(out[out.index("{") :])
     assert rc == 0
     assert report["memory"]["processed"] is True
     assert report["memory"]["steps"]["memory_distill"]["status"] == "completed"
@@ -340,3 +343,31 @@ def test_single_recording_recovery_fails_closed_on_incomplete_checkpoint(
     assert store.count("episodes") == 1
     args.practice = "absent"
     assert cmd_data_reconcile(args) == 1
+
+
+def test_restored_database_must_recover_distillation_despite_local_checkpoint(tmp_path):
+    from rosclaw.storage.lineage import LineageRepository
+
+    pid = _make_session(tmp_path).practice_id
+    first = _reconciler(_store(), tmp_path)
+    assert not first.reconcile_practice(pid)["reconcile_required_after"]
+    restored = _store()
+    rec = _reconciler(restored, tmp_path, lineage=LineageRepository(restored))
+    result = rec.reconcile_practice(pid)
+    assert restored.count("memory_items", {"practice_id": pid, "status": "active"}) == 1
+    assert result["steps"]["memory_distill"]["status"] == "completed"
+    assert not result["reconcile_required_after"]
+    assert rec.reconcile_practice(pid)["steps"]["memory_distill"] == "already_done"
+
+
+def test_foreign_ledger_cannot_confirm_local_checkpoint(tmp_path):
+    pid = _make_session(tmp_path).practice_id
+    db = _store()
+    rec = _reconciler(db, tmp_path)
+    rec.reconcile_practice(pid)
+    (run,) = db.query("memory_distillation_runs")
+    db.update("memory_distillation_runs", run["id"], {"episode_id": "unrelated"})
+    result = rec.reconcile_practice(pid)
+    assert result["reconcile_required_after"]
+    assert result["steps"]["memory_distill"]["status"] == "failed"
+    assert db.query("memory_distillation_runs")[0]["episode_id"] == "unrelated"

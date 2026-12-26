@@ -23,6 +23,7 @@ from rosclaw.practice.ids import generate_episode_id, generate_session_id
 from rosclaw.practice.schemas import PracticeEventEnvelope, utc_from_ns
 from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor
 from rosclaw.practice.storage.catalog import PracticeCatalog
+from rosclaw.practice.storage.events import manifest_digest
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
 from rosclaw.practice.writers.jsonl_writer import JsonlWriter
 from rosclaw.runtime.bus import RuntimeBus
@@ -637,6 +638,10 @@ class PracticeCoordinator(LifecycleMixin):
         if self._session is not None:
             if event.session_id is None:
                 event.session_id = self._session.session_id
+            if event.task_id is None:
+                event.task_id = self._session.task_id or self._session.task_name
+            if event.skill_id is None:
+                event.skill_id = self._session.skill_id
             if event.episode_id is None:
                 event.episode_id = self._session.episode_id
             if event.trace_id is None:
@@ -776,8 +781,6 @@ class PracticeCoordinator(LifecycleMixin):
         """PR-DF-16B (phase-II §5.4-5.5): the finished event carries everything
         the learning chain needs — published only after events/episode/manifest/
         artifact records are all final."""
-        import hashlib as _hashlib
-
         session = self._session
         if session is None:
             return {
@@ -788,26 +791,22 @@ class PracticeCoordinator(LifecycleMixin):
                 "duration_ms": duration_ms,
                 "event_count": self._event_count,
             }
-        session_dir = str(self.layout.session_dir(session.practice_id))
-        manifest_hash = None
-        manifest_path = self.layout.session_dir(session.practice_id) / "manifest.yaml"
-        if manifest_path.exists():
-            manifest_hash = _hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        directory = self.layout.session_dir(session.practice_id)
         return {
             "practice_id": session.practice_id,
             "session_id": session.session_id,
             "episode_id": session.episode_id,
-            "robot_id": self.config.robot_id,
+            "robot_id": session.robot_id,
             "body_id": session.metadata.get("body_id"),
-            "task_id": self.config.task_id or self.config.task_name,
+            "task_id": session.task_id or session.task_name,
             "skill_id": session.skill_id,
-            "session_dir": session_dir,
+            "session_dir": str(directory),
             "outcome": outcome,
             "reward": reward,
             "duration_ms": duration_ms,
             "event_count": self._event_count,
             "fact_verify": getattr(self._summary, "fact_verify", None),
-            "manifest_hash": manifest_hash,
+            "manifest_hash": manifest_digest(directory) or None,
         }
 
     def _verify_session_facts(self) -> Any:

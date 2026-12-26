@@ -527,3 +527,26 @@ def test_round_from_other_hand_is_not_used_as_same_body_telemetry(tmp_path):
     path.write_text("".join(json.dumps(ev) + "\n" for ev in events))
     assert not build_session_envelopes(session, store)["ok"]
     assert store.count("memory_applicability") == 0
+
+
+def test_backfill_and_distill_share_same_manifest_identity(tmp_path):
+    import yaml
+
+    from rosclaw.memory.distill import load_session_events
+
+    session = _write_session(tmp_path, "p", temp_start=40, temp_end=42)
+    store = InMemoryKnowledgeStore()
+    _seed_memory(store, "p")
+    path = session / "manifest.yaml"
+    path.write_text(yaml.safe_dump({"practice_id": "p", "task": {"task_id": "other"}}))
+    with pytest.raises(ValueError, match="task_id"):
+        load_session_events(session)
+    assert not build_session_envelopes(session, store)["ok"]
+    assert not store.count("memory_applicability")
+    raw = session / "raw" / "events.jsonl"
+    events = list(map(json.loads, raw.read_text().splitlines()))
+    events[0].pop("task_id")
+    raw.write_text("".join(json.dumps(e) + "\n" for e in events))
+    path.write_text(yaml.safe_dump({"practice_id": "p", "task": {"task_id": "rh56_rps"}}))
+    assert load_session_events(session)[0].task_id == "rh56_rps"
+    assert build_session_envelopes(session, store)["envelopes_created"] == 1

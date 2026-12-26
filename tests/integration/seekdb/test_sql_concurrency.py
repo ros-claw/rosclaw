@@ -1810,3 +1810,105 @@ def test_large_evidence_read_reuses_transaction_but_count_observes_commits(store
             assert len(MemoryRepository(store).evidence_for("bulk")) == 1001
         assert store.count("memory_evidence") == 1000
     assert store.count("memory_evidence") == 1001
+
+
+def test_distillation_ledger_uses_exact_capture_and_recording_identities(store):
+    table = "memory_distillation_runs"
+    row = {
+        "id": "Practice:abc",
+        "practice_id": "Practice",
+        "session_id": "Session",
+        "episode_id": "Episode",
+        "source_manifest_hash": "abc",
+        "status": "completed",
+    }
+    store.insert(table, row)
+    for field, value in row.items():
+        assert store.query(table, {field: value})
+        assert not store.query(table, {field: value.swapcase()}), field
+
+
+def test_collating_ledger_key_cannot_overwrite_prior_capture(store):
+    from rosclaw.memory.distillation_service import MemoryDistillationService
+    from rosclaw.memory.gate import MemoryWriteGate
+    from rosclaw.memory.repository import MemoryRepository
+
+    repo = MemoryRepository(store)
+    svc = MemoryDistillationService(None, repo, MemoryWriteGate(repo))
+    svc._ledger_write("P:abc", {"practice_id": "P", "status": "completed"})
+    # Existing SeekDB installations may use a case-insensitive primary key.
+    try:
+        svc._ledger_write("p:abc", {"practice_id": "p", "status": "running"})
+    except ValueError as exc:
+        assert "collision" in str(exc)
+    (original,) = store.query("memory_distillation_runs", {"id": "P:abc"})
+    assert (original["practice_id"], original["status"]) == ("P", "completed")
+
+
+def test_ledger_recovery_repairs_partial_lineage_against_seekdb(store, tmp_path, monkeypatch):
+    from rosclaw.core.event_bus import EventBus
+    from rosclaw.memory.distillation_service import MemoryDistillationService
+    from rosclaw.memory.gate import MemoryWriteGate
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.practice.config import PracticeConfig, SourceConfig
+    from rosclaw.practice.coordinator import PracticeCoordinator
+    from rosclaw.storage.lineage import LineageRepository
+
+    bus = EventBus()
+    repo = MemoryRepository(store)
+    lineage = LineageRepository(store)
+    link = lineage.link
+
+    def fail_after_write(*args, **kwargs):
+        link(*args, **kwargs)
+        raise ConnectionError("link acknowledgement lost")
+
+    def subscribe():
+        service = MemoryDistillationService(bus, repo, MemoryWriteGate(repo), lineage)
+        service.subscribe()
+        return service
+
+    monkeypatch.setattr(lineage, "link", fail_after_write)
+    service = subscribe()
+    try:
+        coordinator = PracticeCoordinator(
+            PracticeConfig(
+                robot_id="sim_bot",
+                task_name="pick cup",
+                task_id="pick",
+                skill_id="grasp",
+                data_root=str(tmp_path),
+                sources=SourceConfig(agent=True, runtime=True),
+                mock=True,
+                publish_to_event_bus=True,
+                event_bus=bus,
+            )
+        )
+        coordinator.initialize()
+        coordinator.start()
+        coordinator.stop()
+        assert service.drain(timeout=15)
+    finally:
+        service.unsubscribe()
+    (run,) = store.query("memory_distillation_runs")
+    assert run["status"] == "failed" and "acknowledgement lost" in run["last_error"]
+    items = store.query("memory_items")
+    assert items and all(row["status"] == "active" for row in items)
+    assert all(row["task_id"] == "pick" and row["skill_id"] == "grasp" for row in items)
+    monkeypatch.setattr(lineage, "link", link)
+    restarted = subscribe()
+    try:
+        assert restarted.drain(timeout=15)
+    finally:
+        restarted.unsubscribe()
+    (replayed,) = store.query("memory_distillation_runs")
+    assert replayed["id"] == run["id"]
+    assert replayed["status"] == "completed" and replayed["attempt"] == 2
+    assert store.count("memory_items") == len(items)
+    assert store.count("lineage_edges") == len(items) + 1
+    (edge,) = store.query("lineage_edges", {"from_type": "episode"})
+    assert edge["from_id"] == run["episode_id"]
+    assert edge["to_id"] == coordinator.summary.practice_id
+    for item in items:
+        (edge,) = store.query("lineage_edges", {"from_id": item["id"]})
+        assert edge["to_id"] == run["episode_id"]

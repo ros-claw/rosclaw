@@ -34,6 +34,8 @@ def test_runtime_session_close_auto_distills(tmp_path):
         pcfg = PracticeConfig(
             robot_id="sim_flywheel",
             task_name="slide puck",
+            task_id="puck-01",
+            skill_id="slide",
             data_root=str(tmp_path / "practice"),
             sources=SourceConfig(agent=True, runtime=True),
             mock=True,
@@ -51,6 +53,12 @@ def test_runtime_session_close_auto_distills(tmp_path):
         runs = store.query("memory_distillation_runs", {})
         assert runs and runs[0]["status"] == "completed"
         assert runs[0]["session_dir"]
+        (episode,) = store.query("memory_items", {"memory_type": "episodic"})
+        assert episode["status"] == "active"
+        assert episode["task_id"] == "puck-01"
+        assert episode["skill_id"] == "slide"
+        assert episode["session_id"] == runs[0]["session_id"]
+        assert episode["episode_id"] == runs[0]["episode_id"]
     finally:
         rt.stop()
     assert rt._memory_distillation is None

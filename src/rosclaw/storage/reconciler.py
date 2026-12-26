@@ -22,7 +22,6 @@ dedup on the 5-field key, projection upserts by memory id.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
@@ -34,27 +33,13 @@ from rosclaw.practice.storage.catalog import (
     reconcile_catalog_path,
     update_reconcile_fields,
 )
+from rosclaw.practice.storage.events import manifest_digest as _manifest_hash
 
 logger = logging.getLogger("rosclaw.storage.reconciler")
 
 LEDGER_TABLE = "memory_distillation_runs"
 _EVOLUTION_TABLE = "evolution_records"
 _SPOOL_SYNC_NAMESPACE = "_reconcile"
-
-
-def _manifest_hash(session_dir: Path) -> str:
-    """The manifest hash the distillation ledger keys on (best-effort)."""
-    manifest = session_dir / "manifest.yaml"
-    if not manifest.exists():
-        return ""
-    try:
-        text = manifest.read_text(encoding="utf-8")
-        for line in text.splitlines():
-            if line.startswith(("manifest_hash:", "sha256:")):
-                return line.split(":", 1)[1].strip().strip('"').strip("'")
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-    except OSError:
-        return ""
 
 
 class DataReconciler:
@@ -92,9 +77,7 @@ class DataReconciler:
     def pending_practices(self) -> list[dict[str, Any]]:
         return self._catalog_rows()
 
-    def reconcile_practice(
-        self, practice_id: str, *, dry_run: bool = False
-    ) -> dict[str, Any]:
+    def reconcile_practice(self, practice_id: str, *, dry_run: bool = False) -> dict[str, Any]:
         rows = self._catalog_rows(practice_id)
         if not rows:
             return {"practice_id": practice_id, "processed": False, "error": "not in catalog"}
@@ -150,25 +133,39 @@ class DataReconciler:
         fact = result["steps"]["fact_ingest"]
         if isinstance(fact, dict) and not fact["success"]:
             result["steps"]["memory_distill"] = "deferred_fact_ingest"
-        elif result["memory_distilled_before"]:
-            result["steps"]["memory_distill"] = "already_done"
         elif not session_dir.exists():
             result["steps"]["memory_distill"] = "skipped_no_session_dir"
         elif dry_run:
-            result["steps"]["memory_distill"] = "would_run"
+            result["steps"]["memory_distill"] = (
+                "already_done" if result["memory_distilled_before"] else "would_run"
+            )
         else:
             try:
-                self._distill_session(practice_id, session_dir, row)
-                ledger = self._distill_ledger_status(practice_id, session_dir)
-                result["steps"]["memory_distill"] = ledger
+                result["steps"]["memory_distill"] = self._distill_session(
+                    practice_id, session_dir, row
+                )
             except Exception as exc:  # noqa: BLE001
                 result["steps"]["memory_distill"] = {"status": "failed", "error": str(exc)}
+            step = result["steps"]["memory_distill"]
+            if isinstance(step, dict) and step["status"] != "completed":
+                update_reconcile_fields(
+                    catalog_path,
+                    practice_id,
+                    {
+                        "reconcile_required": 1,
+                        "memory_distill_error": step.get("error") or "failed",
+                    },
+                )
 
         result["processed"] = True
         if not dry_run:
             after = self._catalog_rows(practice_id)
             result["reconcile_required_after"] = bool(
                 not after
+                or (
+                    isinstance(result["steps"]["memory_distill"], dict)
+                    and result["steps"]["memory_distill"]["status"] != "completed"
+                )
                 or (isinstance(fact, dict) and not fact["success"])
                 or after[0].get("reconcile_required")
                 or not after[0].get("memory_distilled")
@@ -178,64 +175,57 @@ class DataReconciler:
 
     def _distill_session(
         self, practice_id: str, session_dir: Path, catalog_row: dict[str, Any]
-    ) -> None:
-        """Run the DF-16B distillation work path synchronously for one session."""
+    ) -> dict[str, Any] | str:
+        """A completed local checkpoint alone cannot attest to a restored database."""
         from rosclaw.memory.distillation_service import MemoryDistillationService
         from rosclaw.memory.gate import MemoryWriteGate
         from rosclaw.memory.repository import MemoryRepository
 
+        digest = _manifest_hash(session_dir)
+        expected = {
+            "practice_id": practice_id,
+            "episode_id": catalog_row.get("episode_id"),
+            "session_id": catalog_row.get("session_id"),
+            "source_manifest_hash": digest,
+        }
+
+        def current_run() -> dict[str, Any]:
+            key = f"{practice_id}:{digest or 'nohash'}"
+            rows = self._store.query(LEDGER_TABLE, {"id": key}, limit=1)
+            if not rows:
+                return {}
+            run = rows[0]
+            if run["id"] != key or any(run.get(k) != v for k, v in expected.items()):
+                raise ValueError("distillation ledger identity conflict")
+            return run
+
+        if catalog_row.get("memory_distilled") and current_run().get("status") == "completed":
+            return "already_done"
         repository = MemoryRepository(self._store)
-        gate = MemoryWriteGate(repository)
-        service = MemoryDistillationService(None, repository, gate, lineage=self._lineage)
-        service._work(
+        service = MemoryDistillationService(
+            None, repository, MemoryWriteGate(repository), lineage=self._lineage
+        )
+        success = service._work(
             {
                 "practice_id": practice_id,
                 "session_id": catalog_row.get("session_id"),
+                "robot_id": catalog_row.get("robot_id"),
+                "task_id": catalog_row.get("task_id") or catalog_row.get("task_name"),
+                "skill_id": catalog_row.get("skill_id"),
                 "episode_id": catalog_row.get("episode_id"),
                 "session_dir": str(session_dir),
-                "manifest_hash": _manifest_hash(session_dir),
-                "fact_verify": self._fact_verify(practice_id),
-                "_reconciled": True,
+                "manifest_hash": digest,
             }
         )
-
-    def _fact_verify(self, practice_id: str) -> dict[str, Any]:
-        """Recompute the close-time fact verdict (verifier is idempotent, DF-04).
-
-        An empty ``fact_verify`` payload would trip the quality policy's FAIL
-        branch and quarantine every candidate — reconstruct the real verdict
-        from the raw session instead.
-        """
-        try:
-            from rosclaw.practice.verifier import PracticeVerifier
-
-            report = PracticeVerifier(self._data_root).verify(practice_id)
-            return {
-                "passed": report.passed,
-                "errors": sum(1 for i in report.issues if i.level == "error"),
-                "warnings": sum(1 for i in report.issues if i.level == "warning"),
-            }
-        except Exception as exc:  # noqa: BLE001
-            logger.info("fact re-verify unavailable for %s: %s", practice_id, exc)
-            return {}
-
-    def _distill_ledger_status(self, practice_id: str, session_dir: Path) -> dict[str, Any]:
-        """Read the ledger row this reconcile just wrote (status verdict)."""
-        manifest_hash = _manifest_hash(session_dir) or "nohash"
-        try:
-            rows = self._store.query(
-                LEDGER_TABLE, {"id": f"{practice_id}:{manifest_hash}"}, limit=1
-            )
-            if rows:
-                return {
-                    "status": rows[0].get("status"),
-                    "stored": rows[0].get("stored_count"),
-                    "merged": rows[0].get("merged_count"),
-                    "error": rows[0].get("last_error"),
-                }
-        except Exception as exc:  # noqa: BLE001
-            return {"status": "unknown", "error": str(exc)}
-        return {"status": "unknown"}
+        run = current_run()
+        if not success or run.get("status") != "completed":
+            return {"status": "failed", "error": run.get("last_error") or "run not confirmed"}
+        return {
+            "status": "completed",
+            "stored": run.get("stored_count"),
+            "merged": run.get("merged_count"),
+            "error": None,
+        }
 
     # ------------------------------------------------------------------
     # §22: reconcile_memory — every practice that owes distillation/ingest
@@ -243,9 +233,7 @@ class DataReconciler:
 
     def reconcile_memory(self, *, dry_run: bool = False, limit: int = 1000) -> dict[str, Any]:
         pending = self.pending_practices()[:limit]
-        results = [
-            self.reconcile_practice(row["practice_id"], dry_run=dry_run) for row in pending
-        ]
+        results = [self.reconcile_practice(row["practice_id"], dry_run=dry_run) for row in pending]
         processed = sum(1 for r in results if r.get("processed"))
         still_required = sum(1 for r in results if r.get("reconcile_required_after"))
         return {
@@ -341,7 +329,9 @@ class DataReconciler:
             logger.info("spool compare failed for %s: %s", row_id, exc)
             return "errors"
         synced = cache.load(_SPOOL_SYNC_NAMESPACE, row_id) or {}
-        already_synced = float(synced.get("synced_at") or 0.0) >= cache_mtime and store_updated_at > 0
+        already_synced = (
+            float(synced.get("synced_at") or 0.0) >= cache_mtime and store_updated_at > 0
+        )
         if already_synced or store_updated_at >= cache_mtime:
             return "current"
         if dry_run:
@@ -360,7 +350,9 @@ class DataReconciler:
         rows = self._store.query(_EVOLUTION_TABLE, {"id": row_id}, limit=1)
         if not rows:
             return "errors"
-        cache.save(_SPOOL_SYNC_NAMESPACE, row_id, {"synced_at": time.time(), "namespace": namespace})
+        cache.save(
+            _SPOOL_SYNC_NAMESPACE, row_id, {"synced_at": time.time(), "namespace": namespace}
+        )
         return "upserted"
 
     # ------------------------------------------------------------------

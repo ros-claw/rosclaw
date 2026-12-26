@@ -26,18 +26,26 @@ import logging
 import queue
 import threading
 import time
+from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 from rosclaw.core.event_topics import EventTopics
+from rosclaw.practice.storage.events import RECORDING_FIELDS, RecordingIdentityError
 
-from .distill import DistillResult, build_candidates, load_session_events, write_candidates
-from .models import MemoryStatus
+from .distill import (
+    DistillResult,
+    build_candidates,
+    load_session_events,
+    verify_candidates,
+    write_candidates,
+)
+from .repository import complete_rows
 
 logger = logging.getLogger("rosclaw.memory.v2.distillation_service")
 
 LEDGER_TABLE = "memory_distillation_runs"
-_SAFETY_CRITICAL = ("collision", "overcurrent", "overtemperature", "estop", "e-stop", "emergency")
 
 
 class MemoryDistillationService:
@@ -72,8 +80,8 @@ class MemoryDistillationService:
         self._worker = threading.Thread(
             target=self._run, daemon=True, name="memory-distillation-worker"
         )
-        self._worker.start()
         self._reconcile_pending()
+        self._worker.start()
         logger.info("MemoryDistillationService subscribed (worker started)")
 
     def unsubscribe(self, *, drain_timeout: float = 10.0) -> None:
@@ -109,17 +117,23 @@ class MemoryDistillationService:
         if not isinstance(payload, dict):
             return
         try:
-            self._queue.put_nowait(payload)  # return immediately (§5.6)
+            self._queue.put_nowait(deepcopy(payload))  # return immediately (§5.6)
         except queue.Full:
-            logger.warning("distillation queue full — session %s dropped", payload.get("practice_id"))
+            logger.warning(
+                "distillation queue full — session %s dropped", payload.get("practice_id")
+            )
 
     def _reconcile_pending(self) -> None:
         """Restart path (T7): queued/failed ledger rows re-enqueue."""
         if self._store is None:
             return
         try:
-            for status in ("queued", "failed", "running"):
-                for row in self._store.query(LEDGER_TABLE, {"status": status}, limit=1000):
+            for status in ("running", "failed", "queued"):
+                for row in complete_rows(self._store, LEDGER_TABLE, {"status": status}):
+                    if str(row.get("last_error")).startswith("identity conflict:"):
+                        # Robot/task may only be in the original event, not the ledger.
+                        # Require a fresh matching notification or catalog reconcile.
+                        continue
                     session_dir = row.get("session_dir")
                     if not session_dir:
                         continue
@@ -127,9 +141,10 @@ class MemoryDistillationService:
                     self._queue.put_nowait(
                         {
                             "practice_id": row.get("practice_id"),
+                            "session_id": row.get("session_id"),
+                            "episode_id": row.get("episode_id"),
                             "session_dir": session_dir,
                             "manifest_hash": row.get("source_manifest_hash"),
-                            "_reconciled": True,
                         }
                     )
         except Exception as exc:  # noqa: BLE001
@@ -150,32 +165,35 @@ class MemoryDistillationService:
             finally:
                 self._queue.task_done()
 
-    def _work(self, payload: dict[str, Any]) -> None:
+    def _work(self, payload: dict[str, Any]) -> bool:
         practice_id = payload.get("practice_id")
         session_dir = payload.get("session_dir")
         if not practice_id or not session_dir:
-            return
-        manifest_hash = payload.get("manifest_hash") or ""
+            return False
+        manifest_hash = payload.get("manifest_hash")
         ledger_id = f"{practice_id}:{manifest_hash or 'nohash'}"
         started = time.time()
-        self._ledger_write(
-            ledger_id,
-            {
-                "practice_id": practice_id,
-                "session_id": payload.get("session_id"),
-                "episode_id": payload.get("episode_id"),
-                "source_manifest_hash": manifest_hash,
-                "session_dir": session_dir,
-                "status": "running",
-                "started_at": started,
-                "attempt": self._next_attempt(ledger_id),
-            },
-        )
+        run = {
+            "practice_id": practice_id,
+            "session_id": payload.get("session_id"),
+            "episode_id": payload.get("episode_id"),
+            "source_manifest_hash": manifest_hash,
+            "session_dir": session_dir,
+            "started_at": started,
+        }
         try:
             context, events = load_session_events(session_dir)
+            if manifest_hash is None:
+                run["source_manifest_hash"] = context.manifest_hash
+                ledger_id = f"{practice_id}:{context.manifest_hash or 'nohash'}"
+            for key in (*RECORDING_FIELDS, "body_id", "manifest_hash"):
+                expected = payload.get(key)
+                if expected is not None and expected != getattr(context, key):
+                    raise RecordingIdentityError(f"{key} does not match recording")
+            run.update(session_id=context.session_id, episode_id=context.episode_id)
+            run["attempt"] = self._ledger_write(ledger_id, {**run, "status": "running"})
             candidates = build_candidates(context, events)
-            fact_verify = payload.get("fact_verify") or {}
-            candidates = self._apply_quality_policy(candidates, fact_verify)
+            verify_candidates(session_dir, context, candidates, payload.get("fact_verify"))
             result = write_candidates(
                 practice_id, candidates, gate=self._gate, repository=self._repo
             )
@@ -185,6 +203,7 @@ class MemoryDistillationService:
                 {
                     "practice_id": practice_id,
                     "status": "completed",
+                    "attempt": run["attempt"],
                     "candidate_count": len(candidates),
                     "stored_count": len(result.stored),
                     "merged_count": len(result.merged),
@@ -204,18 +223,28 @@ class MemoryDistillationService:
                 result.quarantined,
             )
             self._mark_catalog(session_dir, practice_id, ok=True)
+            return True
         except Exception as exc:  # noqa: BLE001 — T8: corrupt session -> ledger error, never crash
-            logger.warning("distillation failed for %s: %s", practice_id, exc)
-            self._ledger_write(
-                ledger_id,
-                {
-                    "practice_id": practice_id,
-                    "status": "failed",
-                    "finished_at": time.time(),
-                    "last_error": str(exc)[:500],
-                },
-            )
-            self._mark_catalog(session_dir, practice_id, ok=False, error=str(exc)[:500])
+            message = str(exc)[:450]
+            if isinstance(exc, RecordingIdentityError):
+                message = "identity conflict: " + message
+            logger.warning("distillation failed for %s: %s", practice_id, message)
+            try:
+                self._ledger_write(
+                    ledger_id,
+                    {
+                        **run,
+                        "status": "failed",
+                        "last_error": message,
+                        "finished_at": time.time(),
+                    },
+                )
+            except Exception as ledger_error:
+                # The local catalog is also the recovery index during a store outage.
+                logger.warning("failed to record distillation failure: %s", ledger_error)
+            if not isinstance(exc, RecordingIdentityError):
+                self._mark_catalog(session_dir, practice_id, ok=False, error=message)
+            return False
 
     @staticmethod
     def _mark_catalog(
@@ -252,32 +281,8 @@ class MemoryDistillationService:
                     practice_id,
                     {"reconcile_required": 1, "memory_distill_error": error or "failed"},
                 )
-        except Exception:  # noqa: BLE001 — ledger marking never breaks the data path
-            pass
-
-    # -- quality policy (§5.10) ------------------------------------------
-
-    def _apply_quality_policy(self, candidates: list[Any], fact_verify: dict[str, Any]) -> list[Any]:
-        passed = fact_verify.get("passed")
-        warnings = int(fact_verify.get("warnings") or 0)
-        if passed is True and warnings == 0:
-            return candidates
-        if passed is True:
-            for c in candidates:
-                c.quality_score = round(c.quality_score * 0.7, 4)
-            return candidates
-        # FAIL: quarantine everything except safety-critical facts, which are
-        # kept with a degraded-evidence marker (never silently dropped).
-        out = []
-        for c in candidates:
-            text = f"{c.title} {c.document}".lower()
-            if any(k in text for k in _SAFETY_CRITICAL):
-                c.metadata = {**c.metadata, "evidence_quality": "degraded"}
-                out.append(c)
-            else:
-                c.status = MemoryStatus.QUARANTINED.value
-                out.append(c)
-        return out
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("catalog update failed for %s: %s", practice_id, exc)
 
     # -- lineage (phase-II §6): derived -> source; never guess receipts ----
 
@@ -286,38 +291,43 @@ class MemoryDistillationService:
             return
         episode_id = getattr(context, "episode_id", None)
         practice_id = getattr(context, "practice_id", None)
-        try:
-            for decision in result.decisions:
-                if episode_id and (memory_id := decision.get("memory_id")):
-                    self._lineage.link("memory", memory_id, "derived_from", "episode", episode_id)
-            if episode_id and practice_id:
-                self._lineage.link("episode", episode_id, "observed_in", "practice", practice_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.info("lineage link failed (non-fatal): %s", exc)
+        for decision in result.decisions:
+            if episode_id and (memory_id := decision.get("memory_id")):
+                self._lineage.link("memory", memory_id, "derived_from", "episode", episode_id)
+        if episode_id and practice_id:
+            self._lineage.link("episode", episode_id, "observed_in", "practice", practice_id)
 
     # -- ledger -------------------------------------------------------------
 
-    def _next_attempt(self, ledger_id: str) -> int:
+    def _ledger_write(self, ledger_id: str, fields: dict[str, Any]) -> int:
+        """Lock the exact run before merging fields or allocating an attempt."""
         if self._store is None:
-            return 1
-        try:
-            rows = self._store.query(LEDGER_TABLE, {"id": ledger_id}, limit=1)
-            return int(rows[0].get("attempt") or 0) + 1 if rows else 1
-        except Exception:  # noqa: BLE001
-            return 1
-
-    def _ledger_write(self, ledger_id: str, fields: dict[str, Any]) -> None:
-        if self._store is None:
-            return
+            raise RuntimeError("distillation requires a structured store")
         now = time.time()
-        try:
+        transaction = getattr(self._store, "row_transaction", nullcontext)
+        with transaction():
+            claim = getattr(self._store, "claim_row", None)
+            if claim is not None:
+                claim(LEDGER_TABLE, {"id": ledger_id, "created_at": now})
             rows = self._store.query(LEDGER_TABLE, {"id": ledger_id}, limit=1)
+            if (claim is not None and not rows) or (rows and rows[0]["id"] != ledger_id):
+                raise RecordingIdentityError("distillation ledger key collision")
             base = dict(rows[0]) if rows else {}
+            attempt = int(base.get("attempt") or 0)
+            if fields.get("status") == "failed" and base.get("status") == "completed":
+                return attempt
+            if base.get("status") in ("running", "queued", "completed"):
+                for key in ("practice_id", "session_id", "episode_id", "source_manifest_hash"):
+                    if key in fields and base.get(key) not in (None, fields[key]):
+                        raise RecordingIdentityError(f"ledger {key} does not match recording")
+            if "attempt" in fields:
+                if attempt != fields["attempt"]:
+                    raise RuntimeError("distillation attempt superseded")
+            else:
+                attempt += 1
             base.pop("_indices", None)
             base.update(fields)
-            base["id"] = ledger_id
             base.setdefault("created_at", now)
-            base["updated_at"] = now
+            base.update(id=ledger_id, attempt=attempt, updated_at=now)
             self._store.insert(LEDGER_TABLE, base)
-        except Exception as exc:  # noqa: BLE001
-            logger.info("ledger write failed (non-fatal): %s", exc)
+            return attempt

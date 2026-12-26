@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from rosclaw.practice.storage.events import iter_recording_events
+from rosclaw.practice.storage.events import read_session
 
 from .features import TelemetrySample
 
@@ -57,17 +57,16 @@ def _temperature_near(health_checks: list[tuple[float, float]], timestamp: float
 
 
 def load_session_events(session_dir: str | Path) -> list[dict[str, Any]]:
-    path = Path(session_dir) / "raw" / "events.jsonl"
-    if not path.is_file():
-        raise FileNotFoundError(f"no events.jsonl in session dir: {session_dir}")
-    return list(iter_recording_events(path))
+    return read_session(session_dir)[1]
 
 
-def session_scope(events: list[dict[str, Any]], hand: str) -> dict[str, Any]:
-    """Validate single-capture identity before attributing RH56 round telemetry."""
-    if not events or hand not in {"left", "right"}:
-        raise ValueError("missing recording or invalid hand")
-    header = events[0]
+def read_hand_session(
+    session_dir: str | Path, hand: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Bind the requested hand to a recording before deriving any features."""
+    if hand not in {"left", "right"}:
+        raise ValueError("invalid hand")
+    identity, events = read_session(session_dir)
     fields = (
         "practice_id",
         "session_id",
@@ -79,14 +78,14 @@ def session_scope(events: list[dict[str, Any]], hand: str) -> dict[str, Any]:
         "site_id",
         "policy_id",
     )
-    scope = {key: header.get(key) for key in fields}
+    scope = {key: identity.get(key) for key in fields}
     for key, value in scope.items():
         if value is None and key not in {"practice_id", "robot_id"}:
             continue
         if not isinstance(value, str) or not value.strip() or value == "unknown":
             raise ValueError(f"missing or invalid {key}")
     body = f"rh56_{hand}_01"
-    if header.get("body_id") not in (None, body, "rh56_rps_robot"):
+    if identity.get("body_id") not in (None, body, "rh56_rps_robot"):
         raise ValueError("recording body does not match requested hand")
     for event in events:
         if (
@@ -94,10 +93,7 @@ def session_scope(events: list[dict[str, Any]], hand: str) -> dict[str, Any]:
             and event.get("body_id") not in (None, body, "rh56_rps_robot")
         ):
             raise ValueError("telemetry body does not match requested hand")
-        for key, value in scope.items():
-            if event.get(key) is not None and event[key] != value:
-                raise ValueError(f"mixed {key} in recording")
-    return {**scope, "body_id": body}
+    return {**scope, "body_id": body}, events
 
 
 def extract_samples(

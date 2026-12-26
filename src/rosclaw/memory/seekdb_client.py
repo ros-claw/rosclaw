@@ -1665,6 +1665,7 @@ class SeekDBSQLStore(StructuredStore):
     def claim_row(self, table: str, record: dict) -> bool:
         """Let the primary key arbitrate concurrent first writes, including absent rows."""
         if table not in {
+            "memory_distillation_runs",
             "memory_items",
             "experience_graph",
             "memory_evidence",
@@ -2236,6 +2237,10 @@ class SeekDBSQLStore(StructuredStore):
             ):
                 exact = True
             if key == "id" and table in {"memory_items", "memory_evidence", "experience_graph"}:
+                exact = True
+            if table == "memory_distillation_runs" and key in {
+                "id", "practice_id", "session_id", "episode_id", "source_manifest_hash", "status",
+            }:
                 exact = True
             if table == "memory_evidence" and key in {"artifact_uri", "evidence_type", "source_event_id"}:
                 exact = True
