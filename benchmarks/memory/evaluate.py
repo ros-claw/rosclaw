@@ -6,6 +6,42 @@ import math
 from typing import Any
 
 
+def _in_scope(item: dict[str, Any], query: dict[str, Any]) -> bool:
+    return all(
+        query.get(key) is None or item.get(key) == query[key]
+        for key in ("robot_id", "body_id", "task_id")
+    ) and (not query.get("memory_types") or item.get("memory_type") in query["memory_types"])
+
+
+def audit_labels(
+    dataset: list[dict[str, Any]], queries: list[dict[str, Any]], labels: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Expose unreachable labels separately, preserving the historical denominator."""
+    def index(rows: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+        result = {r[key]: r for r in rows}
+        if not rows or len(result) != len(rows):
+            raise ValueError(f"empty or duplicate {key}")
+        return result
+
+    items = index(dataset, "memory_id")
+    tasks = index(queries, "query_id")
+    answers = index(labels, "query_id")
+    if answers.keys() != tasks.keys():
+        raise ValueError("query and label keys differ")
+    conflicts = {}
+    for key, task in tasks.items():
+        grades = answers[key]["relevance"]
+        if any(k not in items or type(v) is not int or v not in (0, 1, 2) for k, v in grades.items()):
+            raise ValueError("invalid grade or unknown memory")
+        relevant = {k for k, v in grades.items() if v}
+        invalid = {k for k in relevant if not _in_scope(items[k], task)}
+        if invalid:
+            if invalid == relevant:
+                raise ValueError(f"no reachable positive label for {key}")
+            conflicts[key] = sorted(invalid)
+    return {"out_of_scope": conflicts, "unreachable_count": sum(map(len, conflicts.values()))}
+
+
 def recall_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
     """1.0 when any relevant (grade >= 1) item appears in the top-k."""
     if not any(g > 0 for g in relevant.values()):
@@ -80,10 +116,7 @@ def evidence_at_k(
     wrong = stale = 0
     first = None
     for rank, item in enumerate(ranked[:k], 1):
-        mismatch = any(
-            query.get(key) is not None and item.get(key) != query[key]
-            for key in ("robot_id", "body_id", "task_id")
-        )
+        mismatch = not _in_scope(item, query)
         wrong += mismatch
         expired = bool(item.get("stale"))
         stale += expired

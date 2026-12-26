@@ -96,3 +96,14 @@ the fixture task. Each must return all three old versions before retirement.
 The standard 100-query arm retains its original filters. In a multi-device
 comparison, literal device names boost failure records relative to generic
 symptoms. This is a ranking signal and cannot guarantee complete coverage.
+
+## Label coverage
+
+Check `label_audit.out_of_scope` before interpreting any rank differences.
+The frozen corpus includes 82 positive query–memory pairs outside the allowed
+robot, body, task or memory type across 20 queries. The report lists their IDs
+and retains the original labels for comparison. Do not broaden retrieval access
+to match them. A duplicate ID, unmatched query, unknown memory, invalid grade
+or positive query with no reachable evidence stops evaluation. Metadata
+compatibility alone cannot establish relevance. Review the actual evidence
+before attributing a lost hit to a retrieval regression.

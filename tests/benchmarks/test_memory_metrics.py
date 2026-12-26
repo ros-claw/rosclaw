@@ -56,3 +56,60 @@ def test_required_evidence_checks_every_id_and_scope():
     assert evidence_at_k([], {"a"}, query, 5)["first_valid_rank"] is None
     with pytest.raises(ValueError):
         evidence_at_k([], set(), query, 5)
+
+
+def test_unreachable_positive_labels_are_reported_without_rewriting_the_study():
+    import copy
+
+    from benchmarks.memory.evaluate import audit_labels
+
+    conditions = {"robot_id": "r", "body_id": "b", "task_id": "t", "memory_types": ["skill"]}
+    query = dict(query_id="q", **conditions)
+    base = {
+        "memory_id": "ok",
+        "robot_id": "r",
+        "body_id": "b",
+        "task_id": "t",
+        "memory_type": "skill",
+    }
+    records = [base] + [
+        {**base, "memory_id": key, key: value}
+        for key, value in [
+            ("robot_id", None),
+            ("body_id", "left"),
+            ("task_id", "other"),
+            ("memory_type", "other"),
+        ]
+    ]
+    labels = [{"query_id": "q", "relevance": {row["memory_id"]: 2 for row in records}}]
+    before = copy.deepcopy(labels)
+    out = audit_labels(records, [query], labels)
+    assert out["out_of_scope"] == {"q": ["body_id", "memory_type", "robot_id", "task_id"]}
+    assert out["unreachable_count"] == 4
+    assert labels == before
+    labels[0]["relevance"]["ok"] = 0
+    import pytest
+
+    with pytest.raises(ValueError, match="reachable"):
+        audit_labels(records, [query], labels)
+
+
+def test_label_audit_rejects_missing_unknown_and_duplicate_keys():
+    import pytest
+
+    from benchmarks.memory.evaluate import audit_labels
+
+    q = [{"query_id": "q"}]
+    items = [{"memory_id": "a"}]
+    labels = [{"query_id": "q", "relevance": {"a": 0}}]
+    assert audit_labels(items, q, labels)["unreachable_count"] == 0
+    for rows, queries, grades in [
+        (items * 2, q, labels),
+        (items, q * 2, labels),
+        (items, q, labels * 2),
+        (items, q, []),
+        (items, q, [{"query_id": "q", "relevance": {"bad": 1}}]),
+        (items, q, [{"query_id": "q", "relevance": {"a": True}}]),
+    ]:
+        with pytest.raises(ValueError):
+            audit_labels(rows, queries, grades)

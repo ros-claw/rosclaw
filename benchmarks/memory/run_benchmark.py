@@ -23,6 +23,7 @@ if (HERE.parent.parent / "src/rosclaw/__init__.py").is_file():
 
 from evaluate import (  # noqa: E402  # noqa: E402
     aggregate,  # noqa: E402
+    audit_labels,
     cross_robot_leakage,
     evidence_at_k,
     ndcg_at_k,
@@ -103,6 +104,7 @@ def _run_queries(
             {
                 "memory_id": r.memory_id,
                 "robot_id": r.item.robot_id,
+                "memory_type": r.item.memory_type,
                 "task_id": r.item.task_id,
                 "body_id": r.item.body_id,
                 "stale": "已被新证据取代" in r.item.document,
@@ -253,10 +255,12 @@ def main() -> int:
         return 2
     dataset = _load_jsonl(HERE / "dataset.jsonl")
     queries = _load_jsonl(HERE / "queries.jsonl")
-    labels = {
-        row["query_id"]: row["relevance"] for row in _load_jsonl(HERE / "relevance_labels.jsonl")
+    answers = _load_jsonl(HERE / "relevance_labels.jsonl")
+    results: dict[str, object] = {
+        "dataset_size": len(dataset), "query_count": len(queries),
+        "label_audit": audit_labels(dataset, queries, answers),
     }
-    results: dict[str, object] = {"dataset_size": len(dataset), "query_count": len(queries)}
+    labels = {row["query_id"]: row["relevance"] for row in answers}
     source = InMemoryStructuredStore()
     source.connect()
     repo = MemoryRepository(source)
