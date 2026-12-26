@@ -1658,14 +1658,16 @@ class SeekDBSQLStore(StructuredStore):
                 del self._row_tx.connection
 
     @contextlib.contextmanager
-    def _row_write(self) -> Iterator[Any]:
-        connection = getattr(self._row_tx, "connection", None)
-        if connection is not None:
+    def _row_write(self, acquire: Callable[[], _PooledConnection] | None = None) -> Iterator[Any]:
+        """Join an outer transaction or commit a standalone write on its own connection."""
+        current = getattr(self._row_tx, "connection", None)
+        if current is not None:
+            yield current
+            return
+        # Scoped fact writers must not bootstrap a schema when acquiring a connection.
+        with (acquire() if acquire is not None else self._connection) as connection:
             yield connection
-        else:
-            with self._connection as connection:
-                yield connection
-                connection.commit()
+            connection.commit()
 
     def insert(self, table: str, record: dict) -> str:
         if table == "daemon_receipt_facts":
@@ -1974,7 +1976,7 @@ class SeekDBSQLStore(StructuredStore):
         columns = ROSCLAW_STRUCTURED_SCHEMAS[table]["columns"]
         values = self._snapshot_values(table, tuple(columns), record)
         quoted_table = self._quoted(table)
-        with connection() as db, db.cursor() as cursor:
+        with self._row_write(connection) as db, db.cursor() as cursor:
             try:
                 cursor.execute(
                     f"INSERT INTO {quoted_table} ({', '.join(self._quoted(column) for column in columns)}) "
@@ -1994,7 +1996,6 @@ class SeekDBSQLStore(StructuredStore):
                     raise ValueError(
                         f"IDEMPOTENCY_CONFLICT: {table} has different content"
                     ) from conflict
-            db.commit()
         return str(record["id"])
 
     def recent_recordings(

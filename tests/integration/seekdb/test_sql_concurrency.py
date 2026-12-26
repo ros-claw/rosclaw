@@ -2122,3 +2122,52 @@ def test_applicability_outcome_opposite_judgments_race(store):
     assert row.failure_count == 1 - row.success_count
     with pytest.raises(ValueError, match="conflict"):
         client.for_memory("M")
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_physical_facts_follow_outer_commit_and_rollback(store, direct):
+    from tests.integration.seekdb.test_fact_roles import _facts
+
+    facts = dict(zip(("daemon_receipt_facts", "practice_recording_facts"), _facts("lab"), strict=True))
+    writers = {
+        "daemon_receipt_facts": store.write_receipt_fact,
+        "practice_recording_facts": store.write_practice_recording_fact,
+    }
+
+    def stage():
+        for table, fact in facts.items():
+            for _ in range(2):
+                key = writers[table](fact) if direct else store.insert(table, fact)
+                assert key == fact["id"]
+
+    with pytest.raises(RuntimeError, match="abort after facts"), store.row_transaction():
+        stage()
+        raise RuntimeError("abort after facts")
+    assert {table: store.count(table) for table in facts} == dict.fromkeys(facts, 0)
+
+    with store.row_transaction():
+        stage()
+        for table, fact in facts.items():
+            assert store.query(table, {"id": fact["id"]}) == [fact]
+            # An independent pool connection must see neither uncommitted insert.
+            assert store.count(table) == 0
+    store.disconnect()
+    store.connect()
+    for table, fact in facts.items():
+        assert store.query(table, {"id": fact["id"]}) == [fact]
+
+
+def test_immutable_fact_conflict_rolls_back_sibling_writes(store):
+    from rosclaw.storage.outbox import _canonical_sha256
+    from tests.integration.seekdb.test_fact_roles import _facts
+
+    receipt, original = _facts("lab")
+    store.write_practice_recording_fact(original)
+    changed = {**original, "event_count": 4}
+    del changed["content_hash"]
+    changed["content_hash"] = _canonical_sha256(changed)
+    with pytest.raises(ValueError, match="IDEMPOTENCY_CONFLICT"), store.row_transaction():
+        store.write_receipt_fact(receipt)
+        store.write_practice_recording_fact(changed)
+    assert store.count("daemon_receipt_facts") == 0
+    assert store.query("practice_recording_facts", {"id": original["id"]}) == [original]
