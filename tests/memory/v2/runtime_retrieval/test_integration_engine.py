@@ -255,7 +255,11 @@ def test_scoped_shorthand_survives_real_bm25_without_upgrading_fault_identity(ac
     assert response.retrieval_mode == MODE_ACTIVE_BM25
     assert [hit.memory_id for hit in response.candidates] == ["mem_it_left_middle"]
     assert response.candidates[0].failure_type_match is None
-    for text in ("right middle JNR", "左手中指JNR已排除", "左手中指JNR EBUSY"):
+    colloquial = lookup("左手中指又不到了")
+    assert colloquial.retrieval_mode == MODE_ACTIVE_BM25
+    assert [hit.memory_id for hit in colloquial.candidates] == ["mem_it_left_middle"]
+    assert colloquial.candidates[0].failure_type_match is None
+    for text in ("right middle JNR", "左手中指JNR已排除", "左手中指JNR EBUSY", "中指位置正常，冷却间隔"):
         assert not lookup(text).candidates
 
 

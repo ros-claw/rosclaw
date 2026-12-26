@@ -42,6 +42,7 @@ from rosclaw.memory.document import (
     historical_note,
     physical_measurements,
     physical_units,
+    repeated_joint_miss,
 )
 from rosclaw.memory.models import MemoryItem
 from rosclaw.memory.repository import MemoryRepository
@@ -224,6 +225,16 @@ _TRACKING_SYMPTOM = re.compile(
 )
 
 
+# A temperature reading and the name of a remedy do not corroborate a
+# tracking failure. A report of drift can only match a record of drift.
+_DRIFT = re.compile(r"热漂移|温度漂移|\b(?:thermal|temperature) drift\b", re.IGNORECASE)
+_NORMAL_POSITION = re.compile(
+    r"(?:位置|角度|跟踪|关节)(?:误差|偏差)?\s*(?:正常|无异常)|"
+    r"\b(?:position|angle|tracking) (?:error )?(?:is )?(?:normal|fine|ok)\b",
+    re.IGNORECASE,
+)
+
+
 def _matches_body(terms: dict[str, list[str]], body: str | None) -> bool:
     bodies = terms.get("bodies")
     hands = terms.get("hands")
@@ -260,7 +271,11 @@ class QueryTerms:
         self._weight_terms = len(original) > 1
         self.exact = extract_exact_terms(text)
         self.denied = denies_observation(text)
-        self._tracking_symptom = bool(_TRACKING_SYMPTOM.search(text))
+        self._normal_position = bool(_NORMAL_POSITION.search(text))
+        self._drift = bool(_DRIFT.search(text))
+        self._tracking_symptom = bool(_TRACKING_SYMPTOM.search(text)) or (
+            len(self.exact.get("joints", ())) == 1 and repeated_joint_miss(text)
+        )
         self.units = physical_units(text)
         self.measurements = physical_measurements(text)
         self.identifiers = fault_identifiers(text)
@@ -314,6 +329,15 @@ class QueryTerms:
         text = f"{item.title}\n{item.document}"
         if not _matches_identity(extract_exact_terms(text), item):
             return False
+        if item.failure_type == "joint_not_reached" and query and query.intervention_scope:
+            if self._normal_position:
+                return False
+            if not (
+                self.exact.get("failure_types")
+                or self._tracking_symptom
+                or (self._drift and _DRIFT.search(text))
+            ):
+                return False
         if self._tracking_symptom and query and query.intervention_scope:
             # A symptom beside a different named failure is not evidence
             # that either one's remedy is appropriate for the combination.

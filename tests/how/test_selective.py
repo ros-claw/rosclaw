@@ -711,6 +711,10 @@ def test_joint_symptoms_retrieve_history_without_inventing_a_fault():
         "right index finger missing its target",
         "食指够不着目标位置",
         "index position error increasing",
+        "右手食指又不到了",
+        "right index finger 老是到不了位。",
+        "食指关节又没到目标位置",
+        "index反复够不到了！",
     ):
         regime = _regime(joint_name="index")
         result = pipeline.decide(prompt, regime)
@@ -734,6 +738,11 @@ def test_joint_symptom_search_rejects_conflicts_and_missing_evidence():
         "ring JNR ETIMEDOUT", "ring JNR -7mA", "ring JNR overcurrent", "thumb jnr",
         "left ring JNR", "left ring joint_not_reached", "ring and thumb JNR",
         "ring after cooldown", "ring position", "JNR", "ring finger missing",
+        "ring 热机 冷却", "ring 又不到了，已经排除", "ring 附近的温度又不到了",
+        "ring 又不到了 不是故障", "ring 又不到了误报", "ring 又不到了 10ms",
+        "ring 又不到了 EBUSY", "ring 又不到了 thumb", "ring 不到 2 分钟",
+        "ring 还没到截止时间", "ring 正常，快递又不到了", "left ring 又不到了",
+        "spring 又不到了", "ring 又不到了，电流过大", "ring 和 thumb 又不到了",
     ):
         assert pipeline.decide(prompt, _regime()).action is InterventionAction.ABSTAIN, prompt
     for fault in ("overcurrent", None):
@@ -824,3 +833,28 @@ def test_disputed_execution_evidence_stops_selective_intervention():
     result = pipeline.decide("middle joint_not_reached", _regime())
     assert result.action is InterventionAction.ABSTAIN and not result.suggested_patch
     assert "incomplete_applicability_evidence" in result.reason_codes
+
+
+def test_recovery_vocabulary_does_not_establish_a_joint_tracking_complaint():
+    candidate = _candidate("thumb", joint="thumb")
+    candidate.item.document = (
+        "thumb joint_not_reached，温度上升，热漂移时有跟踪误差，回合间冷却间隔恢复。 "
+        "High temperature, cooldown interval, rest between rounds."
+    )
+    pipeline, _ = _pipeline(
+        _response([candidate]), [_validated_envelope("thumb", joints=["thumb"])], choreography=object()
+    )
+    for prompt in (
+        "thumb 冷却间隔",
+        "thumb 温度上升，增加冷却",
+        "thumb 位置正常 换个冷却间隔",
+        "thumb cooldown interval",
+        "thumb high temperature",
+        "thumb 位置误差正常",
+        "thumb position error is normal",
+        "thumb rest between rounds",
+        "thumb 热漂移但位置正常，冷却间隔",
+    ):
+        result = pipeline.decide(prompt, _regime(joint_name="thumb"))
+        assert result.action is InterventionAction.ABSTAIN, prompt
+        assert result.selected_memory_id is None

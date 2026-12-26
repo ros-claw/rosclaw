@@ -407,3 +407,26 @@ def test_fixed_identity_checks_prompt_lane_and_k_independent_of_order():
         results[-1]["query_id"],
     )
     assert not runner._identity(rows, results, 5)["results_match"]
+
+
+def test_colloquial_joint_complaint_supports_review_but_cooling_alone_does_not():
+    cases = [
+        dict(
+            queries()[0],
+            query_id="review",
+            body_id="rh56_right_01",
+            joint_name="middle",
+            regime="hot",
+            text=text,
+        )
+        for text in (
+            "中指关节老是没到目标位置",
+            "middle 温度偏高，冷却一下",
+            "中指位置正常，冷却间隔又不到了",
+        )
+    ]
+    review, *ambiguous = run_queries(cases)
+    assert review["observed_fault"] is None and review["decision"] == "SUGGEST"
+    assert review["selected_memory_id"] == "mem_hot_middle_jnr"
+    assert review["reason_codes"] == ["unverified_identity"]
+    assert all(row["decision"] == "ABSTAIN" for row in ambiguous)

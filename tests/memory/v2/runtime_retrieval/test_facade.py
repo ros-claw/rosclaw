@@ -848,7 +848,16 @@ def test_shorthand_matches_only_scoped_interventions_against_typed_evidence():
         response = facade.retrieve(query, purpose=how)
         assert [c.memory_id for c in response.candidates] == ["ring"]
         assert response.candidates[0].failure_type_match is None
+        colloquial = replace(query, text="左手无名指又不到了")
+        review = facade.retrieve(colloquial, purpose=how)
+        assert [c.memory_id for c in review.candidates] == ["ring"]
+        assert review.candidates[0].failure_type_match is None
         for request in (
+            replace(colloquial, intervention_scope=None),
+            replace(colloquial, robot_id=None),
+            replace(colloquial, body_id="rh56_right_01"),
+            replace(colloquial, text="左手食指又不到了"),
+            replace(colloquial, text="左手无名指冷却一下"),
             replace(query, intervention_scope=None),
             replace(query, body_id=None),
             replace(query, robot_id=None),

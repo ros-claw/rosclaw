@@ -172,6 +172,22 @@ def _entity_patterns() -> dict[str, tuple[re.Pattern[str], dict[str, set[str]]]]
     return patterns
 
 
+# A bare "不到" can describe a time or measurement. Only recognize a
+# repeated position complaint attached directly to a named joint, at the
+# end of the report. This is a retrieval hint, never a measured fault.
+_REPEATED_MISS = re.compile(
+    r"[ \t]*(?:关节[ \t]*)?(?:又|再次|反复|老是|总是)"
+    r"(?:够?不到了|到不了位|没到目标位置)[。！!.]*\s*"
+)
+
+
+def repeated_joint_miss(text: str) -> bool:
+    """Use the same alias boundaries as exact extraction, including bilingual input."""
+    joints, _ = _entity_patterns()["joints"]
+    lowered = text.lower()
+    return any(_REPEATED_MISS.fullmatch(lowered, hit.end()) for hit in joints.finditer(lowered))
+
+
 def extract_exact_terms(text: str) -> dict[str, list[str]]:
     """Return the canonical constraints in lexicon order.
 
