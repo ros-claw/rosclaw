@@ -483,9 +483,10 @@ delivery command. Inspection works offline and shows counters and up to
 Check `dead_letters` separately. The feed cursor reports staging progress.
 Confirm the final result through SeekDB and, when configured, the
 [PowerContext artifact search](plugins/powercontext-physical/README.md).
-Run `rosclaw memory powercontext-plugins` in the server environment to locate
-the two declarations shipped in the Core wheel. The optional server runs
-separately. Installing Core alone does not start a database or load a model.
+Use separate environments for Core and PowerContext 1.6.2 Server. Run
+`rosclaw memory powercontext-plugins --export DIR` in the Core environment
+and [configure the server's isolated receipt reader](plugins/powercontext-physical/README.md#deploy-the-plugins).
+Installing Core alone does not start a database or load a model.
 
 ```bash
 rosclaw db fact-outbox --outbox "$QUEUE"

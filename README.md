@@ -96,7 +96,9 @@ Check [daemon compatibility and Limo readiness](docs/ROBOT_PACKS.md#limo-navigat
 before planning a field run.
 
 The optional [PowerContext physical memory plugins](plugins/powercontext-physical/README.md)
-make historical SeekDB action receipts available to coding agents by exact action ID.
+let coding agents look up a historical SeekDB action receipt by ID or
+[ask about a previous result](plugins/powercontext-physical/README.md#recall-a-previous-result-from-a-prompt)
+for a configured body and capability. The server runs in a separate Python environment.
 Use the [offline queue inspector](INSTALL.md#inspect-a-fact-queue) to diagnose delayed delivery and recover individual records.
 
 ### 1.5 preview

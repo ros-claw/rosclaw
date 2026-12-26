@@ -6,11 +6,11 @@ import os
 from powercontext.plugins import ApiError, InvalidContent, SourcePlugin
 from powercontext.sources import Source, SourceMaterialization
 
-from rosclaw.memory.physical_receipt import (
+from rosclaw_receipts.physical import (
     SOURCE_TYPE,
     ReceiptLocator,
     ReceiptStoreUnavailableError,
-    read_confirmed_receipt,
+    read_confirmed_receipts,
 )
 
 
@@ -38,11 +38,11 @@ class ReceiptDefinition:
 
     async def resolve(self, value: ReceiptLocator, /) -> ReceiptReference:
         try:
-            receipt = await asyncio.to_thread(
-                read_confirmed_receipt,
+            (receipt,) = await asyncio.to_thread(
+                read_confirmed_receipts,
                 os.environ.get("ROSCLAW_MEMORY_SCOPE", ""),
                 os.environ.get("ROSCLAW_MEMORY_SEEKDB_URL", ""),
-                value,
+                [value],
             )
         except ReceiptStoreUnavailableError as exc:
             raise ApiError(424, "receipt_store_unavailable", str(exc)) from None

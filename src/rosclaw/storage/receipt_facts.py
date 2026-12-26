@@ -232,8 +232,8 @@ class _ReceiptFactWriter:
         self._store.write_receipt_fact(payload)
         if self._powercontext is None:
             return
-        from rosclaw.memory.physical_receipt import ReceiptLocator
         from rosclaw.storage.pc_receipt_delivery import TARGET as PC_TARGET
+        from rosclaw_receipts.physical import ReceiptLocator
 
         queue, _ = self._powercontext
         locator = ReceiptLocator(

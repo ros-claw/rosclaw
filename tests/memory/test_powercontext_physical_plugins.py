@@ -61,7 +61,7 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
 
     from powercontext.plugins import ArtifactSnapshot, GenerateRequest, InvalidContent
 
-    from rosclaw.memory.physical_receipt import SOURCE_TYPE, HistoricalReceipt, ReceiptLocator
+    from rosclaw_receipts.physical import SOURCE_TYPE, HistoricalReceipt, ReceiptLocator
 
     monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-a")
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
@@ -96,8 +96,8 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
             ],
         }
     )
-    read = Mock(return_value=None if fault == "missing" else receipt)
-    monkeypatch.setitem(declaration.setup.__globals__, "read_confirmed_receipt", read)
+    read = Mock(return_value=[None if fault == "missing" else receipt])
+    monkeypatch.setitem(declaration.setup.__globals__, "read_confirmed_receipts", read)
     writer = MagicMock()
     tx = AsyncMock()
     writer.transaction.return_value.__aenter__.return_value = tx
@@ -127,10 +127,13 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
         request = GenerateRequest.model_validate(
             {"scope_id": "pc-a", "reason": "sources", "sources": batch}
         )
-        read.side_effect = [*results[:-1], None]
+        read.return_value = [*results[:-1], None]
         with pytest.raises(InvalidContent):
             asyncio.run(memory.generate(request, writer))
-        assert read.call_count == 50
+        read.assert_called_once()
+        assert [item.action_id for item in read.call_args.args[2]] == [
+            f"move-{n}" for n in range(1, 51)
+        ]
         writer.transaction.assert_not_called()
     elif fault in {"replay", "retired", "deprecated"}:
         asyncio.run(memory.generate(request, writer))
@@ -154,7 +157,7 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
 
     from powercontext.plugins import ArtifactPage, SearchRequest
 
-    from rosclaw.memory.physical_receipt import FAMILY, SOURCE_TYPE, HistoricalReceipt
+    from rosclaw_receipts.physical import FAMILY, SOURCE_TYPE, HistoricalReceipt
 
     monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-a")
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
@@ -198,3 +201,90 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
     request = SearchRequest(scope_id="pc-a", search={"query": "move"})
     result = asyncio.run(memory.search_artifacts(request))
     assert len(result.hits) == int(fault == "active")
+
+
+@pytest.mark.parametrize(
+    "fault", ["none", "withdrawn", "changed", "missing", "wrong_scope", "budget"]
+)
+def test_history_prompt_requires_current_direct_evidence(monkeypatch, fault):
+    from unittest.mock import AsyncMock, Mock
+
+    from powercontext.plugins import ArtifactSnapshot, SearchRequest
+
+    from rosclaw_receipts.physical import HistoricalReceipt
+
+    monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-a")
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
+    _, declaration = load_plugin(ROOT / "rosclaw-physical-memory")
+    ctx = Mock()
+    memory = asyncio.run(declaration.setup(ctx))
+    receipt = HistoricalReceipt(
+        scope_id="lab",
+        body_id="sled",
+        action_id="slide-2",
+        evidence_domain="SHADOW",
+        digest_sha256="a" * 64,
+        evidence_id="b" * 64,
+        revision="41",
+        capability_id="lab.slide",
+        recorded_at="2026-01-01T00:00:00Z",
+        final_state="FAILED",
+        acknowledgement_stage="REQUEST_ACCEPTED",
+    )
+    item = ArtifactSnapshot(
+        ref={"family": "physical-memory", "artifact_id": receipt.artifact_id, "revision": 1},
+        lifecycle_state="deprecated" if fault == "withdrawn" else "active",
+        governance_generation=0,
+        content=receipt.model_dump(mode="json")
+        | ({"revision": "40"} if fault == "changed" else {}),
+        lineage=receipt.direct_lineage,
+    )
+    reads = ctx.reads.return_value
+    reads.get = AsyncMock(return_value=None if fault == "missing" else item)
+    latest = Mock(return_value=receipt)
+    monkeypatch.setitem(declaration.setup.__globals__, "read_latest_receipt", latest)
+    search = {
+        "history": {
+            "body_id": "sled",
+            "evidence_domain": "SHADOW",
+            "capability_id": "lab.slide",
+            "terms": ["滑动", "slide"],
+        },
+        "limit": 1,
+    }
+    for prompt in ["上次滑动的结果如何？", "What was the result of the last slide?"]:
+        result = asyncio.run(
+            memory.search_artifacts(
+                SearchRequest(
+                    scope_id="pc-b" if fault == "wrong_scope" else "pc-a",
+                    search={**search, "query": prompt},
+                    max_bytes=10 if fault == "budget" else 1000,
+                )
+            )
+        )
+        assert len(result.hits) == int(fault == "none")
+        if result.hits:
+            assert receipt.source_id in result.hits[0].text
+            assert receipt.digest_sha256 in result.hits[0].text
+            assert "FAILED" in result.hits[0].text
+    assert latest.call_count == (0 if fault == "wrong_scope" else 2)
+    latest.reset_mock()
+    for prompt in [
+        "现在滑动",
+        "上次滑动的结果如何？然后再滑动",
+        "上次其他车滑动的结果如何？",
+        "不要查上次滑动",
+        "last slider",
+        "last slide on another body",
+        "slide-2",
+    ]:
+        assert not asyncio.run(
+            memory.search_artifacts(
+                SearchRequest(scope_id="pc-a", search={**search, "query": prompt})
+            )
+        ).hits
+    latest.assert_not_called()
+    assert not asyncio.run(
+        memory.search_artifacts(SearchRequest(scope_id="pc-a", search={"query": "无关提问？"}))
+    ).hits
+    reads.list.assert_not_called()

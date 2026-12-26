@@ -8,9 +8,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from rosclaw.memory.physical_receipt import SOURCE_TYPE, ReceiptLocator, validate_powercontext_scope
 from rosclaw.storage.fact_delivery import bind_destination
 from rosclaw.utils.files import parse_json_object
+from rosclaw_receipts.physical import SOURCE_TYPE, ReceiptLocator, validate_powercontext_scope
 
 TARGET = "powercontext_receipt_sources"
 _MAX_RESPONSE_BYTES = 64 * 1024

@@ -12,8 +12,8 @@ import pytest
 from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
 from rosclaw.daemon.receipt_feed import receipt_fact
 from rosclaw.kernel.contracts import RECEIPT_SCHEMA_VERSION
-from rosclaw.memory.physical_receipt import FAMILY, SOURCE_TYPE, ReceiptLocator
 from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+from rosclaw_receipts.physical import FAMILY, SOURCE_TYPE, ReceiptLocator
 
 
 class Store:
@@ -676,7 +676,7 @@ def test_viewer_rejects_invalid_bindings_before_io(monkeypatch, socket, scope, t
 
 
 def test_verified_receipt_and_locator_use_the_same_powercontext_source_identity():
-    from rosclaw.memory.physical_receipt import HistoricalReceipt
+    from rosclaw_receipts.physical import HistoricalReceipt
 
     item = artifact(Store())
     receipt = HistoricalReceipt.model_validate(item["content"])
@@ -789,3 +789,32 @@ async def test_mcp_source_citations_only_for_verified_links(monkeypatch, status)
         assert "omissions.powercontext" in result["guidance"]
         assert "source_id" not in result["guidance"]
         assert ("withdrawn" in result["guidance"]) == (status == "ARTIFACT_WITHDRAWN")
+
+
+@pytest.mark.parametrize("fault", ["none", "changed", "missing", "duplicate", "scope", "tie"])
+def test_latest_receipt_requires_unique_current_evidence(monkeypatch, fault):
+    from rosclaw.memory.physical_receipt import _latest_receipt
+    from rosclaw_receipts.physical import HistorySelector
+
+    store = episode_store(monkeypatch)
+    if fault == "tie":
+        other = receipt_fact(
+            "lab", "a" * 64, 40, store.row["recorded_at"], {**store.receipt, "action_id": "another"}
+        )
+        monkeypatch.setattr(store, "search_receipt_facts", lambda *a, **kw: [store.row, other])
+    if fault in {"changed", "missing", "duplicate", "scope"}:
+        changed = receipt_fact("lab", "b" * 64, 41, store.row["recorded_at"], store.receipt)
+        rows = {
+            "changed": [changed],
+            "duplicate": [store.row] * 2,
+            "missing": [],
+            "scope": [{**store.row, "scope_id": "different"}],
+        }[fault]
+        monkeypatch.setattr(store, "read_receipt_facts", lambda filters: rows)
+    selector = HistorySelector(body_id="sled", evidence_domain="SHADOW", capability_id="lab.slide")
+    actual = _latest_receipt(store, "lab", selector)
+    if fault == "none":
+        assert actual.action_id == "slide-2"
+        assert actual.digest_sha256 == store.row["content_hash"]
+    else:
+        assert actual is None

@@ -5,24 +5,53 @@ PowerContext 1.6.2. The `physical-memory` family supports exact action ID
 lookup in generic search and Prepared Context. Each revision cites the
 original Source and the digest of the underlying SeekDB receipt.
 
-1. Install a matching ROSClaw Core wheel into the PowerContext server's Python
-   environment. Start PowerContext with access enforcement enabled.
-2. Create a PowerContext Scope whose members are allowed to see the selected
-   ROSClaw receipt collection. In the server environment, locate both bundled
-   declarations with `rosclaw memory powercontext-plugins`. For a dedicated
-   plugin directory, use the absolute path printed by that command as
-   `POWERCONTEXT_SERVER_PLUGINS_DIR`. If the server already loads other
-   plugins, copy only `rosclaw-physical-source` and `rosclaw-physical-memory`
-   from that path into its managed plugin directory. Check the loaded plugin
-   digests after upgrades. The command does not install or start PowerContext.
-3. Set `ROSCLAW_PC_SCOPE` to that PowerContext Scope ID and
+## Deploy the plugins
+
+Use two Python environments on the same host. Core uses MCP 2.x and
+PowerContext 1.6.2 Server uses FastMCP with MCP 1.x. The Core environment
+also serves the CLI and the agent's MCP server. No server dependency is
+needed there.
+
+With a matching installed Core wheel in `.venv`, run these commands from a
+deployment directory owned by the service operator. Pick a new output
+directory for each upgrade.
+
+```sh
+uv venv --python 3.12 .pc-server
+uv pip install --compile-bytecode --python .pc-server/bin/python 'powercontext[server,cli,seekdb]==1.6.2'
+export ROSCLAW_RECEIPT_PYTHON="$PWD/.venv/bin/python"
+export POWERCONTEXT_SERVER_PLUGINS_DIR="$PWD/pc-plugins"
+"$ROSCLAW_RECEIPT_PYTHON" -m rosclaw.entrypoint memory powercontext-plugins --export "$POWERCONTEXT_SERVER_PLUGINS_DIR"
+```
+
+The export includes each declaration and the portable receipt contracts
+covered by its plugin digest. Without `--export` the command prints the
+directory containing just the declarations. Keep the exported files and
+both virtual environments under deployment control. If other plugins are
+installed, stage both complete exported subdirectories alongside them.
+Replace both plugins and the matching Core reader together and restart
+the server. Verify both digests in `GET /v1/plugins`.
+
+1. Run PowerContext from `.pc-server` with access enforcement enabled.
+   Bind its service environment to the two absolute paths above. Point the
+   reader at the Core virtual environment's Python, preserving the venv
+   symlink. The reader uses isolated Python mode, so Core must be installed.
+2. Select a PowerContext Scope whose members can see the entire mapped
+   receipt collection. Set `ROSCLAW_PC_SCOPE` to that Scope ID and
    `ROSCLAW_MEMORY_SCOPE` to the ROSClaw scope in SeekDB. Set
-   `ROSCLAW_MEMORY_SEEKDB_URL` in the protected server environment. Give the
-   connector a SELECT-only account on the authorized receipt collection.
-4. Check both plugins in `GET /v1/plugins`. Deploy a new Scope if the
-   authorized audience or mapped receipt collection changes.
-   Give PowerContext's background processing principal contribution access to
-   the mapped Scope so it can create the searchable artifact revision.
+   `ROSCLAW_MEMORY_SEEKDB_URL` in the protected server environment. Use a
+   SELECT-only account on the authorized receipt collection.
+3. Configure contribution access for the background processing principal
+   in the mapped Scope. Verify a complete Source and Artifact readback
+   after startup. Cold plugin startup can initially return HTTP 503 even
+   when the server itself is ready. Record the first outcome separately.
+   Deploy a new Scope if the authorized audience or receipt mapping changes.
+
+Each Source or generation batch starts one bounded Core reader, which
+receives only the physical scope and database URL in its environment.
+Receipt locators travel over standard input. PowerContext credentials and
+the user's prompt stay out of the reader. Without a configured reader,
+Source delivery reports the store as unavailable.
 
 ## Receipt visibility and review
 
@@ -202,6 +231,51 @@ action ID in `query`, optionally setting `filters.body_id` and
 Expand the original receipt through `rosclaw memory action-receipt` using the
 printed identity in a trusted operator environment. Dispatch and authority
 stay with `rosclawd`.
+
+## Recall a previous result from a prompt
+
+For a host that supports PowerContext prompt recall, opt in with a
+`context_assembly` section like this one. Replace the example body, domain,
+capability and literal aliases with the identifiers for your deployment.
+
+```json
+{
+  "sections": [
+    {
+      "family": "physical-memory",
+      "limit": 1,
+      "search": {
+        "history": {
+          "body_id": "sled",
+          "evidence_domain": "SHADOW",
+          "capability_id": "lab.slide",
+          "terms": ["slide", "滑动"]
+        }
+      }
+    }
+  ]
+}
+```
+
+PowerContext 1.6.2's prompt lifecycle first resolves its scope. With access
+enforcement, this operation requires `server.observe` even with an explicit
+scope. The scoped search also needs read access. Use a separately provisioned
+hook identity where that visibility is appropriate. The direct viewer
+procedure above works without scope resolution.
+
+This section recognizes a bounded set of questions such as “What was the
+result of the last slide?” or “上次滑动的结果如何？”. It returns at most
+one result. An unrelated prompt, a negation, a live command, or a request
+naming another body supplies no history. The selector is a retrieval hint.
+PowerContext membership and the server's physical collection binding
+control access.
+
+The reader checks the newest matching SeekDB episode against its exact
+receipt. A tie, missing fact, changed evidence, unindexed revision or
+withdrawn artifact produces no passage. It never substitutes an older
+success. The passage identifies the direct Source and evidence digest.
+A historical outcome provides no authority to repeat the action. For
+specific actions, continue to use exact ID lookup without the history profile.
 
 ## Review a ContactPush simulation lesson
 

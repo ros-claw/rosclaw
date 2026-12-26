@@ -269,18 +269,42 @@ def cmd_memory_procedure(args: argparse.Namespace) -> int:
     return 0 if result["status"] == "FOUND" else 1
 
 
-def cmd_powercontext_plugins(_args: argparse.Namespace) -> int:
-    """Print the local plugin directory without importing or starting PowerContext."""
+def cmd_powercontext_plugins(args: argparse.Namespace) -> int:
+    """Locate declarations or stage a self-contained PowerContext plugin tree."""
+    import shutil
     import sys
+
+    import rosclaw_receipts
 
     core = Path(__file__).resolve().parents[1]
     root = core / "powercontext_data"
     if not root.exists() and core.parent.name == "src":
         root = core.parents[1] / "plugins" / "powercontext-physical"
-    for name in ("rosclaw-physical-source", "rosclaw-physical-memory"):
+    names = ("rosclaw-physical-source", "rosclaw-physical-memory")
+    for name in names:
         if not (root / name / "plugin.py").is_file():
             print("Incomplete PowerContext plugin bundle. Reinstall ROSClaw.", file=sys.stderr)
             return 2
+    if args.export is not None:
+        target = args.export.absolute()
+        contracts = Path(rosclaw_receipts.__file__).parent
+        try:
+            target.mkdir(mode=0o700)
+        except OSError:
+            print("Provide a new plugin directory in a writable parent.", file=sys.stderr)
+            return 2
+        try:
+            for name in names:
+                package = target / name / "rosclaw_receipts"
+                package.mkdir(parents=True)
+                shutil.copyfile(root / name / "plugin.py", package.parent / "plugin.py")
+                for module in ("__init__.py", "physical.py", "states.py"):
+                    shutil.copyfile(contracts / module, package / module)
+        except OSError:
+            shutil.rmtree(target, ignore_errors=True)
+            print("Cannot export the PowerContext plugin bundle.", file=sys.stderr)
+            return 2
+        root = target
     print(root)
     return 0
 
@@ -290,6 +314,12 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
 
     p = memory_subparsers.add_parser(
         "powercontext-plugins", help="Print the bundled physical Source and Artifact plugin directory"
+    )
+    p.add_argument(
+        "--export",
+        type=Path,
+        metavar="DIR",
+        help="Export both plugins and their portable contracts to a new directory",
     )
     p.set_defaults(v2=True, v2_handler=cmd_powercontext_plugins)
 

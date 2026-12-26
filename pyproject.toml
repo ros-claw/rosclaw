@@ -152,7 +152,7 @@ Documentation = "https://docs.rosclaw.io"
 [tool.hatch.build.targets.wheel]
 # Share the lightweight Body profiles with installed clients. Physics assets
 # are distributed by the optional MuJoCo plugin.
-include = ["/src/rosclaw/", "/e-urdf-zoo/*/*.yaml"]
+include = ["/src/rosclaw/", "/src/rosclaw_receipts/", "/e-urdf-zoo/*/*.yaml"]
 sources = {"src" = "", "e-urdf-zoo" = "rosclaw/eurdf_zoo_data"}
 # P0-5：构建戳被 .gitignore（不污工作树）——wheel 必须强制包含。
 artifacts = ["**/_build_stamp.json", "/src/rosclaw/skill/templates/default/.rosclaw/lock.yaml"]

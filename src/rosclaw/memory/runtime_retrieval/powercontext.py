@@ -10,13 +10,13 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from rosclaw.memory.physical_receipt import (
+from rosclaw.utils.files import parse_json_object
+from rosclaw_receipts.physical import (
     FAMILY,
     SOURCE_TYPE,
     HistoricalReceipt,
     validate_powercontext_scope,
 )
-from rosclaw.utils.files import parse_json_object
 
 ArtifactLookup = Callable[[HistoricalReceipt, float], dict[str, Any]]
 _MAX_BYTES = 64 * 1024

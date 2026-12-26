@@ -2,10 +2,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from rosclaw.memory.physical_receipt import SOURCE_TYPE, ReceiptLocator
 from rosclaw.storage.outbox import OutboxStore
 from rosclaw.storage.pc_receipt_delivery import PowerContextReceiptDelivery, bind_powercontext
 from rosclaw.storage.receipt_facts import TARGET, flush_daemon_receipts
+from rosclaw_receipts.physical import SOURCE_TYPE, ReceiptLocator
 
 
 @pytest.fixture

@@ -36,8 +36,13 @@ SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
 (
   cd "${WORKSPACE}"
   plugin_root="$("${CLI}" memory powercontext-plugins)"
+  deployed="$("${CLI}" memory powercontext-plugins --export "$WORKSPACE/pc-plugins")"
   for plugin in rosclaw-physical-source rosclaw-physical-memory; do
     cmp "$ROOT/plugins/powercontext-physical/$plugin/plugin.py" "$plugin_root/$plugin/plugin.py"
+    cmp "$plugin_root/$plugin/plugin.py" "$deployed/$plugin/plugin.py"
+    for module in __init__ physical states; do
+      cmp "$ROOT/src/rosclaw_receipts/$module.py" "$deployed/$plugin/rosclaw_receipts/$module.py"
+    done
   done
   mkdir project
   "${CLI}" agent plugins host-plugins --project-root project --workspace "${ROSCLAW_HOME}" --daemon-socket "${SOCKET}"

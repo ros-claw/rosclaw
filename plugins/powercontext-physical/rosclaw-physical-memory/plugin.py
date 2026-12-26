@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import re
 
 from powercontext.plugins import (
     ArtifactPlugin,
@@ -21,18 +22,22 @@ from powercontext.plugins import (
     SearchRequest,
     SearchResult,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from rosclaw.kernel.contracts import EvidenceDomain
-from rosclaw.memory.physical_receipt import (
+from rosclaw_receipts.physical import (
     FAMILY,
+    MAX_BATCH,
     PROJECTION,
     SOURCE_TYPE,
     HistoricalReceipt,
+    HistorySelector,
     Identifier,
     ReceiptLocator,
-    read_confirmed_receipt,
+    ReceiptStoreUnavailableError,
+    read_confirmed_receipts,
+    read_latest_receipt,
 )
+from rosclaw_receipts.states import EvidenceDomain
 
 
 class SearchFilters(BaseModel):
@@ -41,20 +46,71 @@ class SearchFilters(BaseModel):
     evidence_domain: EvidenceDomain | None = None
 
 
+_ACTION_ID = TypeAdapter(Identifier)
+
+
 class ExactSearch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    query: Identifier
+    query: str = Field(min_length=1, max_length=8192)
     filters: SearchFilters = Field(default_factory=SearchFilters)
     limit: int = Field(default=5, strict=True, ge=1, le=16)
+
+
+class HistoryProfile(HistorySelector):
+    terms: list[str] = Field(min_length=1, max_length=16)
+
+    def matches(self, prompt: str) -> bool:
+        """Only recognize a complete question about the previous result.
+
+        A substring match would attribute a different body's result, a negation,
+        or an action request to this profile. Terms are literals, never regexes.
+        """
+        for term in self.terms:
+            if not 2 <= len(term) <= 64 or term != term.strip() or not term.isprintable():
+                return False
+        names = "|".join(re.escape(term) for term in self.terms)
+        return (
+            re.fullmatch(
+                rf"(?:(?:请问|请查一下|回顾一下)?上(?:一)?次(?:的)?\s*(?:{names})\s*(?:的)?"
+                r"(?:执行)?(?:结果|记录|情况)(?:如何|是什么|怎么样|怎样)?"
+                rf"|(?:what was the (?:result|outcome) of|show(?: me)?|recall) "
+                rf"(?:the )?(?:last|previous) (?:{names})(?: result| outcome)?)"
+                r"[?？.。]?",
+                prompt.strip(),
+                re.IGNORECASE,
+            )
+            is not None
+        )
+
+
+class HistorySearch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=8192)
+    history: HistoryProfile
+    limit: int = Field(default=1, strict=True, ge=1, le=16)
 
 
 def action_tag(action_id: str) -> str:
     return hashlib.sha256(action_id.encode()).hexdigest()
 
 
+def active_receipt(item: ArtifactSnapshot | None) -> HistoricalReceipt | None:
+    if (
+        item is None
+        or item.lifecycle_state != "active"
+        or item.merged_into_id is not None
+        or item.replacement_artifact_id is not None
+    ):
+        return None
+    return direct_receipt(item)
+
+
 def direct_receipt(item: ArtifactSnapshot) -> HistoricalReceipt | None:
     """Only canonical revisions backed by a single receipt Source qualify."""
-    receipt = HistoricalReceipt.model_validate(item.content)
+    try:
+        receipt = HistoricalReceipt.model_validate(item.content)
+    except ValidationError:
+        return None
     if (
         item.ref.family != FAMILY
         or item.ref.artifact_id != receipt.artifact_id
@@ -77,7 +133,7 @@ class PhysicalMemory:
     async def generate(self, request: GenerateRequest, writer: ArtifactWriter) -> None:
         if request.scope_id != self.pc_scope:
             raise InvalidContent("Scope has no physical memory binding")
-        checked = []
+        locators = []
         for source in request.sources:
             locator = ReceiptLocator.model_validate(source.projection)
             if (
@@ -86,9 +142,14 @@ class PhysicalMemory:
                 or source.ref.locator is not None
             ):
                 raise InvalidContent("Source identity differs from its receipt locator")
-            receipt = await asyncio.to_thread(
-                read_confirmed_receipt, self.receipt_scope, self.url, locator
-            )
+            locators.append(locator)
+        if not locators:
+            return
+        receipts = await asyncio.to_thread(
+            read_confirmed_receipts, self.receipt_scope, self.url, locators
+        )
+        checked = []
+        for source, receipt in zip(request.sources, receipts, strict=True):
             if receipt is None or receipt.scope_id != self.receipt_scope:
                 raise InvalidContent("Committed receipt no longer matches the Source")
             checked.append((receipt, source.ref))
@@ -118,15 +179,45 @@ class PhysicalMemory:
         async with writer.transaction() as tx:
             await tx.set_lifecycle(request.artifact_id, "deprecated")
 
+    async def _history(self, request: SearchRequest, search: HistorySearch) -> SearchResult:
+        if not search.history.matches(search.query):
+            return SearchResult()
+        selector = HistorySelector.model_validate(search.history.model_dump(exclude={"terms"}))
+        try:
+            receipt = await asyncio.to_thread(
+                read_latest_receipt, self.receipt_scope, self.url, selector
+            )
+        except ReceiptStoreUnavailableError:
+            return SearchResult()
+        if receipt is None:
+            return SearchResult()
+        # Resolve exactly the SQL winner. Never search for a substitute when
+        # the latest artifact was withdrawn, replaced or is still being built.
+        item = await self.ctx.reads(request.scope_id).get(receipt.artifact_id)
+        if active_receipt(item) != receipt:
+            return SearchResult()
+        passage = receipt.render()
+        if request.max_bytes is not None and len(passage.encode()) > request.max_bytes:
+            return SearchResult()
+        return SearchResult(hits=[SearchHit(ref=item.ref, text=passage)])
+
     async def search_artifacts(self, request: SearchRequest) -> SearchResult:
         if request.scope_id != self.pc_scope:
             return SearchResult()
         try:
+            if "history" in request.search:
+                return await self._history(request, HistorySearch.model_validate(request.search))
             search = ExactSearch.model_validate(request.search)
         except ValidationError:
             raise InvalidContent(
-                "Use an exact action ID, optional body and domain filters, and a limit of 1–16"
+                "Use an action ID with optional filters or a configured history profile"
             ) from None
+        # Prepared Context passes the whole prompt to every enabled family.
+        # An unrelated prompt must not invalidate the other sections.
+        try:
+            _ACTION_ID.validate_python(search.query)
+        except ValidationError:
+            return SearchResult()
         hits = []
         remaining = request.max_bytes
         reads = self.ctx.reads(request.scope_id)
@@ -134,13 +225,7 @@ class PhysicalMemory:
         if page.next_cursor:
             raise InvalidContent("Action ID has too many matching receipts")
         for item in page.items:
-            if (
-                item.lifecycle_state != "active"
-                or item.merged_into_id is not None
-                or item.replacement_artifact_id is not None
-            ):
-                continue
-            receipt = direct_receipt(item)
+            receipt = active_receipt(item)
             if (
                 receipt is None
                 or receipt.scope_id != self.receipt_scope
@@ -178,7 +263,7 @@ async def setup(ctx: PluginContext) -> PhysicalMemory:
 plugin = ArtifactPlugin(
     family=FAMILY,
     scopes=(os.environ.get("ROSCLAW_PC_SCOPE") or "rosclaw-unconfigured",),
-    inputs=Inputs(source_types=(SOURCE_TYPE,), projection=PROJECTION, max_sources=50),
+    inputs=Inputs(source_types=(SOURCE_TYPE,), projection=PROJECTION, max_sources=MAX_BATCH),
     on_sources=True,
     timeout_seconds=60,
     transaction_timeout_seconds=10,
