@@ -25,7 +25,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from .features import TelemetrySample, compute_windows
+from .features import TelemetrySample, compute_windows, current_observations
 from .models import (
     OperatingRegime,
     RegimeLabel,
@@ -78,8 +78,16 @@ class CurrentRegimeBuilder:
         coverage = self._coverage(missing)
         confidence = round(self._confidence(label, coverage, fired), 4)
 
+        recent = samples[-short.sample_count :]
+        tracking = current_observations(recent, "position_error")
         evidence_refs = [
-            ref for s in samples[-short.sample_count :] for ref in (s.evidence_ref, s.position_ref) if ref
+            ref
+            for i, sample in enumerate(recent)
+            for ref in (
+                sample.evidence_ref,
+                sample.position_ref if i >= len(recent) - len(tracking) else None,
+            )
+            if ref
         ]
         return OperatingRegime(
             regime_id=new_regime_id(),
@@ -188,8 +196,8 @@ class CurrentRegimeBuilder:
         # either the full configured window, or a whole short window of
         # samples when the session itself is younger than the window.
         slope_window_ok = (
-            short.window_elapsed_sec >= t.temperature_slope_min_window_sec
-            or short.sample_count >= t.short_window_rounds
+            short.temperature_elapsed_sec >= t.temperature_slope_min_window_sec
+            or short.temperature_count >= t.short_window_rounds
         )
         if slope is not None and slope >= t.temperature_slope_drift_c_per_min and slope_window_ok:
             fired.append(f"temperature_slope={slope:.3f}>={t.temperature_slope_drift_c_per_min}")

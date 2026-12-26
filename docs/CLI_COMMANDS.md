@@ -300,6 +300,12 @@ configuration. The result is evidence for planning.
 
 当录制里有 `runtime` 来源的 `physical_feedback_event` 时，回放可以使用带明确回合、手别和单位的核验帧。沿用 `PhysicalFeedbackPayload`，约定在 `payload.metadata` 中记录 `phase=verification`、`position_unit=rh56_rs485_raw` 和 `round_id`。每手每回合只认一个核验帧，帧和事件各有唯一 ID。记录时钟与采样时钟必须能对应到同一回合，最早在帧写入后参与复核。旧录制缺少这些信息时保持缺测。
 
+`regime status`、`regime explain`、`regime replay` 与 `how decide` 的 `verification` 字段报告核验帧状态。核验位置与温度各自只用截至本轮连续有效的观测。缺帧、串口超时、关节缺测或帧过期会中断相应窗口，后续新样本从头累计。回合结论最早在回合结束、核验和结果记录均已可用时出现。回放按录制顺序检查时间，发现倒退或跨回合重叠时拒绝拼接。
+
+显式标注采集时钟时，健康检查、逐回合核验和结算各用专用流。使用 Practice 信封的 `stream_id`、`clock_id`（`utc` 或 `host_utc`）、`clock_epoch`、`source_timestamp_ns`。同手参与融合的显式时钟和 epoch 必须相同。流内的 `source_sequence` 如有记录须连续递增，坐标系和标定版本须稳定。发生重置或切换后，按新的独立录制复核。信封的 `frame_id` 标识坐标系，载荷的 `frame_id` 标识单次采样。
+
+核验帧从采集到最后已记录的接收、日志或持久化时间的延迟，计入已知 `sync_error_ns` 后最多 500 毫秒，沿用 Practice 的离线数据质量默认值。温度只关联开始前最近 20 秒内已可用的健康检查，对应 RH56 RPS 默认单回合预算。旧录制可按同回合的载荷秒时间与记录时间回读，未记载的时钟代次和误差界保持未知。这些限值只用于历史分析，不改变控制租约、现场保护或动作授权。
+
 `target` 和 `actual` 使用同一关节的 RS485 原始计数，`position_error` 等于目标减实测。回放核对三者，将每轮的误差绝对值用于窗口 P95。指定关节时只使用该关节，无指定时用手内已核验关节的最大值。时间不符、超时、非原始计数或数值矛盾不产生测量，重复帧及归属冲突会中止回放。
 
 热机复核需要温度、位置误差和近期失败率，以及匹配任务和身体的已验证历史。带 `thermal_history_review` 的建议只提示复核历史，`suggested_patch` 为空。回放结果不代表现场设备状态。

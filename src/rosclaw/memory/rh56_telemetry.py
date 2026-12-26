@@ -48,16 +48,125 @@ def temperature(payload: dict[str, Any], hand: str) -> float | None:
     return max((float(v) for v in temps.values() if finite_number(v)), default=None)
 
 
+# Bound an RH56 health sample to at most one nominal round budget. This
+# limits historical attribution only. It does not change a device lease.
+MAX_HEALTH_AGE_S = 20
+_NS = 1_000_000_000
+_CONTEXT = (
+    "clock_id",
+    "clock_epoch",
+    "stream_id",
+    "frame_id",
+    "calibration_revision",
+    "tf_revision",
+    "map_revision",
+)
+
+
+class CaptureTrack:
+    """Check one dedicated per-hand stream in recorder order, before any time lookup."""
+
+    def __init__(self) -> None:
+        self.previous: dict[str, Any] | None = None
+
+    def observe(self, event: dict[str, Any]) -> dict[str, Any]:
+        from rosclaw.practice.schemas import PracticeCaptureMetadata
+
+        # Only declarative capture fields belong here. The recording sequence
+        # and the payload's unique frame identifier have different meanings.
+        capture = {
+            k: event[k] for k in PracticeCaptureMetadata.model_fields if event.get(k) is not None
+        }
+        if capture:
+            from pydantic import ValidationError
+
+            try:
+                PracticeCaptureMetadata.model_validate(capture, strict=True)
+            except ValidationError as exc:
+                field = exc.errors(include_input=False)[0]["loc"][0]
+                raise RecordingIdentityError(f"invalid capture {field}") from None
+            if capture.keys() - {"received_timestamp_ns", "persisted_timestamp_ns"}:
+                for key in ("clock_id", "clock_epoch", "stream_id", "source_timestamp_ns"):
+                    if key not in capture:
+                        raise RecordingIdentityError(f"missing capture {key}")
+                if capture["clock_id"] not in ("utc", "host_utc"):
+                    raise RecordingIdentityError("unsupported capture clock_id")
+                for key in _CONTEXT:
+                    if key != "clock_epoch" and key in capture and not capture[key].strip():
+                        raise RecordingIdentityError(f"invalid capture {key}")
+            if capture.get("sync_error_ns", 0) > _frame_budget_ns():
+                raise RecordingIdentityError("excessive sync_error_ns")
+            available_ns(event)
+        previous = self.previous
+        if previous is not None:
+            for key in _CONTEXT:
+                if previous.get(key) != capture.get(key):
+                    raise RecordingIdentityError(f"capture {key} changed")
+            if "source_timestamp_ns" in capture:
+                if capture["source_timestamp_ns"] < previous["source_timestamp_ns"]:
+                    raise RecordingIdentityError("source_timestamp_ns regressed")
+                before, after = previous.get("source_sequence"), capture.get("source_sequence")
+                if (before is None) != (after is None) or (before is not None and after <= before):
+                    raise RecordingIdentityError("invalid source_sequence")
+                if before is not None and after != before + 1:
+                    raise RecordingIdentityError(f"source_sequence_gap: {after - before - 1}")
+        self.previous = capture
+        return capture
+
+
+def _frame_budget_ns() -> int:
+    from rosclaw.practice.data_quality import DEFAULT_MAX_STALE_FRAME_AGE_S
+
+    return int(DEFAULT_MAX_STALE_FRAME_AGE_S * _NS)
+
+
+def available_ns(event: dict[str, Any]) -> int:
+    """Last explicitly recorded time. Source and receive precede persistence."""
+    ns = event.get("timestamp_ns")
+    if type(ns) is not int or not 0 <= ns < 2**64:
+        raise RecordingIdentityError("invalid recorder timestamp_ns")
+    if event.get("timestamp_utc") is not None:
+        from rosclaw.contracts.common import fact_time_key
+        from rosclaw.practice.schemas import utc_from_ns
+
+        utc = event["timestamp_utc"]
+        if not isinstance(utc, str) or fact_time_key(utc) != fact_time_key(utc_from_ns(ns)):
+            raise RecordingIdentityError("conflicting recorder timestamp_utc")
+    source = event.get("source_timestamp_ns")
+    if source is not None and (type(source) is not int or not 0 <= source <= ns):
+        raise RecordingIdentityError("invalid source_timestamp_ns")
+    receive = event.get("received_timestamp_ns")
+    if receive is not None:
+        if (
+            type(receive) is not int
+            or not 0 <= receive < 2**64
+            or (source is not None and receive < source)
+        ):
+            raise RecordingIdentityError("invalid received_timestamp_ns")
+        ns = max(ns, receive)
+    persisted = event.get("persisted_timestamp_ns")
+    if persisted is None:
+        return ns
+    if type(persisted) is not int or not ns <= persisted < 2**64:
+        raise RecordingIdentityError("invalid persisted_timestamp_ns")
+    return persisted
+
+
 class HandTemperatures:
     """Index observations once, never admitting a later sample as evidence."""
 
     def __init__(self, events: list[dict[str, Any]]):
-        self._series: dict[str, list[tuple[float, float]]] = {"left": [], "right": []}
-        for event in events:
+        self._series: dict[str, list[tuple[int, float | None, int, int]]] = {
+            "left": [],
+            "right": [],
+        }
+        self._order = {id(event): index for index, event in enumerate(events)}
+        tracks = {side: CaptureTrack() for side in self._series}
+        for index, event in enumerate(events):
             if event.get("event_type") != "health_check":
                 continue
             payload = payload_of(event)
-            health_hands(event)
+            hands = health_hands(event)
             ns = event.get("timestamp_ns")
             if ns is not None and (not finite_number(ns) or ns < 0):
                 continue
@@ -66,19 +175,32 @@ class HandTemperatures:
             # timestamps also decode as zero and must stay unobserved.
             if timestamp <= 0 and not (ns == 0 and payload.get("runtime_s") == 0):
                 continue
-            for hand, rows in self._series.items():
-                temp = temperature(payload, hand)
-                if temp is not None:
-                    rows.append((timestamp, temp))
-        for rows in self._series.values():
-            rows.sort(key=itemgetter(0))
+            for hand in hands:
+                capture = tracks[hand].observe(event)
+                available = available_ns(event) if ns is not None else round(timestamp * _NS)
+                observed = capture.get("source_timestamp_ns", available) - capture.get(
+                    "sync_error_ns", 0
+                )
+                rows = self._series[hand]
+                if rows and available < rows[-1][0]:
+                    raise RecordingIdentityError("health check recorder clock regressed")
+                rows.append((available, temperature(payload, hand), observed, index))
 
-    def at(self, hand: str | None, timestamp: float) -> float | None:
+    def at(
+        self, hand: str | None, timestamp: float, *, before: dict[str, Any] | None = None
+    ) -> float | None:
         if not hand or not finite_number(timestamp) or timestamp <= 0:
             return None
         rows = self._series.get(hand, [])
-        index = bisect_right(rows, timestamp, key=itemgetter(0))
-        return rows[index - 1][1] if index else None
+        stop = len(rows)
+        if before is not None:
+            stop = bisect_right(rows, self._order[id(before)], key=itemgetter(3))
+        at_ns = round(timestamp * _NS)
+        index = bisect_right(rows, at_ns, hi=stop, key=itemgetter(0))
+        if not index:
+            return None
+        _, temp, observed, _ = rows[index - 1]
+        return temp if 0 <= at_ns - observed <= MAX_HEALTH_AGE_S * _NS else None
 
 
 def round_key(event: dict[str, Any]) -> str | None:
@@ -213,8 +335,16 @@ class VerificationFrames:
         frame_ids: set[str] = set()
         event_ids: set[str] = set()
         body = f"rh56_{hand}_01"
+        self._capture: dict[str, dict[str, Any]] = {}
+        track = CaptureTrack()
+        resolved: set[str | None] = set()
         for event in events:
-            if event.get("event_type") != "physical_feedback_event" or event.get("source") != "runtime":
+            if event.get("event_type") == "rps.stress.round.resolved":
+                resolved.add(round_key(event))
+            if (
+                event.get("event_type") != "physical_feedback_event"
+                or event.get("source") != "runtime"
+            ):
                 continue
             payload = payload_of(event)
             meta = payload.get("metadata")
@@ -234,45 +364,85 @@ class VerificationFrames:
                 continue
             if key in self._frames or event_id in event_ids or frame_id in frame_ids:
                 raise RecordingIdentityError("ambiguous RH56 verification frame")
+            if key in resolved:
+                raise RecordingIdentityError("verification appended after resolved round")
+            self._capture[key] = track.observe(event)
             frame_ids.add(frame_id)
             event_ids.add(event_id)
             self._frames[key] = event
 
-    def error(
+    def measure(
         self, event: dict[str, Any], row: dict[str, Any], joint: str | None
-    ) -> tuple[float, str, float] | None:
+    ) -> tuple[float | None, dict[str, Any]]:
         """One signed target-minus-actual check per recorded joint, in RS485 counts."""
         if not self._frames:
-            return None
+            return None, {"status": "missing"}
         from rosclaw.body.rh56.constants import RS485_ACTUATOR_ORDER, RS485_POSITION_RANGE
         from rosclaw.practice.storage.events import RECORDING_FIELDS
 
         key = round_key(event)
-        frame = self._frames.get(key) if key else None
-        if frame is None or any(
+        if not key or key not in self._frames:
+            return None, {"status": "missing"}
+        frame = self._frames[key]
+        capture = self._capture[key]
+        report = {
+            **capture,
+            "event_id": frame["event_id"],
+            "timestamp_ns": frame.get("timestamp_ns"),
+            "status": "invalid",
+        }
+        if any(
             event.get(k) is not None and event[k] != frame.get(k)
             for k in (*RECORDING_FIELDS, "action_id")
         ):
-            return None
+            return None, {"status": "unbound"}
         if event.get("event_id") == frame["event_id"]:
             raise RecordingIdentityError("verification event ID aliases its round")
         data = payload_of(frame)
-        if data["metadata"].get("position_unit") != "rh56_rs485_raw" or data.get("serial_timeout") is not False:
-            return None
-        # Require source and recorder clocks to agree on the same bounded
-        # interval. The observation becomes available only when recorded.
+        if data["metadata"].get("position_unit") != "rh56_rs485_raw":
+            return None, report
+        if data.get("serial_timeout") is not False:
+            return None, {**report, "status": "serial_timeout"}
         stamp, ns = data.get("timestamp"), frame.get("timestamp_ns")
         end, resolved_ns = row.get("ended_at"), event.get("timestamp_ns")
         if not (
-            finite_number(stamp) and finite_number(end)
-            and type(ns) is int and type(resolved_ns) is int
+            finite_number(stamp)
+            and finite_number(end)
+            and type(ns) is int
+            and type(resolved_ns) is int
             and 0 < ns <= resolved_ns < 2**64
-            and row["started_at"] <= stamp <= ns / 1e9 <= end
+            and row["started_at"] <= stamp <= ns / _NS <= end
         ):
-            return None
-        errors, targets, actuals = data.get("position_error"), data.get("target"), data.get("actual")
-        if not isinstance(errors, dict) or not isinstance(targets, dict) or not isinstance(actuals, dict):
-            return None
+            return None, report
+        source = capture.get("source_timestamp_ns", round(stamp * _NS))
+        if "source_timestamp_ns" in capture and source / _NS != stamp:
+            raise RecordingIdentityError("source_timestamp_ns conflicts with payload")
+        available = available_ns(frame)
+        if available > resolved_ns or available > round(end * _NS):
+            raise RecordingIdentityError("received or persisted_timestamp_ns after round")
+        uncertainty = capture.get("sync_error_ns", 0)
+        if source - uncertainty < round(row["started_at"] * _NS) or source + uncertainty > round(
+            end * _NS
+        ):
+            return None, {**report, "status": "clock_uncertain"}
+        report["available_ns"] = available
+        # Do not imply a known synchronization error for legacy captures.
+        report["age_ns"] = available - source
+        if "sync_error_ns" in capture:
+            report["age_upper_bound_ns"] = available - source + uncertainty
+        if available - source + uncertainty > _frame_budget_ns():
+            return None, {**report, "status": "stale"}
+        errors, targets, actuals = (
+            data.get("position_error"),
+            data.get("target"),
+            data.get("actual"),
+        )
+        if (
+            not isinstance(errors, dict)
+            or not isinstance(targets, dict)
+            or not isinstance(actuals, dict)
+        ):
+            return None, report
         low, high = RS485_POSITION_RANGE
         magnitudes = []
         for name, error in errors.items():
@@ -280,11 +450,14 @@ class VerificationFrames:
                 continue
             target, actual = targets.get(name), actuals.get(name)
             if (
-                name not in RS485_ACTUATOR_ORDER or not finite_number(error)
+                name not in RS485_ACTUATOR_ORDER
+                or not finite_number(error)
                 or not all(finite_number(v) and low <= v <= high for v in (target, actual))
                 or target - actual != error
             ):
-                return None
+                return None, report
             if joint is None or name == joint:
                 magnitudes.append(abs(float(error)))
-        return (max(magnitudes), frame["event_id"], ns / 1e9) if magnitudes else None
+        if not magnitudes:
+            return None, {**report, "status": "missing_joint"}
+        return max(magnitudes), {**report, "status": "observed"}

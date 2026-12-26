@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -32,10 +33,12 @@ class TelemetrySample:
     evidence_ref: str | None = None
     position_ref: str | None = None
     position_recorded_at: float | None = None
+    resolved_at: float | None = None
+    verification: dict[str, Any] = field(default_factory=dict, compare=False)
 
     @property
     def available_at(self) -> float:
-        return self.position_recorded_at if self.position_recorded_at is not None else self.timestamp
+        return max(self.timestamp, self.position_recorded_at or 0.0, self.resolved_at or 0.0)
 
 
 @dataclass
@@ -44,6 +47,8 @@ class WindowStats:
 
     sample_count: int = 0
     temperature_last: float | None = None
+    temperature_count: int = 0
+    temperature_elapsed_sec: float = 0.0
     temperature_slope_c_per_min: float | None = None
     position_error_mean: float | None = None
     position_error_p95: float | None = None
@@ -84,6 +89,14 @@ def _slope_c_per_min(points: list[tuple[float, float]]) -> float | None:
     return sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True)) / denom
 
 
+def current_observations(samples: list[TelemetrySample], feature: str) -> list[TelemetrySample]:
+    """Only a continuous suffix describes the current sensor after a drop."""
+    for i in range(len(samples) - 1, -1, -1):
+        if getattr(samples[i], feature) is None:
+            return samples[i + 1 :]
+    return samples
+
+
 def compute_window(samples: list[TelemetrySample]) -> WindowStats:
     """Aggregate one window; missing data is reported, never defaulted."""
     stats = WindowStats(sample_count=len(samples))
@@ -91,15 +104,26 @@ def compute_window(samples: list[TelemetrySample]) -> WindowStats:
         stats.missing = ["all"]
         return stats
 
-    temps = [(s.timestamp, s.temperature_c) for s in samples if s.temperature_c is not None]
+    temps = [
+        (s.timestamp, s.temperature_c)
+        for s in current_observations(samples, "temperature_c")
+        if s.temperature_c is not None
+    ]
     if temps:
         stats.temperature_last = temps[-1][1]
+        stats.temperature_count = len(temps)
+        stats.temperature_elapsed_sec = temps[-1][0] - temps[0][0]
         stats.temperature_slope_c_per_min = _slope_c_per_min(temps)
     else:
         stats.missing.append("temperature_c")
+    if stats.temperature_slope_c_per_min is None:
         stats.missing.append("temperature_slope_c_per_min")
 
-    pos_errors = [s.position_error for s in samples if s.position_error is not None]
+    pos_errors = [
+        s.position_error
+        for s in current_observations(samples, "position_error")
+        if s.position_error is not None
+    ]
     if pos_errors:
         stats.position_error_mean = sum(pos_errors) / len(pos_errors)
         stats.position_error_p95 = percentile(pos_errors, 0.95)

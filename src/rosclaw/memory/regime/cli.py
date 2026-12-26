@@ -62,10 +62,18 @@ def _inspect(args: argparse.Namespace, *, explain: bool) -> int:
     except (OSError, ValueError) as exc:
         _emit({"ok": False, "error": str(exc)})
         return 2
-    regime = builder.build(samples, now=samples[-1].available_at, **builder_identity(scope, samples))
+    regime = builder.build(
+        samples, now=samples[-1].available_at, **builder_identity(scope, samples)
+    )
     result = {"explanation": explain_regime(regime)} if explain else {"regime": regime.to_dict()}
     _emit(
-        {"session_dir": str(directory), "sample_count": len(samples), "recording": scope, **result}
+        {
+            "session_dir": str(directory),
+            "sample_count": len(samples),
+            "recording": scope,
+            "verification": samples[-1].verification,
+            **result,
+        }
     )
     return 0
 
@@ -103,6 +111,7 @@ def cmd_regime_replay(args: argparse.Namespace) -> int:
         timeline.append(
             {
                 "round": index,
+                "verification": samples[index - 1].verification,
                 "timestamp": samples[index - 1].available_at,
                 "regime_label": regime.regime_label,
                 "confidence": regime.confidence,

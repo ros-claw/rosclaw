@@ -116,6 +116,7 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
         output = {
             "action": decision.action.value,
             "recording": scope,
+            "verification": samples[-1].verification,
             "source_ref": source_ref,
             "evidence_domain": EvidenceDomain.REPLAY.value,
             "contract_id": contract.contract_id,

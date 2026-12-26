@@ -107,7 +107,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                             ),
                             round_id=round_id,
                             round_index=_round_index(round_id),
-                            temperature=temperatures.at(hand, _event_time(gesture_event)),
+                            temperature=temperatures.at(hand, _event_time(gesture_event), before=gesture_event),
                             evidence=[event.get("event_id"), gesture_event.get("event_id")],
                             source_event=gesture_event,
                         )
@@ -129,7 +129,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         ),
                         round_id=round_id,
                         round_index=_round_index(round_id),
-                        temperature=temperatures.at(hand, _event_time(event)),
+                        temperature=temperatures.at(hand, _event_time(event), before=event),
                         evidence=[event.get("event_id")],
                         source_event=event,
                     )
@@ -160,7 +160,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         failure_reason=payload.get("failure_reason") or "unverified",
                         round_id=round_id,
                         round_index=_round_index(round_id),
-                        temperature=temperatures.at(hand, _event_time(event)),
+                        temperature=temperatures.at(hand, _event_time(event), before=event),
                         evidence=[event.get("event_id")],
                         source_event=event,
                     )
@@ -393,7 +393,7 @@ def _invalid_temperatures(events: list[dict[str, Any]], body_id: str | None) -> 
             hand = event_hand(source, body_id=body_id) if failed else links.hand(event)
             if not hand or hand in out:
                 continue
-            temp = temperatures.at(hand, _event_time(source))
+            temp = temperatures.at(hand, _event_time(source), before=source)
             if temp is not None:
                 out[hand] = temp
     return out

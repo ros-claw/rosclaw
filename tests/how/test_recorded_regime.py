@@ -46,8 +46,8 @@ def test_status_and_replay_have_the_same_source_time_and_scope(tmp_path, capsys)
     assert regime.cmd_regime_status(args) == 0
     snapshot = json.loads(capsys.readouterr().out)
     result = snapshot["regime"]
-    assert result["timestamp"] == T0 + 132
-    assert result["session_elapsed_sec"] == 72
+    assert result["timestamp"] == T0 + 133.5
+    assert result["session_elapsed_sec"] == 73.5
     assert all(result[k] == v for k, v in scope.items())
     assert snapshot["recording"]["session_id"] == "sess_p"
     assert regime.cmd_regime_replay(args) == 0
@@ -132,7 +132,7 @@ def test_decide_reads_one_snapshot_for_timing_and_retrieval(tmp_path, monkeypatc
     output = json.loads(capsys.readouterr().out)
     assert len(reads) == 1
     assert output["recording"]["policy_id"] == "v1"
-    assert output["regime"]["timestamp"] == T0 + 132
+    assert output["regime"]["timestamp"] == T0 + 133.5
     assert output["action"] == "ABSTAIN"
 
 
@@ -469,12 +469,13 @@ def test_verification_feedback_reaches_regime_and_how_with_its_own_evidence(tmp_
     assert regime.cmd_regime_status(args) == 0
     snapshot = json.loads(capsys.readouterr().out)["regime"]
     assert snapshot["position_error_p95"] == 23
-    assert snapshot["timestamp"] == T0 + 132.5
+    # The resolution carries the outcome; it was logged one second after feedback.
+    assert snapshot["timestamp"] == T0 + 133.5
     assert "position_error" not in snapshot["missing_features"]
     assert {"feedback_20", "evt_0010"} <= set(snapshot["evidence_refs"])
     assert regime.cmd_regime_replay(args) == 0
     timeline = json.loads(capsys.readouterr().out)["timeline"]
-    assert timeline[0]["timestamp"] == T0 + 60.5
+    assert timeline[0]["timestamp"] == T0 + 61.5
     assert timeline[-1]["timestamp"] == snapshot["timestamp"]
     assert timeline[-1]["position_error_p95"] == 23
     store = InMemoryStructuredStore()
@@ -629,3 +630,391 @@ def test_recorded_thermal_review_rechecks_the_sql_history_after_removal(
         assert raw.read_bytes() == original
     finally:
         client.disconnect()
+
+
+def _clocked_recording(root):
+    raw = _hot_recording(root)
+    rows = list(map(json.loads, raw.read_text().splitlines()))
+    for i, frame in enumerate(rows[2::3]):
+        ns = frame["timestamp_ns"]
+        frame.update(
+            stream_id="right-verification",
+            clock_id="utc",
+            clock_epoch=8,
+            source_timestamp_ns=ns,
+            source_sequence=i,
+            sync_error_ns=0,
+            received_timestamp_ns=ns,
+            persisted_timestamp_ns=ns + 10_000_000,
+            frame_id="right-base",
+            calibration_revision="v1",
+        )
+    return raw, rows
+
+
+def _write_rows(raw, rows):
+    raw.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+@pytest.mark.parametrize(
+    "field,value,reason",
+    [
+        ("clock_epoch", 9, "clock_epoch"),
+        ("clock_epoch", True, "clock_epoch"),
+        ("clock_id", "monotonic", "clock_id"),
+        ("clock_id", "host_utc", "clock_id"),
+        ("source_sequence", 8, "source_sequence"),
+        ("source_sequence", 11, "source_sequence_gap"),
+        ("source_sequence", None, "source_sequence"),
+        ("stream_id", "different-hand", "stream_id"),
+        ("source_timestamp_ns", int(T0 * 1e9), "source_timestamp_ns"),
+        ("source_timestamp_ns", "123", "source_timestamp_ns"),
+        ("received_timestamp_ns", int((T0 + 132.5) * 1e9) - 1, "received_timestamp_ns"),
+        ("persisted_timestamp_ns", int((T0 + 134) * 1e9), "persisted_timestamp_ns"),
+        ("sync_error_ns", 500_000_001, "sync_error_ns"),
+        ("frame_id", "other", "frame_id"),
+        ("calibration_revision", "v2", "calibration_revision"),
+    ],
+)
+def test_clock_conflict_stops_replay_before_retrieval(
+    tmp_path, monkeypatch, capsys, field, value, reason
+):
+    raw, rows = _clocked_recording(tmp_path)
+    rows[-2][field] = value
+    _write_rows(raw, rows)
+    monkeypatch.setattr(how, "_open_knowledge", lambda args: pytest.fail("read rejected recording"))
+    args = _args(tmp_path)
+    assert regime.cmd_regime_replay(args) == 2
+    assert reason in json.loads(capsys.readouterr().out)["error"]
+    assert how.cmd_how_decide(args) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["action"] == "ABSTAIN" and reason in result["error"]
+
+
+def test_valid_capture_clock_reports_distinct_source_and_result_availability(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    rows[-1]["persisted_timestamp_ns"] = rows[-1]["timestamp_ns"] + 100_000_000
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    snapshot = json.loads(capsys.readouterr().out)
+    assert snapshot["regime"]["timestamp"] == T0 + 133.6
+    assert snapshot["regime"]["position_error_p95"] == 23
+    assert snapshot["verification"]["clock_epoch"] == 8
+    assert snapshot["verification"]["source_timestamp_ns"] == rows[-2]["timestamp_ns"]
+    assert snapshot["verification"]["source_sequence"] == 9
+    assert snapshot["verification"]["persisted_timestamp_ns"] == rows[-2]["persisted_timestamp_ns"]
+    assert snapshot["verification"]["status"] == "observed"
+
+
+@pytest.mark.parametrize("change", ["missing", "stale", "serial_timeout", "missing_joint"])
+def test_latest_position_gap_cannot_borrow_previous_p95(tmp_path, capsys, change):
+    raw, rows = _clocked_recording(tmp_path)
+    frame = rows[-2]
+    if change == "missing":
+        del rows[-2]
+    elif change == "serial_timeout":
+        frame["payload"]["serial_timeout"] = True
+    elif change == "missing_joint":
+        frame["payload"]["position_error"] = {}
+    else:
+        frame["persisted_timestamp_ns"] = frame["timestamp_ns"] + 500_000_001
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_replay(_args(tmp_path)) == 0
+    history = json.loads(capsys.readouterr().out)["timeline"]
+    assert history[-2]["position_error_p95"] == 23
+    assert history[-1]["position_error_p95"] is None
+    assert history[-1]["verification"]["status"] == change
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["verification"] == history[-1]["verification"]
+    assert "position_error" in report["regime"]["missing_features"]
+    assert not any(ref.startswith("feedback_") for ref in report["regime"]["evidence_refs"])
+
+
+def test_tracking_recovers_with_new_evidence_only(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    rows[-5]["payload"]["serial_timeout"] = True
+    payload = rows[-2]["payload"]
+    payload["actual"]["thumb"] = 381
+    payload["position_error"]["thumb"] = -1
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    snapshot = json.loads(capsys.readouterr().out)["regime"]
+    assert snapshot["position_error_p95"] == 2
+    assert [ref for ref in snapshot["evidence_refs"] if ref.startswith("feedback_")] == [
+        "feedback_20"
+    ]
+
+
+def test_recorder_order_cannot_be_repaired_by_sorting_rounds(tmp_path, capsys):
+    raw = _hot_recording(tmp_path)
+    rows = list(map(json.loads, raw.read_text().splitlines()))
+    rows[-4], rows[-1] = rows[-1], rows[-4]
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 2
+    assert "round" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_stale_health_cannot_supply_the_last_temperature(tmp_path, capsys):
+    raw = _hot_recording(tmp_path)
+    rows = list(map(json.loads, raw.read_text().splitlines()))
+    _write_rows(raw, rows[:-9] + [r for r in rows[-9:] if r["event_type"] != "health_check"])
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    snapshot = json.loads(capsys.readouterr().out)["regime"]
+    assert snapshot["temperature_c"] is None
+    assert snapshot["temperature_slope_c_per_min"] is None
+    assert "temperature_c" in snapshot["missing_features"]
+
+
+@pytest.mark.parametrize("kind", ["round", "health", "feedback"])
+def test_capture_epoch_change_cannot_enter_envelope(tmp_path, kind):
+    from rosclaw.memory.regime.session_envelopes import build_session_envelopes
+    from tests.memory.v2.regime.test_session_envelopes import _seed_memory
+
+    raw, rows = _clocked_recording(tmp_path)
+    start = {"round": 3, "health": 1, "feedback": 2}[kind]
+    for i, item in enumerate(rows[start::3]):
+        item.update(
+            clock_id="utc",
+            clock_epoch=8,
+            source_sequence=i,
+            source_timestamp_ns=item["timestamp_ns"],
+            stream_id=kind,
+        )
+    rows[start - 4]["clock_epoch"] = 9
+    _write_rows(raw, rows)
+    store = InMemoryStructuredStore()
+    store.connect()
+    _seed_memory(store, "p")
+    report = build_session_envelopes(raw.parents[1], store)
+    assert not report["ok"] and "clock_epoch" in report["reason"]
+    assert store.count("memory_applicability") == 0
+
+
+def test_late_health_event_cannot_rewrite_observations():
+    prior = _round_event(1, T0)
+    assert extract_samples([prior, _telemetry_event(57, T0)])[0].temperature_c is None
+    body = _telemetry_event(57, T0)
+    body.update(
+        clock_epoch=2,
+        clock_id="utc",
+        source_sequence=1,
+        stream_id="health",
+        source_timestamp_ns=int((T0 - 21) * 1e9),
+    )
+    assert extract_samples([body, prior])[0].temperature_c is None
+    body.update(
+        source_timestamp_ns=body["timestamp_ns"], persisted_timestamp_ns=body["timestamp_ns"] + 1
+    )
+    assert extract_samples([body, prior])[0].temperature_c is None
+
+
+@pytest.mark.parametrize("bad", ["round", "health", "verification", "timestamp_utc"])
+def test_late_or_inconsistent_capture_is_rejected(tmp_path, capsys, bad):
+    raw, rows = _clocked_recording(tmp_path)
+    if bad == "round":
+        rows[-1]["received_timestamp_ns"] = True
+    elif bad == "health":
+        rows[-3]["timestamp_ns"] = int(T0 * 1e9)
+    elif bad == "timestamp_utc":
+        rows[-2]["timestamp_utc"] = rows[-5]["timestamp_utc"]
+    else:
+        rows[-2], rows[-1] = rows[-1], rows[-2]
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 2
+    assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_threshold_is_inclusive_and_log_times_remain_exact(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    frame = rows[-2]
+    frame["persisted_timestamp_ns"] = frame["timestamp_ns"] + 500_000_000
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["verification"]["status"] == "observed"
+    assert result["verification"]["age_upper_bound_ns"] == 500_000_000
+    frame["sync_error_ns"] = 1
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    stale = json.loads(capsys.readouterr().out)
+    assert stale["verification"]["status"] == "stale"
+    assert stale["verification"]["age_upper_bound_ns"] == 500_000_001
+    assert stale["regime"]["position_error_p95"] is None
+
+
+@pytest.mark.parametrize("fault", ["none", "gap", "epoch", "stale"])
+def test_runtime_recorder_and_mcap_preserve_feedback_clock(tmp_path, fault):
+    from datetime import UTC, datetime, timedelta
+
+    from rosclaw.memory.regime.session_samples import recorded_regime_inputs
+    from rosclaw.practice.config import RecorderConfig
+    from rosclaw.practice.recorder import PracticeRecorder
+    from rosclaw.practice.storage.layout import PracticeLayout
+    from rosclaw.runtime import RuntimeBus
+    from rosclaw.runtime.event import RuntimeEvent
+
+    reader = pytest.importorskip("mcap.reader")
+    body = "rh56_right_01"
+    base = datetime.fromtimestamp(T0, UTC)
+    bus = RuntimeBus()
+    recorder = PracticeRecorder(
+        bus,
+        data_root=tmp_path,
+        config=RecorderConfig(mcap_enabled=True),
+        publish_to_event_bus=False,
+    )
+    recorder.initialize()
+    recorder.start()
+    try:
+        bus.publish(
+            RuntimeEvent(
+                type="practice.start",
+                source="test",
+                body_id=body,
+                timestamp=base,
+                payload={"practice_id": "clock", "robot_id": "lab", "task_id": "rh56_rps"},
+            )
+        )
+        for i in range(2):
+            offset = timedelta(seconds=8 * i + 1)
+            end = _round_event(i, T0 + offset.total_seconds())
+            frame = _feedback_for(end, i)
+            source_ns = frame["timestamp_ns"]
+            delay = 501 if fault == "stale" and i else 25
+            recorder.record_sample(
+                RuntimeEvent(
+                    type="physical_feedback_event",
+                    source="runtime",
+                    body_id=body,
+                    timestamp=base + offset + timedelta(milliseconds=500 + delay),
+                    payload=frame["payload"],
+                    metadata={
+                        "clock_id": "utc",
+                        "clock_epoch": 3 + (i if fault == "epoch" else 0),
+                        "stream_id": "test-rh56",
+                        "source_timestamp_ns": source_ns,
+                        "source_sequence": i * (2 if fault == "gap" else 1),
+                        "sync_error_ns": 50,
+                        "frame_id": "hand-base",
+                    },
+                )
+            )
+            recorder.record_sample(
+                RuntimeEvent(
+                    type=end["event_type"],
+                    source="runtime",
+                    body_id=body,
+                    timestamp=base + offset + timedelta(seconds=1.5),
+                    payload=end["payload"],
+                )
+            )
+        bus.publish(
+            RuntimeEvent(
+                type="practice.stop",
+                source="test",
+                timestamp=base + timedelta(seconds=12),
+                payload={"outcome": "SUCCESS"},
+            )
+        )
+    finally:
+        recorder.stop()
+    layout = PracticeLayout(tmp_path)
+    raw = layout.events_jsonl_path("clock")
+    rows = list(map(json.loads, raw.read_text().splitlines()))
+    with layout.mcap_path("clock").open("rb") as f:
+        messages = [m for _, _, m in reader.make_reader(f).iter_messages(log_time_order=False)]
+    assert len(rows) == len(messages) == 4
+    assert [json.loads(m.data) for m in messages] == rows
+    assert rows[2]["source_timestamp_ns"] == source_ns
+    assert messages[2].log_time - source_ns == delay * 1_000_000
+    if fault in {"gap", "epoch"}:
+        with pytest.raises(
+            ValueError, match="source_sequence_gap" if fault == "gap" else "clock_epoch"
+        ):
+            recorded_regime_inputs(raw.parents[1], hand="right")
+    else:
+        scope, _, samples = recorded_regime_inputs(raw.parents[1], hand="right")
+        assert scope["task_id"] == "rh56_rps"
+        assert samples[0].position_error == 23
+        assert samples[1].position_error == (None if fault == "stale" else 23)
+        assert samples[1].available_at == T0 + 10.5
+        assert samples[1].verification["age_upper_bound_ns"] == delay * 1_000_000 + 50
+
+
+def test_temperature_gap_resets_slope_qualification(tmp_path, capsys):
+    raw = _hot_recording(tmp_path)
+    rows = list(map(json.loads, raw.read_text().splitlines()))
+    # A fresh short fragment must not inherit the pre-gap window length.
+    for event in rows[1::3]:
+        event["payload"]["right"]["temperature_c"] = {"thumb": 40}
+    rows[-9]["payload"]["right"]["temperature_c"] = {}
+    rows[-3]["payload"]["right"]["temperature_c"] = {"thumb": 48}
+    rows = [r for r in rows if r["event_type"] != "physical_feedback_event"]
+    for event in rows[2::2]:
+        event["payload"]["round"].update(
+            robot_gesture_verified=True, result="draw", robot_gesture_failure_reason=None
+        )
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    snapshot = json.loads(capsys.readouterr().out)["regime"]
+    assert snapshot["temperature_c"] == 48
+    assert snapshot["regime_label"] == "COLD_HEALTHY"
+
+
+def test_backfill_does_not_extrapolate_slope_through_missing_rounds():
+    from rosclaw.memory.regime.session_envelopes import features_from_samples
+
+    events = [
+        _telemetry_event(42, T0),
+        _round_event(1, T0),
+        _round_event(2, T0 + 40),
+        _telemetry_event(47, T0 + 80),
+        _round_event(3, T0 + 80),
+    ]
+    features = features_from_samples(extract_samples(events))
+    assert (features.temperature_min, features.temperature_max) == (42, 47)
+    assert features.temperature_slope is None
+
+
+def test_recorder_does_not_disclose_a_result_before_its_commit(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    rows[3]["persisted_timestamp_ns"] = rows[4]["timestamp_ns"] + 1
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 2
+    assert "overlap" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_round_start_cannot_be_after_its_resolved_record(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    rows[-1]["timestamp_ns"] -= 2_000_000_000
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 2
+    assert "round" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize("kind", ["health", "round"])
+def test_two_declared_epochs_do_not_form_one_regime(tmp_path, capsys, kind):
+    raw, rows = _clocked_recording(tmp_path)
+    start = 1 if kind == "health" else 3
+    for i, event in enumerate(rows[start::3]):
+        event.update(
+            clock_id="utc",
+            clock_epoch=7,
+            source_timestamp_ns=event["timestamp_ns"],
+            source_sequence=i,
+            stream_id=kind,
+        )
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 2
+    assert "clock_epoch" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_verify_stream_cannot_mix_scope_via_runtime_labels(tmp_path, capsys):
+    raw, rows = _clocked_recording(tmp_path)
+    rows[-2]["source"] = "sandbox"
+    _write_rows(raw, rows)
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["verification"]["status"] == "missing"
+    assert result["regime"]["position_error_p95"] is None

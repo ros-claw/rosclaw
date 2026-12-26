@@ -75,7 +75,7 @@ def features_from_samples(samples: list[Any]) -> SessionEnvelopeFeatures:
     rounds = len(samples)
     stats = compute_window(samples)
     slope: float | None = None
-    if len(temps) >= 2 and elapsed and elapsed >= 60.0:
+    if len(temps) == rounds and rounds >= 2 and elapsed and elapsed >= 60.0:
         slope = (temps[-1] - temps[0]) / (elapsed / 60.0)
 
     measured: list[str] = []

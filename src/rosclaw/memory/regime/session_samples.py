@@ -13,9 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.memory.rh56_telemetry import (
+    CaptureTrack,
     HandTemperatures,
     RoundLinks,
     VerificationFrames,
+    available_ns,
     event_hand,
     finite_number,
     health_hands,
@@ -37,12 +39,16 @@ def load_session_events(session_dir: str | Path) -> list[dict[str, Any]]:
 def observed_rounds(events: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Use the same measured round starts for regime and choreography."""
     rows = []
+    track = CaptureTrack()
     for event in events:
         if event.get("event_type") == ROUND_RESOLVED:
+            track.observe(event)
             info = payload_of(event).get("round")
             if isinstance(info, dict) and finite_number(info.get("started_at")):
+                if rows and info["started_at"] <= rows[-1][1]["started_at"]:
+                    raise ValueError("non-increasing recorded round start")
                 rows.append((event, info))
-    return sorted(rows, key=lambda row: row[1]["started_at"])
+    return rows
 
 
 def read_hand_session(
@@ -141,14 +147,49 @@ def samples_for_hand(
     """Measure events already bound by read_hand_session or extract_samples."""
     temperatures = HandTemperatures(events)
     verification = VerificationFrames(events, hand)
+    # Matching wall times do not align distinct capture epochs. Streams may
+    # have different sequence numbers, but a fused RH56 observation requires
+    # one declared UTC clock. Legacy, unlabelled captures do not attest an epoch.
+    clock = None
+    for item in events:
+        kind = item.get("event_type")
+        if kind == "physical_feedback_event":
+            meta = payload_of(item).get("metadata")
+            if (
+                item.get("source") != "runtime"
+                or not isinstance(meta, dict)
+                or meta.get("phase") != "verification"
+            ):
+                continue
+        elif kind not in (HEALTH_CHECK, ROUND_RESOLVED):
+            continue
+        if item.get("clock_id") is not None:
+            current = item["clock_id"], item.get("clock_epoch")
+            if clock is not None and clock != current:
+                raise ValueError("mixed RH56 clock_id or clock_epoch")
+            clock = current
 
     samples: list[TelemetrySample] = []
     previous_started: float | None = None
+    previous_available_ns = 0
     for event, row in observed_rounds(events):
         started = float(row["started_at"])
-        if samples and samples[-1].available_at > started:
-            raise ValueError("verification overlaps the next recorded round")
-        position = verification.error(event, row, joint)
+        start_ns = round(started * 1_000_000_000)
+        if previous_available_ns > start_ns:
+            raise ValueError("resolved round overlaps the next recorded round")
+        position, report = verification.measure(event, row, joint)
+        if event.get("timestamp_ns") is not None:
+            resolved_ns = available_ns(event)
+            if event["timestamp_ns"] < start_ns:
+                raise ValueError("round logged before its start")
+        else:
+            resolved_ns = start_ns
+        end = row.get("ended_at")
+        if end is not None:
+            if not finite_number(end) or end < started:
+                raise ValueError("invalid recorded round end")
+            resolved_ns = max(resolved_ns, round(end * 1_000_000_000))
+        previous_available_ns = resolved_ns
         result = str(row.get("result") or "").lower()
         failure = (
             bool(row.get("robot_gesture_failure_reason"))
@@ -158,10 +199,12 @@ def samples_for_hand(
         samples.append(
             TelemetrySample(
                 timestamp=started,
-                temperature_c=temperatures.at(hand, started),
-                position_error=position[0] if position else None,
-                position_ref=position[1] if position else None,
-                position_recorded_at=position[2] if position else None,
+                temperature_c=temperatures.at(hand, started, before=event),
+                position_error=position,
+                position_ref=report["event_id"] if position is not None else None,
+                position_recorded_at=report["available_ns"] / 1e9 if position is not None else None,
+                verification=report,
+                resolved_at=resolved_ns / 1e9,
                 invalid=(result == "invalid"),
                 failure=failure,
                 action_count=1,
