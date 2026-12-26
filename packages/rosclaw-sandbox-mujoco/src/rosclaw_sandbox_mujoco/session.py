@@ -213,8 +213,9 @@ class MujocoSession(Sandbox):
         nact = min(len(joint_positions), self._model.nu)
         self._data.ctrl[:nact] = joint_positions[:nact]
 
-        # Step physics
+        # Keep get_observation() body poses and contacts aligned with qpos.
         mujoco.mj_step(self._model, self._data)
+        mujoco.mj_fwdPosition(self._model, self._data)
 
         return {
             "qpos": self._data.qpos.copy().tolist(),

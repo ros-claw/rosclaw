@@ -162,3 +162,36 @@ def test_reach_is_reproducible_and_not_a_fixed_result(tmp_path: Path) -> None:
     assert second.simulation_result is not None
     assert first.simulation_result["final_qpos"] == second.simulation_result["final_qpos"]
     assert different.verification_result != first.verification_result
+
+
+def test_reach_evidence_matches_forward_kinematics_of_every_recorded_state(tmp_path):
+    import math
+
+    import mujoco
+
+    runtime = _runtime(tmp_path)
+    try:
+        receipt = runtime.submit_action(_action("reach-kinematics"))
+    finally:
+        runtime.stop()
+
+    files = [_file_from_uri(uri) for uri in receipt.artifacts]
+    payload = json.loads(next(path for path in files if path.name == "trajectory.json").read_bytes())
+    model = mujoco.MjModel.from_xml_path(payload["model_path"])
+    frames = payload["trajectory"]
+    assert len(frames) > 2
+    for frame in frames:
+        data = mujoco.MjData(model)
+        data.qpos[:] = frame["qpos"]
+        data.qvel[:] = frame["qvel"]
+        mujoco.mj_forward(model, data)
+        position = data.site("attachment_site").xpos
+        assert math.dist(frame["end_effector"], position) < 1e-12, frame["step"]
+        assert abs(frame["error_m"] - math.dist(position, payload["target"])) < 1e-12
+        assert abs(frame["time"] - frame["step"] * model.opt.timestep) < 1e-12
+
+    assert frames[-1]["qpos"] == receipt.simulation_result["final_qpos"]
+    assert frames[-1]["step"] == receipt.simulation_result["steps"]
+    for record in (payload["verification"], receipt.verification_result):
+        assert record["final_end_effector"] == frames[-1]["end_effector"]
+        assert record["final_error_m"] == frames[-1]["error_m"] <= payload["tolerance_m"]

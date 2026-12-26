@@ -385,3 +385,100 @@ def test_cli_legacy_replay_rejects_path_escape(tmp_path, monkeypatch, capsys):
     )
     assert result == 2
     assert "Invalid legacy episode identifier" in capsys.readouterr().err
+
+
+def test_step_observations_use_the_returned_joint_state(tmp_path):
+    import mujoco
+    import numpy as np
+
+    sandbox, _, _ = _request(tmp_path, [HOME])
+    try:
+        sandbox.reset(keyframe="home")
+        state = sandbox.step(MIDPATH_TABLE_COLLISION)
+        obs = sandbox.get_observation()
+        model = sandbox.physics_model
+        expected = mujoco.MjData(model)
+        expected.qpos[:] = state["qpos"]
+        expected.qvel[:] = state["qvel"]
+        mujoco.mj_forward(model, expected)
+        assert obs["time"] == state["time"] == model.opt.timestep
+        assert obs["joint_positions"] == state["qpos"]
+        assert len(obs["body_positions"]) > 1
+        for name, position in obs["body_positions"].items():
+            np.testing.assert_allclose(position, expected.body(name).xpos, rtol=0, atol=1e-12)
+    finally:
+        sandbox.close()
+
+
+def test_interrupted_interpolation_records_the_applied_command(tmp_path):
+    from dataclasses import replace
+
+    sandbox, backend, request = _request(tmp_path, [MIDPATH_TABLE_COLLISION])
+    try:
+        receipt = backend.rollout(replace(request, max_steps=1))
+    finally:
+        sandbox.close()
+    assert "SIMULATION_STEP_BUDGET_EXCEEDED" in receipt.violations
+    frame = json.loads((tmp_path / "trajectory_states.json").read_bytes())["states"][-1]
+    assert frame["step"] == 1
+    assert frame["ctrl"] != MIDPATH_TABLE_COLLISION
+    assert frame["command"] == frame["ctrl"]
+    assert receipt.metrics["final_tracking_error"] == pytest.approx(
+        max(abs(q - c) for q, c in zip(frame["qpos"], frame["ctrl"], strict=True))
+    )
+
+
+def test_collision_recorded_at_first_penetrating_state(tmp_path):
+    import mujoco
+
+    sandbox, backend, request = _request(tmp_path, [MIDPATH_TABLE_COLLISION])
+    try:
+        receipt = backend.rollout(request)
+        assert "COLLISION_DETECTED" in receipt.violations
+        model = sandbox.physics_model
+        states = json.loads((tmp_path / "trajectory_states.json").read_bytes())["states"]
+        data = mujoco.MjData(model)
+        for frame in states:
+            data.qpos[:] = frame["qpos"]
+            data.qvel[:] = frame["qvel"]
+            data.ctrl[:] = frame["ctrl"]
+            mujoco.mj_forward(model, data)
+            assert frame["contacts"] == data.ncon
+        assert receipt.metrics["minimum_clearance_m"] == pytest.approx(
+            min(c.dist for c in data.contact), abs=1e-12
+        )
+    finally:
+        sandbox.close()
+
+
+def test_collision_on_last_allowed_step_is_never_reported_safe(tmp_path):
+    from dataclasses import replace
+
+    import mujoco
+    import numpy as np
+
+    sandbox, backend, request = _request(tmp_path, [MIDPATH_TABLE_COLLISION])
+    try:
+        sandbox.reset(keyframe="home")
+        model = sandbox.physics_model
+        data = mujoco.MjData(model)
+        data.qpos[:] = sandbox.physics_data.qpos
+        data.ctrl[:] = sandbox.physics_data.ctrl
+        start = data.qpos.copy()
+        delta = np.array(MIDPATH_TABLE_COLLISION) - start
+        count = int(np.ceil(np.max(np.abs(delta)) / request.max_joint_delta_rad))
+        for step in range(1, count + 1):
+            data.ctrl[:] = start + delta * (step / count)
+            mujoco.mj_step(model, data)
+            mujoco.mj_forward(model, data)
+            if any(contact.dist <= -1e-6 for contact in data.contact):
+                break
+        else:
+            pytest.fail("fixture must penetrate during interpolation")
+        receipt = backend.rollout(replace(request, max_steps=step))
+        assert receipt.metrics["steps"] == step
+        assert "COLLISION_DETECTED" in receipt.violations
+        assert not receipt.is_safe
+        assert receipt.metrics["peak_contact_force_n"] > 0
+    finally:
+        sandbox.close()

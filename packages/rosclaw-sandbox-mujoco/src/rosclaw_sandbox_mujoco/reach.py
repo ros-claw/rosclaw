@@ -76,28 +76,46 @@ def run_physics_reach(
     action_artifact_hash = _write_json(action_path, action_payload)
     scenario_artifact_hash = _write_json(scenario_path, scenario_payload)
     initial_position = data.site_xpos[site_id].copy()
-    trajectory: list[dict[str, Any]] = [
-        {
-            "step": 0,
-            "time": float(data.time),
-            "qpos": data.qpos.copy().tolist(),
-            "qvel": data.qvel.copy().tolist(),
-            "end_effector": initial_position.tolist(),
-            "error_m": float(np.linalg.norm(target_array - initial_position)),
-            "contacts": [],
-        }
-    ]
-    success = False
+    trajectory: list[dict[str, Any]] = []
     collision: dict[str, Any] | None = None
-    steps_executed = 0
-    final_error = trajectory[0]["error_m"]
     damping = 0.03
 
-    for step_index in range(1, max_steps + 1):
-        error = target_array - data.site_xpos[site_id]
+    # Observe the initial state and each integrated state, including the last
+    # permitted step. Contact takes precedence over reaching the target.
+    for steps_executed in range(max_steps + 1):
+        final_position = data.site_xpos[site_id].copy()
+        error = target_array - final_position
         final_error = float(np.linalg.norm(error))
-        if final_error <= tolerance:
-            success = True
+        contacts: list[dict[str, Any]] = []
+        for contact_index in range(data.ncon):
+            contact = data.contact[contact_index]
+            geom1 = (
+                mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom1)
+                or f"geom{contact.geom1}"
+            )
+            geom2 = (
+                mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom2)
+                or f"geom{contact.geom2}"
+            )
+            item = {"geom1": geom1, "geom2": geom2, "distance": float(contact.dist)}
+            contacts.append(item)
+            if "tabletop_surface" in {geom1, geom2} and float(contact.dist) <= -1e-6:
+                collision = item
+
+        finished = collision is not None or final_error <= tolerance or steps_executed == max_steps
+        if steps_executed % 10 == 0 or finished:
+            trajectory.append(
+                {
+                    "step": steps_executed,
+                    "time": float(data.time),
+                    "qpos": data.qpos.copy().tolist(),
+                    "qvel": data.qvel.copy().tolist(),
+                    "end_effector": final_position.tolist(),
+                    "error_m": final_error,
+                    "contacts": contacts,
+                }
+            )
+        if finished:
             break
 
         jacobian_pos = np.zeros((3, model.nv))
@@ -117,55 +135,10 @@ def run_physics_reach(
         )
         data.ctrl[: model.nu] = target_ctrl
         mujoco.mj_step(model, data)
-        steps_executed = step_index
+        # mj_step integrates qpos after computing site poses and contacts.
+        mujoco.mj_fwdPosition(model, data)
 
-        contacts: list[dict[str, Any]] = []
-        for contact_index in range(data.ncon):
-            contact = data.contact[contact_index]
-            geom1 = (
-                mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom1)
-                or f"geom{contact.geom1}"
-            )
-            geom2 = (
-                mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, contact.geom2)
-                or f"geom{contact.geom2}"
-            )
-            item = {"geom1": geom1, "geom2": geom2, "distance": float(contact.dist)}
-            contacts.append(item)
-            if "tabletop_surface" in {geom1, geom2} and float(contact.dist) <= -1e-6:
-                collision = item
-
-        if step_index % 10 == 0 or collision is not None:
-            trajectory.append(
-                {
-                    "step": step_index,
-                    "time": float(data.time),
-                    "qpos": data.qpos.copy().tolist(),
-                    "qvel": data.qvel.copy().tolist(),
-                    "end_effector": data.site_xpos[site_id].copy().tolist(),
-                    "error_m": float(np.linalg.norm(target_array - data.site_xpos[site_id])),
-                    "contacts": contacts,
-                }
-            )
-        if collision is not None:
-            break
-
-    final_position = data.site_xpos[site_id].copy()
-    final_error = float(np.linalg.norm(target_array - final_position))
-    if not trajectory or trajectory[-1]["step"] != steps_executed:
-        trajectory.append(
-            {
-                "step": steps_executed,
-                "time": float(data.time),
-                "qpos": data.qpos.copy().tolist(),
-                "qvel": data.qvel.copy().tolist(),
-                "end_effector": final_position.tolist(),
-                "error_m": final_error,
-                "contacts": [collision] if collision else [],
-            }
-        )
-
-    success = success or (collision is None and final_error <= tolerance)
+    success = collision is None and final_error <= tolerance
     trajectory_path = artifact_dir / "trajectory.json"
     artifact_payload = {
         "schema_version": "rosclaw.sandbox.trajectory.v1",

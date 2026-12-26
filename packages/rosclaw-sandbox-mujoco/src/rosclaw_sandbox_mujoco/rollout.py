@@ -291,6 +291,8 @@ class MujocoCpuBackend:
         collision_detected = observe(previous_command, 0.0)
         record_sample(previous_command)
         for waypoint in request.trajectory:
+            if collision_detected or nan_detected or unstable_steps or step_budget_exhausted:
+                break
             target = np.asarray(waypoint, dtype=float)
             interpolation_steps = max(
                 1,
@@ -302,43 +304,26 @@ class MujocoCpuBackend:
                 ),
             )
             segment_start = previous_command.copy()
-            for interpolation_index in range(1, interpolation_steps + 1):
+            for index in range(1, interpolation_steps + request.settle_steps + 1):
                 if step_count >= request.max_steps:
                     step_budget_exhausted = True
                     break
-                command = segment_start + (target - segment_start) * (
-                    interpolation_index / interpolation_steps
-                )
+                command = target
+                if index < interpolation_steps:
+                    command = segment_start + (target - segment_start) * (index / interpolation_steps)
                 data.ctrl[:nu] = command
                 step_started = time.perf_counter()
                 mujoco.mj_step(model, data)
-                step_wall = time.perf_counter() - step_started
+                # The integrated state needs a fresh constraint solve for
+                # both contact geometry and mj_contactForce at this time.
+                mujoco.mj_forward(model, data)
                 step_count += 1
-                collision_detected = observe(command, step_wall) or collision_detected
+                previous_command = command
+                collision_detected = observe(command, time.perf_counter() - step_started)
                 if step_count % 10 == 0 or collision_detected:
                     record_sample(command)
-                if collision_detected or nan_detected or unstable_steps or step_budget_exhausted:
+                if collision_detected or nan_detected or unstable_steps:
                     break
-            previous_command = target
-            if collision_detected or nan_detected or unstable_steps or step_budget_exhausted:
-                break
-            for _ in range(request.settle_steps):
-                if step_count >= request.max_steps:
-                    step_budget_exhausted = True
-                    break
-                data.ctrl[:nu] = target
-                step_started = time.perf_counter()
-                mujoco.mj_step(model, data)
-                step_count += 1
-                collision_detected = (
-                    observe(target, time.perf_counter() - step_started) or collision_detected
-                )
-                if step_count % 10 == 0 or collision_detected:
-                    record_sample(target)
-                if collision_detected or nan_detected or unstable_steps or step_budget_exhausted:
-                    break
-            if collision_detected or nan_detected or unstable_steps or step_budget_exhausted:
-                break
 
         record_sample(previous_command)
 
