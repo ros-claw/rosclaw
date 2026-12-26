@@ -40,7 +40,8 @@ assert 'pymysql' not in sys.modules
 
 
 @pytest.mark.parametrize(
-    "fault", ["valid", "stale", "scope", "digest", "count", "timeout", "bad", "absent"]
+    "fault",
+    ["valid", "interactive", "stale", "scope", "digest", "count", "timeout", "bad", "absent"],
 )
 def test_core_reader_binds_every_result_and_excludes_host_secrets(monkeypatch, fault):
     from rosclaw_receipts.physical import (
@@ -68,7 +69,7 @@ def test_core_reader_binds_every_result_and_excludes_host_secrets(monkeypatch, f
             "ROSCLAW_MEMORY_SCOPE": "lab",
             "ROSCLAW_MEMORY_SEEKDB_URL": "private-url",
         }
-        assert options["timeout"] <= 50
+        assert options["timeout"] <= (3 if fault == "interactive" else 50)
         batch = json.loads(options["input"])
         assert batch == [item.model_dump(mode="json") for item in items]
         if fault == "timeout":
@@ -99,8 +100,10 @@ def test_core_reader_binds_every_result_and_excludes_host_secrets(monkeypatch, f
         )
 
     monkeypatch.setattr(subprocess, "run", reader)
-    if fault == "valid":
-        confirmed = read_confirmed_receipts("lab", "private-url", items)
+    if fault in {"valid", "interactive"}:
+        confirmed = read_confirmed_receipts(
+            "lab", "private-url", items, **({"interactive": True} if fault == "interactive" else {})
+        )
         assert [item.action_id for item in confirmed] == ["one", "two"]
     else:
         with pytest.raises(ReceiptStoreUnavailableError) as exc:

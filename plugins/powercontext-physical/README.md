@@ -61,7 +61,13 @@ Source delivery reports the store as unavailable.
 Search and Prepared Context use only current, active receipt revisions.
 The plugin checks the physical scope, canonical ID, exact receipt fields
 and single direct Source. It excludes replacements, merged records and
-derived artifacts. PowerContext 1.6.2 filters the current revision before
+derived artifacts. Exact ID search checks the selected receipts against
+SeekDB in one read batch (at most 16 locators, three seconds for the
+reader). The reader receives only body, action, domain and expected digest.
+Missing, ambiguous or changed facts are omitted. An unavailable reader
+supplies no passage. The plugin checks each confirmed revision again for
+concurrent governance changes. It never fills a discarded slot from outside
+the selected window. PowerContext 1.6.2 filters the current revision before
 returning search results. Its search response omits governance fields.
 
 A generated receipt is a historical projection. Writing it grants no

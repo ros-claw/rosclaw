@@ -170,7 +170,7 @@ _UNAVAILABLE = "The physical receipt store is unavailable"
 
 
 def _read_core(
-    scope: str, url: str, request: list[ReceiptLocator] | HistorySelector
+    scope: str, url: str, request: list[ReceiptLocator] | HistorySelector, *, interactive: bool
 ) -> list[HistoricalReceipt | None]:
     """Use one bounded Core reader per batch, even for a single Source.
 
@@ -188,7 +188,7 @@ def _read_core(
             input=REQUEST.dump_json(request),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=3 if isinstance(request, HistorySelector) else min(8 + count * 2, 50),
+            timeout=3 if interactive else min(8 + count * 2, 50),
             check=True,
         )
         if len(result.stdout) > 2048 * count:
@@ -202,9 +202,10 @@ def _read_core(
 
 
 def read_confirmed_receipts(
-    scope: str, url: str, locators: list[ReceiptLocator]
+    scope: str, url: str, locators: list[ReceiptLocator], *, interactive: bool = False
 ) -> list[HistoricalReceipt | None]:
-    receipts = _read_core(scope, url, locators)
+    """Share one reader. Interactive searches use the history deadline, even for a batch."""
+    receipts = _read_core(scope, url, locators, interactive=interactive)
     for locator, receipt in zip(locators, receipts, strict=True):
         if receipt is not None and receipt.source_id != locator.source_id:
             raise ReceiptStoreUnavailableError(_UNAVAILABLE)
@@ -214,7 +215,7 @@ def read_confirmed_receipts(
 def read_latest_receipt(
     scope: str, url: str, selector: HistorySelector
 ) -> HistoricalReceipt | None:
-    (receipt,) = _read_core(scope, url, selector)
+    (receipt,) = _read_core(scope, url, selector, interactive=True)
     if receipt is not None and (
         receipt.body_id != selector.body_id
         or receipt.evidence_domain != selector.evidence_domain

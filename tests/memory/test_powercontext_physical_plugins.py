@@ -149,7 +149,26 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "fault", ["active", "retired", "deprecated", "alias", "source", "derived", "replacement"]
+    "fault",
+    [
+        "active",
+        "retired",
+        "deprecated",
+        "alias",
+        "source",
+        "derived",
+        "replacement",
+        "absent",
+        "changed",
+        "unavailable",
+        "withdrawn_during_read",
+        "revision_during_read",
+        "wrong_body",
+        "wrong_domain",
+        "budget",
+        "filtered_batch",
+        "limited_batch",
+    ],
 )
 def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault):
     import hashlib
@@ -157,7 +176,13 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
 
     from powercontext.plugins import ArtifactPage, SearchRequest
 
-    from rosclaw_receipts.physical import FAMILY, SOURCE_TYPE, HistoricalReceipt
+    from rosclaw_receipts.physical import (
+        FAMILY,
+        SOURCE_TYPE,
+        HistoricalReceipt,
+        ReceiptLocator,
+        ReceiptStoreUnavailableError,
+    )
 
     monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-a")
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
@@ -195,12 +220,87 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
             "artifacts": [ref] if fault == "derived" else [],
         },
     }
-    ctx.reads.return_value.list = AsyncMock(
-        return_value=ArtifactPage.model_validate({"items": [item]})
+
+    reads = ctx.reads.return_value
+    confirmed = [receipt]
+    items = [item]
+    if fault in {"filtered_batch", "limited_batch"}:
+        # Same local action ID on two bodies. Only the second fact still exists.
+        second = receipt.model_copy(update={"body_id": "sled", "evidence_id": "c" * 64})
+        items.append(
+            dict(
+                item,
+                ref=dict(ref, artifact_id=second.artifact_id),
+                content=second.model_dump(mode="json"),
+                lineage=second.direct_lineage,
+            )
+        )
+        confirmed = [None] if fault == "limited_batch" else [None, second]
+    elif fault == "absent":
+        confirmed = [None]
+    elif fault == "changed":
+        confirmed = [receipt.model_copy(update={"revision": "2"})]
+
+    page = ArtifactPage.model_validate({"items": items})
+    reads.list = AsyncMock(return_value=page)
+    current = {row.ref.artifact_id: row for row in page.items}
+    reads.get = AsyncMock(side_effect=current.get)
+
+    def lookup(*args, **kwargs):
+        row = page.items[0]
+        if fault == "unavailable":
+            raise ReceiptStoreUnavailableError("offline")
+        if fault == "withdrawn_during_read":
+            current[key] = row.model_copy(update={"lifecycle_state": "deprecated"})
+        if fault == "revision_during_read":
+            current[key] = row.model_copy(
+                update={"ref": row.ref.model_copy(update={"revision": 2})}
+            )
+        return confirmed
+
+    read = Mock(side_effect=lookup)
+    monkeypatch.setitem(declaration.setup.__globals__, "read_confirmed_receipts", read)
+    filters = {
+        "wrong_body": {"body_id": "other"},
+        "wrong_domain": {"evidence_domain": "SIMULATION"},
+    }
+    request = SearchRequest(
+        scope_id="pc-a",
+        search={
+            "query": "move",
+            "filters": filters.get(fault, {}),
+            "limit": 1 if fault == "limited_batch" else 5,
+        },
+        max_bytes=1 if fault == "budget" else None,
     )
-    request = SearchRequest(scope_id="pc-a", search={"query": "move"})
     result = asyncio.run(memory.search_artifacts(request))
-    assert len(result.hits) == int(fault == "active")
+    if fault in {"active", "filtered_batch"}:
+        (hit,) = result.hits
+        assert hit.ref == page.items[-1].ref
+        assert hit.text == confirmed[-1].render()
+    else:
+        assert not result.hits
+    if fault in {
+        "active",
+        "filtered_batch",
+        "limited_batch",
+        "absent",
+        "changed",
+        "unavailable",
+        "withdrawn_during_read",
+        "revision_during_read",
+    }:
+        read.assert_called_once()
+        assert read.call_args.args[0] == "lab"
+        assert read.call_args.kwargs == {"interactive": True}
+        locators = read.call_args.args[2]
+        assert [type(row) for row in locators] == [ReceiptLocator] * len(confirmed)
+        assert [row.source_id for row in locators] == [
+            row.lineage.sources[0].source_id for row in page.items[: len(confirmed)]
+        ]
+    else:
+        read.assert_not_called()
+        reads.get.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

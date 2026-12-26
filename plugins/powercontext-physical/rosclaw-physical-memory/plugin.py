@@ -218,7 +218,7 @@ class PhysicalMemory:
             _ACTION_ID.validate_python(search.query)
         except ValidationError:
             return SearchResult()
-        hits = []
+        candidates = []
         remaining = request.max_bytes
         reads = self.ctx.reads(request.scope_id)
         page = await reads.list(states=("active",), tags=[action_tag(search.query)], limit=64)
@@ -245,9 +245,30 @@ class PhysicalMemory:
                 if size > remaining:
                     continue
                 remaining -= size
-            hits.append(SearchHit(ref=item.ref, text=passage))
-            if len(hits) == search.limit:
+            candidates.append((item, receipt, passage))
+            if len(candidates) == search.limit:
                 break
+        if not candidates:
+            return SearchResult()
+        # An indexed revision can outlive its SQL fact. Check only the chosen
+        # window in one bounded call, without forwarding prompts or annotations.
+        locators = [
+            ReceiptLocator.model_validate(
+                receipt.model_dump(include=set(ReceiptLocator.model_fields))
+            )
+            for _, receipt, _ in candidates
+        ]
+        try:
+            confirmed = await asyncio.to_thread(
+                read_confirmed_receipts, self.receipt_scope, self.url, locators, interactive=True
+            )
+        except ReceiptStoreUnavailableError:
+            return SearchResult()
+        hits = []
+        for (item, receipt, passage), fact in zip(candidates, confirmed, strict=True):
+            # A withdrawal or replacement may have raced the SQL read.
+            if fact == receipt and await reads.get(item.ref.artifact_id) == item:
+                hits.append(SearchHit(ref=item.ref, text=passage))
         return SearchResult(hits=hits)
 
 
