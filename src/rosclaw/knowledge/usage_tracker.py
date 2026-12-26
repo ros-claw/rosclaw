@@ -9,9 +9,9 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 
 from .contracts import HowAdviceBundleV2, KnowledgeUsageFeedbackV1, ReferencePackV2
 from .feedback_adapter import FeedbackRejectedError, build_usage_feedback
@@ -55,6 +55,21 @@ def pack_snapshot(pack: ReferencePackV2) -> str:
         pack.suggested_next_checks,
         pack.recommended_reading_order,
     )
+
+
+_T = TypeVar("_T")
+
+
+def recheck_order(dependencies: Sequence[_T]) -> Iterator[_T]:
+    """Revisit earlier dependencies after the last provider read.
+
+    A separate client can change the provider without notifying the workspace.
+    Compare the same frozen versions on both passes. This bounded check is
+    not an atomic snapshot and leaves single-pack reads unchanged.
+    """
+    yield from dependencies
+    for index in range(len(dependencies) - 2, -1, -1):
+        yield dependencies[index]
 
 
 def _dependencies(
@@ -274,7 +289,7 @@ class KnowledgeUsageTracker:
             use = self._get(ref)
             if not use or self._facade.usage_tracker is not self:
                 return False
-        for key, version in use.dependencies:
+        for key, version in recheck_order(use.dependencies):
             try:
                 pack = self._facade.get_reference_pack(key)
                 # A custom reader may not notify the tracker. Always check

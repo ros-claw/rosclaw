@@ -10,12 +10,11 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
-from itertools import chain
 
 from rosclaw.contracts.common import fact_digest
 from rosclaw.knowledge.contracts import ReferencePackV2
 from rosclaw.knowledge.facade import KnowledgeFacade
-from rosclaw.knowledge.usage_tracker import pack_snapshot
+from rosclaw.knowledge.usage_tracker import pack_snapshot, recheck_order
 
 
 def _key(key: str) -> bool:
@@ -125,10 +124,7 @@ def _recheck(facade: KnowledgeFacade, key: str, version: str | None) -> str | No
 def _check_sources(
     facade: KnowledgeFacade, keys: list[str], versions: dict[str, str]
 ) -> tuple[str, str] | None:
-    # A different client may change an earlier pack as the last read completes.
-    # Revisit every earlier key once, without rereading the pivot or retrying
-    # onto a newer version. This cannot replace a provider snapshot.
-    for key in chain(keys, reversed(keys[:-1])):
+    for key in recheck_order(keys):
         reason = _recheck(facade, key, versions.get(key))
         if reason:
             return key, reason

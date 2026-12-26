@@ -592,3 +592,89 @@ def test_inflight_response_cannot_reopen_after_conflict(service, monkeypatch, en
         assert not s.facade.active_references()["reference_pack_ids"]
     assert s.tracker.tracked_count == 0
     assert finish(s, present(s, "fresh"))
+
+
+@pytest.mark.parametrize("phase", ["adopt", "settle", "send", "suffix", "retry"])
+@pytest.mark.parametrize("fault", [404, 503, "row", "same"])
+def test_support_changes_while_reading_primary(service, monkeypatch, phase, fault):
+    """The provider changes an earlier dependency without notifying the facade."""
+    s = service
+    support = s.pack.model_copy(deep=True, update={"reference_pack_id": "exception"})
+    s.packs["exception"] = support
+    _, ref = s.facade.tracked_reference_pack(
+        query="q",
+        context={},
+        scope="site",
+        attempt="joined",
+        role="r",
+        required_packs=(support, support),
+    )
+    other = present(s, "independent")
+
+    def adopt():
+        return s.tracker.adopt(ref, episode="joined", units=["a", "b"])
+
+    if phase != "adopt":
+        assert adopt()
+    if phase == "retry":
+        s.replies = ["lost"]
+        assert not finish(s, ref)
+        assert len(s.sent) == len(s.saved) == 1
+
+    know = s.facade.manager.know
+    get = know.get_reference_pack
+    reads = []
+
+    def read(key):
+        result = get(key)
+        reads.append(key)
+        # Settle and each feedback POST independently recheck the dependency set.
+        if key == "pack_1" and reads.count(key) == {"send": 2, "suffix": 3, "retry": 2}.get(
+            phase, 1
+        ):
+            if fault == "row":
+                revised = support.model_copy(deep=True)
+                revised.items[0].evidence_refs[0].start_line += 1
+                s.packs["exception"] = revised
+            elif fault == "same":
+                s.packs["exception"] = support.model_copy(deep=True)
+            else:
+                s.reads["exception"] = fault
+        return result
+
+    def run():
+        if phase == "adopt":
+            return adopt()
+        if phase == "retry":
+            return s.tracker.retry(ref)
+        return finish(s, ref)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(know, "get_reference_pack", read)
+        assert run() is (fault == "same")
+    if fault != "same":
+        if phase == "settle":
+            assert s.tracker.stats["outcome_success"] == 0
+        assert len(s.sent) == len(s.saved) == int(phase in ("suffix", "retry"))
+        reason = {404: "dependency_missing", 503: "read_failed", "row": "dependency_changed"}
+        assert s.issues == [(ref, "exception", reason[fault])]
+        s.reads.clear()
+        s.packs["exception"] = support
+        if fault == 503:
+            if phase in ("suffix", "send", "retry"):
+                assert s.tracker.retry(ref)
+            else:
+                assert run()
+        else:
+            assert not run() and not s.tracker.retry(ref)
+    if fault in (503, "same"):
+        if phase == "adopt":
+            assert finish(s, ref)
+        assert s.tracker.stats["outcome_success"] == 2
+        assert len(s.saved) == 2
+        assert len(s.sent) == 2 + int(phase == "retry")
+        if phase == "retry":
+            assert s.sent[0] == s.sent[1]
+    assert finish(s, other)
+    assert [json.loads(x)["receipt_ref"] for x in s.sent[-2:]] == ["r-independent"] * 2
+    assert not s.tracker.tracked_count

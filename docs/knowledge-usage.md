@@ -60,8 +60,16 @@ source revisions or content invalidate the affected use. The optional
 private `dependency_issue(ref, pack_id, reason)` callback identifies the
 first failed read or changed dependency. Keep this information off the bus.
 
-Revalidation reads each distinct pack before adoption, settlement and each
-outgoing feedback item. A read exception stops the operation and permits
+Before adoption, settlement and each outgoing feedback item, the tracker
+reads distinct packs in ID order and revisits the earlier IDs in reverse.
+For example, if a provider withdraws A while serving B, the final read of A
+can detect the withdrawal even without a notification. This costs at most
+2N − 1 reads for N required packs including the primary. A single pack
+still takes one read. The candidate review harness uses the same ordering.
+An external change after an ID's final read, or a change reverted between
+reads, can go undetected. Only the provider can enforce an atomic snapshot.
+
+A read exception stops the operation and permits
 an explicit retry while the handle is live. A missing pack invalidates the
 handle even if the provider maps an outage to absence. Reads across services
 are sequential. The host must still handle concurrent withdrawal. A later
