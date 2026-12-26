@@ -75,6 +75,12 @@ support. A changed source invalidates uses pinned to a different digest.
 This also applies when the workspace or the advice reader observed the
 change. A stale replica returning the old text cannot revive those uses.
 A late read cannot revoke a presentation opened after that read began.
+A response that was in flight across an observed conflict is unavailable
+even if the same text has since been reissued. The workspace tracks the
+latest digest and prior change for up to 50 sources by default. If the
+required history has rolled out, repeat the lookup with a fresh request.
+This check covers responses received by this facade. It cannot detect
+changes that no local reader has observed.
 
 A rejected feedback write with one of those status codes ends only the
 individual use. A write conflict alone does not establish that the source

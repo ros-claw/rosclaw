@@ -22,10 +22,11 @@ class ActiveReferenceWorkspaceV1(StrictWireModel):
 
 
 @dataclass(frozen=True, eq=False)
-class _Presentation:
+class _Observation:
     # Two displays of identical evidence still have distinct lifetimes.
-    digest: str
+    digest: str | None
     sequence: int
+    prior_revision: int
 
 
 class ActiveReferenceWorkspace:
@@ -33,7 +34,11 @@ class ActiveReferenceWorkspace:
         if max_items <= 0:
             raise ValueError("max_items must be positive")
         self.max_items = max_items
-        self._packs: dict[str, _Presentation] = {}
+        self._packs: dict[str, _Observation] = {}
+        # A conflict must outlive removal of the display, including when
+        # the very first search for that source is still in flight.
+        self._recent: dict[str, _Observation] = {}
+        self._forgotten_through = 0
         self._lock = threading.Lock()
         self._sequence = 0
 
@@ -42,27 +47,56 @@ class ActiveReferenceWorkspace:
             return self._sequence
 
     def observe_pack(self, pack: ReferencePackV2, *, through: int | None = None) -> bool:
-        key = pack.reference_pack_id
-        version = pack_snapshot(pack)
-        with self._lock:
-            current = self._packs.get(key)
-            if current and through is not None and current.sequence > through:
-                # A concurrent lookup already completed. A late identical
-                # response may be used without replacing the newer display.
-                return not pack.stale and current.digest == version
-            self._packs.pop(key, None)
-            if not pack.stale:
-                self._sequence += 1
-                self._packs[key] = _Presentation(version, self._sequence)
-            if len(self._packs) > self.max_items:
-                del self._packs[next(iter(self._packs))]
-            return not pack.stale
+        accepted = self.observe_source(
+            pack.reference_pack_id,
+            None if pack.stale else pack_snapshot(pack),
+            through=through,
+            display=True,
+        )
+        return accepted and not pack.stale
 
-    def discard_changed(self, key: str, digest: str | None, *, through: int) -> None:
+    def observe_source(
+        self, key: str, digest: str | None, *, through: int | None, display: bool = False
+    ) -> bool:
+        """Apply a read unless it contradicts a more recent observation."""
         with self._lock:
             current = self._packs.get(key)
-            if current and current.sequence <= through and current.digest != digest:
-                del self._packs[key]
+            latest = self._recent.get(key)
+            if through is not None:
+                if digest is None:
+                    # A later display survives a delayed denial. A successful
+                    # reread of an older display cannot grant that protection.
+                    if current and current.sequence > through:
+                        return False
+                elif through < self._forgotten_through:
+                    # A conflicting observation may have left the bounded history.
+                    return False
+                elif (
+                    latest
+                    and latest.sequence > through
+                    and (latest.digest != digest or latest.prior_revision > through)
+                ):
+                    # An old lookup cannot borrow an identical reissue after
+                    # an intervening denial or a change to another revision.
+                    return False
+            prior = 0
+            if latest:
+                prior = latest.prior_revision if latest.digest == digest else latest.sequence
+            self._sequence += 1
+            observed = _Observation(digest, self._sequence, prior)
+            self._recent.pop(key, None)
+            self._recent[key] = observed
+            if len(self._recent) > self.max_items:
+                oldest = next(iter(self._recent))
+                self._forgotten_through = self._recent.pop(oldest).sequence
+
+            if display or (current and current.digest != digest):
+                self._packs.pop(key, None)
+            if display and digest is not None:
+                self._packs[key] = observed
+                if len(self._packs) > self.max_items:
+                    del self._packs[next(iter(self._packs))]
+            return True
 
     def snapshot(
         self, read: Callable[[str], ReferencePackV2 | None], *, timeout: float
@@ -79,7 +113,9 @@ class ActiveReferenceWorkspace:
             try:
                 pack = read(key)
                 if pack is None or pack.stale or pack_snapshot(pack) != version.digest:
-                    self.discard_changed(key, None, through=version.sequence)
+                    with self._lock:
+                        if self._packs.get(key) is version:
+                            del self._packs[key]
                     result.stale = True
                     continue
             except Exception:

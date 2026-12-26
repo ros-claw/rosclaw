@@ -535,3 +535,60 @@ def test_tracker_rejects_unvalidated_reads_even_if_adapter_omits_notifications(
     assert not finish(s, second)
     assert s.issues[-1] == (second, "pack_1", "dependency_changed")
     assert not s.tracker.tracked_count and not s.sent
+
+
+@pytest.mark.parametrize("entry", ["search", "open"])
+@pytest.mark.parametrize("case", ["first", "shown", "renewed", "rollover", "unrelated"])
+def test_inflight_response_cannot_reopen_after_conflict(service, monkeypatch, entry, case):
+    from rosclaw.knowledge.workspace import ActiveReferenceWorkspace
+
+    s = service
+    s.facade.workspace = ActiveReferenceWorkspace(max_items=2)
+    if case != "first":
+        present(s, "old")
+    know = s.facade.manager.know
+    method = "reference_pack" if entry == "search" else "get_reference_pack"
+    read = getattr(know, method)
+    tools = KnowledgeAgentTools(s.facade)
+    key = {"reference_pack_id": "pack_1"}
+    name = "rosclaw_know_open_reference_pack"
+    renewed = None
+
+    def delayed(*args, **kwargs):
+        nonlocal renewed
+        result = read(*args, **kwargs)
+        # Re-enter the facade while the response is in flight, without sleeps.
+        with monkeypatch.context() as inner:
+            inner.setattr(know, method, read)
+            target = "other" if case == "unrelated" else "pack_1"
+            s.reads[target] = 409
+            assert tools.call(name, {"reference_pack_id": target})["status"] == "not_found"
+            s.reads.clear()
+            if case == "renewed":
+                renewed = present(s, "renewed")
+            if case == "rollover":
+                for other in ("second", "third"):
+                    s.reads[other] = 409
+                    assert s.facade.get_reference_pack(other) is None
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(know, method, delayed)
+        if entry == "search":
+            response = tools.call(
+                "rosclaw_know_build_reference_pack", {"query": "q", "context": {}}
+            )
+        else:
+            response = tools.call(name, key)
+    if case == "unrelated":
+        assert response["reference_pack_id"] == "pack_1"
+        assert s.tracker.tracked_count == 1
+        return
+    assert response == {"status": "unavailable"}
+    if case == "renewed":
+        assert s.facade.active_references()["reference_pack_ids"] == ["pack_1"]
+        assert finish(s, renewed)
+    else:
+        assert not s.facade.active_references()["reference_pack_ids"]
+    assert s.tracker.tracked_count == 0
+    assert finish(s, present(s, "fresh"))

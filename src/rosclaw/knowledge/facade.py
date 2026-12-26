@@ -157,9 +157,11 @@ class KnowledgeFacade:
         wrong_id = pack is not None and pack.reference_pack_id != reference_pack_id
         stale = pack is not None and pack.stale
         digest = None if pack is None or wrong_id or stale else pack_snapshot(pack)
-        self.workspace.discard_changed(reference_pack_id, digest, through=displayed)
-        if tracker:
+        accepted = self.workspace.observe_source(reference_pack_id, digest, through=displayed)
+        if tracker and (accepted or digest is None):
             tracker.observe_source(reference_pack_id, digest, through=through, stale=stale)
+        if not accepted and digest is not None:
+            raise KnowUnavailableError("superseded reference response")
         if wrong_id:
             raise KnowUnavailableError("reference response identity mismatch")
         return pack
