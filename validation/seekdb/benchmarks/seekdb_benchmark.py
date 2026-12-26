@@ -23,10 +23,15 @@ Exit: 0 PASS, 1 FAIL (engine error), 2 BLOCKED_EXTERNAL (server down).
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import math
 import os
 import random
+import re
 import statistics
 import sys
 import time
@@ -36,8 +41,48 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(REPO_ROOT / "src"))
+
+def runtime_provenance(required_commit: str | None) -> dict[str, Any]:
+    """Check the modules used by the timed calls, inside this interpreter."""
+    if not required_commit and importlib.util.find_spec("rosclaw") is None:
+        # Support standalone checkout runs without shadowing an installed package.
+        sys.path.append(str(Path(__file__).resolve().parents[3] / "src"))
+
+    import rosclaw
+    from rosclaw import version_diag
+    from rosclaw.storage import seekdb_native
+
+    stamp, commit = version_diag.installed_stamp()
+    native_path = Path(seekdb_native.__file__).resolve()
+    result = {
+        "mode": "unverified",
+        "module": str(native_path),
+        "module_sha256": hashlib.sha256(native_path.read_bytes()).hexdigest(),
+        "commit": commit,
+        "version": rosclaw.__version__,
+    }
+    if required_commit is None:
+        return result
+    if commit != required_commit:
+        raise ValueError("missing or mismatched installed build stamp")
+    dist = importlib.metadata.distribution("rosclaw")
+    files = {str(f): f for f in dist.files or ()}
+    for name, path in (
+        ("rosclaw/__init__.py", Path(rosclaw.__file__)),
+        ("rosclaw/version_diag.py", Path(version_diag.__file__)),
+        ("rosclaw/_build_stamp.json", stamp),
+        ("rosclaw/storage/seekdb_native.py", native_path),
+    ):
+        item = files.get(name)
+        if item is None or Path(item.locate()).resolve() != path.resolve():
+            raise ValueError(f"{name} not loaded from installed distribution")
+        record = item.hash
+        digest = base64.urlsafe_b64encode(hashlib.sha256(path.read_bytes()).digest())
+        if not record or record.mode != "sha256" or record.value != digest.decode().rstrip("="):
+            raise ValueError(f"{name} does not match installed RECORD")
+    result["mode"] = "wheel"
+    return result
+
 
 # --------------------------------------------------------------------------
 # workload
@@ -216,7 +261,25 @@ def vector_recall(collection: Any, reps: int) -> dict[str, Any]:
     }
 
 
+def valid_hits(kind: str, rows: list[dict], corpus: dict[str, dict]) -> bool:
+    """Check identity and hard filters without billing validation to query latency."""
+    if not rows or len(rows) > (10 if kind == "metadata_filter" else 5):
+        return False
+    filters = {"metadata_filter": {"robot_id": "rh56_01"}, "hybrid_rrf": {"outcome": "failure"}}
+    seen = set()
+    for row in rows:
+        key = row.get("id")
+        if key in seen or key not in corpus:
+            return False
+        seen.add(key)
+        for field, expected in filters.get(kind, {}).items():
+            if row.get(field) != expected or corpus[key].get(field) != expected:
+                return False
+    return True
+
+
 def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    provenance = args.runtime
     Path(args.workdir).mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
         "engine": args.engine_label,
@@ -225,6 +288,8 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "started_at": time.time(),
     }
 
+    if provenance:
+        report["runtime"] = provenance
     corpus = make_corpus(args.corpus)
 
     # -- connect (startup timed) ---------------------------------------------
@@ -320,14 +385,17 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         time.sleep(args.settle_s)
 
         queries: dict[str, Any] = {}
+        originals = {row["id"]: row for row in corpus}
 
         def timed(kind: str, fn, n: int = args.query_reps) -> None:
             lat = []
+            valid = 0
             for _ in range(n):
                 t = time.perf_counter()
-                fn()
+                rows = fn()
                 lat.append((time.perf_counter() - t) * 1000)
-            queries[kind] = lat_stats(lat)
+                valid += valid_hits(kind, rows, originals)
+            queries[kind] = {**lat_stats(lat), "valid": valid}
 
         timed(
             "metadata_filter",
@@ -412,12 +480,41 @@ def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def measurements_complete(report: dict[str, Any], args: argparse.Namespace) -> bool:
+    for kind in ("metadata", "bm25", "vector", "hybrid"):
+        leg = report.get("w2r", {}).get(kind, {})
+        if not (
+            leg.get("n") == leg.get("attempts") == args.w2r_reps
+            and leg.get("missed_ids") == []
+            and leg.get("visible_fraction") == 1.0
+        ):
+            return False
+    for kind in ("metadata_filter", "bm25", "vector", "hybrid_rrf"):
+        result = report.get("query", {}).get(kind, {})
+        if result.get("n") != args.query_reps or result.get("valid") != args.query_reps:
+            return False
+    recall = report.get("recall", {})
+    score = recall.get("recall_at_5")
+    return (
+        type(score) in (int, float)
+        and 0 < score <= 1
+        and recall.get("queries") == min(args.query_reps, args.corpus)
+        and recall.get("vectors") == args.corpus
+        and recall.get("k") == min(5, args.corpus)
+        and (not args.seekdb_path or report.get("restart_persistence", {}).get("ok") is True)
+    )
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--seekdb-path", help="embedded engine dir (pylibseekdb)")
     src.add_argument("--seekdb-url", help="mysql://root@host:2881/db (server)")
     src.add_argument("--control-sqlite", action="store_true", help="labelled control only")
+    p.add_argument(
+        "--require-wheel-commit",
+        help="Require this full packaged Git SHA and verify loaded files against wheel RECORD",
+    )
     p.add_argument("--workdir", default="/tmp/seekdb_bench")
     p.add_argument(
         "--engine-label", required=True, help="e.g. engine_1_3_embedded / engine_1_4_server"
@@ -440,14 +537,27 @@ def main() -> int:
         math.isfinite(value) and value > 0 for value in (args.w2r_timeout_s, args.w2r_poll_s)
     ):
         p.error("W2R timeout and polling interval must be finite and positive")
+    if not args.control_sqlite and args.corpus < 2:
+        p.error("at least two rows are needed for the RH56 and failure filters")
+    if not (
+        math.isfinite(args.sample_s)
+        and args.sample_s > 0
+        and math.isfinite(args.settle_s)
+        and args.settle_s >= 0
+    ):
+        p.error("invalid sampling or settle interval")
+    if args.require_wheel_commit is not None and (
+        args.control_sqlite or not re.fullmatch("[0-9a-f]{40}", args.require_wheel_commit)
+    ):
+        p.error("require a full lowercase wheel commit for a SeekDB run")
+    try:
+        args.runtime = (
+            None if args.control_sqlite else runtime_provenance(args.require_wheel_commit)
+        )
+    except (ImportError, ValueError, OSError) as exc:
+        p.error(f"wheel provenance: {exc}")
     report = run_benchmark(args)
-    if any(leg["n"] != leg["attempts"] for leg in report.get("w2r", {}).values()):
-        return 1
-    if "recall" in report and not 0 < report["recall"]["recall_at_5"] <= 1:
-        return 1
-    if not report.get("restart_persistence", {}).get("ok", True):
-        return 1
-    return 0
+    return 0 if args.control_sqlite or measurements_complete(report, args) else 1
 
 
 if __name__ == "__main__":
