@@ -34,6 +34,18 @@ logger = logging.getLogger("rosclaw.memory.v2.repository")
 ITEMS_TABLE = "memory_items"
 EVIDENCE_TABLE = "memory_evidence"
 _SCOPE_UNSET = object()
+_SCALARS = frozenset({str, int, float, bool, bytes, type(None)})
+
+
+def _same_value(left: Any, right: Any) -> bool:
+    """Record identity is type-sensitive, including nested JSON true versus 1."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_value(v, right[k]) for k, v in left.items())
+    if isinstance(left, (list, tuple)):
+        return len(left) == len(right) and all(_same_value(a, b) for a, b in zip(left, right, strict=True))
+    return bool(left == right)
 
 
 class CandidateSnapshot:
@@ -47,14 +59,14 @@ class CandidateSnapshot:
             if not key or key in self._records:
                 raise ValueError("ambiguous candidate identity")
             # In-process stores may share mutable nested metadata with writers.
-            record = deepcopy(row)
+            record = {k: v if type(v) in _SCALARS else deepcopy(v) for k, v in row.items()}
             self._records[key] = record
             item = MemoryItem.from_record(record)
             if query.accepts(item):
                 self.items.append(item)
 
     def unchanged(self, latest: dict[str, dict[str, Any]]) -> set[str]:
-        return {key for key, row in latest.items() if key in self._records and row == self._records[key]}
+        return {key for key, row in latest.items() if key in self._records and _same_value(self._records[key], row)}
 
 
 class MemoryRepository:

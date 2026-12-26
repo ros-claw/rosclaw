@@ -281,3 +281,41 @@ def test_denied_lexical_recheck_cannot_reopen_history(monkeypatch, caplog):
     assert response.retrieval_mode == MODE_ABSTAIN
     assert not response.candidates and not response.allows_history_lookup
     assert "private document" not in repr(response.to_dict()) + caplog.text
+
+
+@pytest.mark.parametrize("mode", ["lexical", "hybrid"])
+@pytest.mark.parametrize("change", ["same", "reordered", "metadata", "evidence", "type"])
+def test_nested_provenance_is_pinned_during_scoring(monkeypatch, mode, change):
+    from rosclaw.memory.retrieval import QueryTerms
+
+    store, rows = _index()
+    source = InMemoryStructuredStore()
+    source.connect()
+    metadata = {"version": 1, "calibration": {"revision": "c1"}}
+    evidence = ["evt_1"]
+    rows[1].update(metadata=metadata, evidence_refs=evidence)
+    for row in rows:
+        source.insert("memory_items", row)
+    rank = QueryTerms.rank
+
+    def change_after_rank(*args, **kwargs):
+        hits = rank(*args, **kwargs)
+        if change == "metadata":
+            metadata["calibration"]["revision"] = "c2"
+        elif change == "evidence":
+            evidence.append("evt_2")
+        elif change == "type":
+            metadata["version"] = True
+        elif change == "reordered":
+            metadata["version"] = metadata.pop("version")
+        return hits
+
+    monkeypatch.setattr(QueryTerms, "rank", change_after_rank)
+    response = build_retrieval_facade(
+        native_store=store if mode == "hybrid" else None,
+        source_store=source, provider_resolver=_resolver(),
+    ).retrieve(MemoryQuery(text="middle", task_id="a", limit=2))
+    expected = ["drop", "keep"] if change in {"same", "reordered"} else ["keep"]
+    assert sorted(hit.memory_id for hit in response.candidates) == expected
+    if len(expected) == 1:
+        assert response.attempts[-1].reason == "candidate_invalidated"
