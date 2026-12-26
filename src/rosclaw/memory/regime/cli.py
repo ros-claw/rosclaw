@@ -19,9 +19,9 @@ from .detector import RegimeChangeDetector
 from .explain import explain_regime
 from .models import load_thresholds
 from .session_samples import (
-    extract_samples,
+    builder_identity,
     latest_session_dir,
-    load_session_events,
+    recorded_regime_inputs,
     resolve_session_dir,
 )
 
@@ -41,63 +41,55 @@ def _load_builder(args: argparse.Namespace) -> CurrentRegimeBuilder:
     return CurrentRegimeBuilder()
 
 
-def _samples_for(args: argparse.Namespace, session_dir: Path):
-    events = load_session_events(session_dir)
-    return extract_samples(events, hand=getattr(args, "hand", "right"))
+def _recording(args: argparse.Namespace):
+    root = getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT
+    practice_id = getattr(args, "practice_id", None)
+    directory = (
+        resolve_session_dir(root, practice_id)
+        if practice_id is not None
+        else latest_session_dir(root)
+    )
+    scope, _, samples = recorded_regime_inputs(
+        directory,
+        hand=getattr(args, "hand", "right"),
+        robot_id=getattr(args, "robot_id", None),
+        body_id=getattr(args, "body_id", None),
+        task_id=getattr(args, "task_id", None),
+    )
+    return directory, scope, samples
 
 
-def _identity(args: argparse.Namespace, session_dir: Path) -> dict[str, Any]:
-    body = getattr(args, "body_id", None) or f"rh56_{getattr(args, 'hand', 'right')}_01"
-    return {
-        "robot_id": getattr(args, "robot_id", None) or "rh56_rps_robot",
-        "body_id": body,
-        "task_id": getattr(args, "task_id", None) or "rh56_rps",
-        "session_started_at": None,
-    }
+def _inspect(args: argparse.Namespace, *, explain: bool) -> int:
+    try:
+        directory, scope, samples = _recording(args)
+    except (OSError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 2
+    regime = _load_builder(args).build(
+        samples, now=samples[-1].timestamp, **builder_identity(scope, samples)
+    )
+    result = {"explanation": explain_regime(regime)} if explain else {"regime": regime.to_dict()}
+    _emit(
+        {"session_dir": str(directory), "sample_count": len(samples), "recording": scope, **result}
+    )
+    return 0
 
 
 def cmd_regime_status(args: argparse.Namespace) -> int:
-    session_dir = latest_session_dir(getattr(args, "data_root", _DEFAULT_DATA_ROOT))
-    samples = _samples_for(args, session_dir)
-    identity = _identity(args, session_dir)
-    if samples:
-        identity["session_started_at"] = samples[0].timestamp
-    regime = _load_builder(args).build(samples, rounds_completed=len(samples), **identity)
-    _emit(
-        {
-            "session_dir": str(session_dir),
-            "sample_count": len(samples),
-            "regime": regime.to_dict(),
-        }
-    )
-    return 0
+    return _inspect(args, explain=False)
 
 
 def cmd_regime_explain(args: argparse.Namespace) -> int:
-    session_dir = latest_session_dir(getattr(args, "data_root", _DEFAULT_DATA_ROOT))
-    samples = _samples_for(args, session_dir)
-    identity = _identity(args, session_dir)
-    if samples:
-        identity["session_started_at"] = samples[0].timestamp
-    regime = _load_builder(args).build(samples, rounds_completed=len(samples), **identity)
-    _emit(
-        {
-            "session_dir": str(session_dir),
-            "sample_count": len(samples),
-            "explanation": explain_regime(regime),
-        }
-    )
-    return 0
+    return _inspect(args, explain=True)
 
 
 def cmd_regime_replay(args: argparse.Namespace) -> int:
-    root = getattr(args, "data_root", _DEFAULT_DATA_ROOT)
-    practice_id = getattr(args, "practice_id", None)
-    session_dir = (
-        resolve_session_dir(root, practice_id) if practice_id else latest_session_dir(root)
-    )
-    samples = _samples_for(args, session_dir)
-    identity = _identity(args, session_dir)
+    try:
+        session_dir, scope, samples = _recording(args)
+    except (OSError, ValueError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 2
+    identity = builder_identity(scope, samples)
     builder = _load_builder(args)
     detector = RegimeChangeDetector()
 
@@ -127,6 +119,7 @@ def cmd_regime_replay(args: argparse.Namespace) -> int:
     output = {
         "session_dir": str(session_dir),
         "rounds": len(samples),
+        "recording": scope,
         "transitions": transitions,
     }
     if not getattr(args, "transitions_only", False):
@@ -174,11 +167,11 @@ def register_regime_commands(subparsers: Any) -> None:
         p.add_argument("--body-id", default=None)
         p.add_argument("--task-id", default=None)
 
-    p = regime_sub.add_parser("status", help="Current regime of the latest session")
+    p = regime_sub.add_parser("status", help="Regime at the last recorded round")
     _common(p)
     p.set_defaults(handler=cmd_regime_status)
 
-    p = regime_sub.add_parser("explain", help="Why the current label was assigned")
+    p = regime_sub.add_parser("explain", help="Why the last recorded label was assigned")
     _common(p)
     p.set_defaults(handler=cmd_regime_explain)
 

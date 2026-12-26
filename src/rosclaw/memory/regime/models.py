@@ -83,6 +83,7 @@ class OperatingRegime:
     missing_features: list[str] = field(default_factory=list)
     evidence_refs: list[str] = field(default_factory=list)
     failure_type: str | None = None
+    policy_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

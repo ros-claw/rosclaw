@@ -20,10 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.memory.regime.session_samples import (
-    _payload,
-    load_session_events,
+    observed_rounds,
     resolve_session_dir,
 )
+from rosclaw.memory.rh56_telemetry import finite_number
+from rosclaw.practice.storage.events import read_session
 
 from .contract import load_contract
 from .timing import RoundTiming, build_timing_model
@@ -38,30 +39,25 @@ def _emit(payload: Any) -> None:
     sys.stdout.flush()
 
 
-def _rounds_from_session(session_dir: Path) -> list[RoundTiming]:
+def _rounds_from_events(events: list[dict[str, Any]]) -> list[RoundTiming]:
     rounds: list[RoundTiming] = []
-    for event in load_session_events(session_dir):
-        if event.get("event_type") != "rps.stress.round.resolved":
-            continue
-        payload = _payload(event)
-        info = payload.get("round") or {}
-        started = info.get("started_at")
-        if not isinstance(started, (int, float)):
-            continue
+    for _, info in observed_rounds(events):
+        started = info["started_at"]
+        end = info.get("ended_at")
+        latency = info.get("latency_ms")
+        if end is not None and (not finite_number(end) or end < started):
+            raise ValueError("invalid recorded end time")
+        if latency is not None and (not finite_number(latency) or latency < 0):
+            raise ValueError("invalid recorded latency")
         rounds.append(
             RoundTiming(
                 started_at=float(started),
-                ended_at=info.get("ended_at")
-                if isinstance(info.get("ended_at"), (int, float))
-                else None,
-                reveal_at=(
-                    float(started) + float(info["latency_ms"]) / 1000.0
-                    if isinstance(info.get("latency_ms"), (int, float))
-                    else None
-                ),
+                ended_at=end,
+                reveal_at=float(started) + latency / 1000.0 if latency is not None else None,
             )
         )
-    rounds.sort(key=lambda r: r.started_at)
+    if not rounds or len(rounds) < 2 and rounds[0].ended_at is None:
+        raise ValueError("no measured round timing")
     return rounds
 
 
@@ -86,10 +82,21 @@ def cmd_how_replay_patch(args: argparse.Namespace) -> int:
         _emit({"ok": False, "error": "patch JSON must be an object of parameter → value"})
         return 2
 
-    session_dir = resolve_session_dir(
-        getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT, args.practice_id
-    )
-    rounds = _rounds_from_session(session_dir)
+    try:
+        session_dir = resolve_session_dir(
+            getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT, args.practice_id
+        )
+        identity, events = read_session(session_dir)
+        if identity["practice_id"] not in (None, args.practice_id):
+            raise ValueError("recording practice_id mismatch")
+        if identity["task_id"] not in (None, contract.task_id) or (
+            contract.skill_id and identity["skill_id"] != contract.skill_id
+        ):
+            raise ValueError("recording does not match choreography contract")
+        rounds = _rounds_from_events(events)
+    except (ValueError, OSError) as exc:
+        _emit({"ok": False, "error": str(exc), "allowed_for_real_experiment": False})
+        return 2
 
     current_parameters: dict[str, Any] = {}
     if getattr(args, "current_params", None):
@@ -104,6 +111,11 @@ def cmd_how_replay_patch(args: argparse.Namespace) -> int:
         "contract_id": contract.contract_id,
         "session_dir": str(session_dir),
         "rounds_observed": len(rounds),
+        "recording": {
+            key: identity[key]
+            for key in ("practice_id", "task_id", "skill_id", "robot_id", "session_id")
+        },
+        "replay_only": True,
         "patch": patch,
         "original_timeline_ms": validation.original_phase_durations,
         "patched_timeline_ms": validation.patched_phase_durations,

@@ -13,14 +13,13 @@ from rosclaw.memory.regime import (
     CurrentRegimeBuilder,
     MatcherConfig,
     RegimeMatcher,
-    empty_regime,
     load_thresholds,
 )
 from rosclaw.memory.regime.cli import _DEFAULT_DATA_ROOT
 from rosclaw.memory.regime.session_samples import (
-    extract_samples,
+    builder_identity,
     latest_session_dir,
-    load_session_events,
+    recorded_regime_inputs,
 )
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
 from rosclaw.memory.seekdb_client import SeekDBSQLStore
@@ -38,59 +37,9 @@ _DEFAULT_REGIME_CONFIG = "configs/regimes/rh56_rps_v1.yaml"
 _DEFAULT_CONTRACT = "configs/choreography/rh56_rps_v1.yaml"
 
 
-def _timing_model_for(args: argparse.Namespace, contract: Any) -> Any | None:
-    """Timing model from the latest session's rounds (real observed timing)."""
-    from rosclaw.how.choreography.cli import _rounds_from_session
-    from rosclaw.how.choreography.timing import build_timing_model
-
-    data_root = getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT
-    try:
-        session_dir = latest_session_dir(data_root)
-        rounds = _rounds_from_session(session_dir)
-    except (FileNotFoundError, ValueError):
-        return None
-    if not rounds:
-        return None
-    return build_timing_model(contract, rounds, current_parameters={})
-
-
 def _emit(payload: Any) -> None:
     print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
     sys.stdout.flush()
-
-
-def _regime_for(args: argparse.Namespace) -> Any:
-    """Current regime from practice evidence (or honest UNKNOWN)."""
-    robot_id = getattr(args, "robot_id", None) or "rh56_rps_robot"
-    body_id = getattr(args, "body", None)
-    thresholds = None
-    config = getattr(args, "config", None) or _DEFAULT_REGIME_CONFIG
-    if Path(config).is_file():
-        thresholds = load_thresholds(config)
-    builder = CurrentRegimeBuilder(thresholds)
-    data_root = getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT
-    try:
-        session_dir = latest_session_dir(data_root)
-        samples = extract_samples(
-            load_session_events(session_dir),
-            hand="left" if body_id and "left" in body_id else "right",
-        )
-    except (FileNotFoundError, ValueError):
-        samples = []
-    if not samples:
-        return empty_regime(
-            robot_id=robot_id,
-            body_id=body_id or "unknown",
-            task_id=getattr(args, "task_id", None) or "rh56_rps",
-        )
-    return builder.build(
-        samples,
-        robot_id=robot_id,
-        body_id=body_id or samples[-1].evidence_ref or "unknown",
-        task_id=getattr(args, "task_id", None) or "rh56_rps",
-        session_started_at=samples[0].timestamp,
-        rounds_completed=len(samples),
-    )
 
 
 def _open_knowledge(args: argparse.Namespace) -> tuple[Any, str]:
@@ -101,6 +50,38 @@ def _open_knowledge(args: argparse.Namespace) -> tuple[Any, str]:
 
 
 def cmd_how_decide(args: argparse.Namespace) -> int:
+    """Reconstruct one recorded decision without claiming a live observation."""
+    body = getattr(args, "body", None)
+    try:
+        directory = latest_session_dir(getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT)
+        scope, events, samples = recorded_regime_inputs(
+            directory,
+            hand="left" if body == "rh56_left_01" else "right",
+            body_id=body,
+            robot_id=getattr(args, "robot_id", None),
+            task_id=getattr(args, "task_id", None),
+        )
+        choreography = None
+        timing_model = None
+        contract_path = getattr(args, "choreography_contract", None) or _DEFAULT_CONTRACT
+        if Path(contract_path).is_file():
+            from rosclaw.how.choreography import ChoreographyValidator, load_contract
+            from rosclaw.how.choreography.cli import _rounds_from_events
+            from rosclaw.how.choreography.timing import build_timing_model
+
+            contract = load_contract(contract_path)
+            if scope["task_id"] != contract.task_id or (
+                contract.skill_id and scope["skill_id"] != contract.skill_id
+            ):
+                raise ValueError("recording does not match choreography contract")
+            choreography = ChoreographyValidator(contract)
+            timing_model = build_timing_model(
+                contract, _rounds_from_events(events), current_parameters={}
+            )
+    except (ValueError, OSError) as exc:
+        _emit({"ok": False, "action": "ABSTAIN", "error": str(exc), "replay_only": True})
+        return 2
+
     client, store_path = _open_knowledge(args)
     try:
         from rosclaw.storage.factory import retrieval_store
@@ -117,18 +98,10 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
                 matcher_config = MatcherConfig.from_dict(
                     (yaml.safe_load(handle) or {}).get("regime_matcher", {})
                 )
-        # Choreography gate: the APPLY rung needs the validator AND the
-        # task's real timing model (from the same session evidence that
-        # builds the regime) — never a synthetic empty model.
-        choreography = None
-        timing_model = None
-        contract_path = getattr(args, "choreography_contract", None) or _DEFAULT_CONTRACT
-        if Path(contract_path).is_file():
-            from rosclaw.how.choreography import ChoreographyValidator, load_contract
-
-            contract = load_contract(contract_path)
-            choreography = ChoreographyValidator(contract)
-            timing_model = _timing_model_for(args, contract)
+        thresholds = load_thresholds(config_path) if Path(config_path).is_file() else None
+        regime = CurrentRegimeBuilder(thresholds).build(
+            samples, now=samples[-1].timestamp, **builder_identity(scope, samples)
+        )
         pipeline = SelectiveInterventionPipeline(
             facade,
             ApplicabilityStore(client),
@@ -136,7 +109,6 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
             choreography_validator=choreography,
             timing_model=timing_model,
         )
-        regime = _regime_for(args)
         decision = pipeline.decide(
             args.failure,
             regime,
@@ -151,6 +123,8 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
 
         output = {
             "action": decision.action.value,
+            "recording": scope,
+            "replay_only": True,
             "reason_codes": decision.reason_codes,
             "decision": decision.to_dict(),
             "retrieval": {
@@ -163,6 +137,7 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
             },
             "regime": {
                 "label": regime.regime_label,
+                "timestamp": regime.timestamp,
                 "confidence": regime.confidence,
                 "missing_features": regime.missing_features,
             },

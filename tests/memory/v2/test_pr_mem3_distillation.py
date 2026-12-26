@@ -380,3 +380,33 @@ def test_direction_is_a_hand_constraint_only_when_attached_to_a_named_joint():
     assert extract_exact_terms("right index and left thumb")["hands"] == ["left", "right"]
     for text in ("left before invoking middle", "upright index", "left right", "right axis"):
         assert "hands" not in extract_exact_terms(text)
+
+
+def test_failure_and_regime_ignore_future_or_invalid_temperature():
+    from rosclaw.memory.regime.session_samples import extract_samples
+
+    adapter = Rh56RpsAdapter()
+    gesture = _gesture_event("r", "right", "rock", False, "joint_not_reached")
+    resolved = _round_event("r", "invalid", "joint_not_reached")
+    resolved["payload"]["round"]["started_at"] = 1
+    for checks, expected in [
+        ([_health("right", 48, 1.01)], None),
+        ([_health("right", 30, 0.5), _health("right", 48, 1.01)], 30),
+        ([_health("right", True, 1)], None),
+        ([_health("right", float("inf"), 1)], None),
+    ]:
+        events = [*checks, gesture, resolved]
+        (failure,) = adapter.extract_failures(_ctx(), events)
+        assert failure.metadata["temperature_c"] == expected
+        assert extract_samples(events)[0].temperature_c == expected
+
+
+def test_thermal_rate_requires_measured_time_not_an_epsilon():
+    adapter = Rh56RpsAdapter()
+    events = [_health("right", 30, 1), _health("right", 40, 1)]
+    assert not adapter.extract_body_patterns(_ctx(), events)
+    for event in events:
+        del event["payload"]["runtime_s"]
+    events[1]["timestamp_ns"] = 121_000_000_000
+    (body,) = adapter.extract_body_patterns(_ctx(), events)
+    assert body.metadata["temperature_rise_rate_per_min"] == 5

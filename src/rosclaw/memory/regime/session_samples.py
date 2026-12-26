@@ -9,10 +9,10 @@ position-error or time-to-reach values the hardware did not report
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
+from rosclaw.memory.rh56_telemetry import HandTemperatures, finite_number, payload_of
 from rosclaw.practice.storage.events import read_session
 
 from .features import TelemetrySample
@@ -21,43 +21,20 @@ ROUND_RESOLVED = "rps.stress.round.resolved"
 HEALTH_CHECK = "health_check"
 
 
-def _payload(event: dict[str, Any]) -> dict[str, Any]:
-    payload = event.get("payload")
-    if isinstance(payload, str):
-        try:
-            return json.loads(payload)
-        except json.JSONDecodeError:
-            return {}
-    return payload or {}
-
-
-def _event_time(event: dict[str, Any]) -> float:
-    ts_ns = event.get("timestamp_ns")
-    if isinstance(ts_ns, (int, float)) and ts_ns:
-        return float(ts_ns) / 1e9
-    started = _payload(event).get("round", {}).get("started_at")
-    if isinstance(started, (int, float)):
-        return float(started)
-    return 0.0
-
-
-def _hand_temperature(payload: dict[str, Any], hand: str) -> float | None:
-    side = payload.get(hand) or {}
-    temps = side.get("temperature_c")
-    if not isinstance(temps, dict) or not temps:
-        return None
-    values = [float(v) for v in temps.values() if isinstance(v, (int, float))]
-    return max(values) if values else None
-
-
-def _temperature_near(health_checks: list[tuple[float, float]], timestamp: float) -> float | None:
-    if not health_checks:
-        return None
-    return min(health_checks, key=lambda pair: abs(pair[0] - timestamp))[1]
-
-
 def load_session_events(session_dir: str | Path) -> list[dict[str, Any]]:
+    """Compatibility entry point used by offline evolution experiments."""
     return read_session(session_dir)[1]
+
+
+def observed_rounds(events: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Use the same measured round starts for regime and choreography."""
+    rows = []
+    for event in events:
+        if event.get("event_type") == ROUND_RESOLVED:
+            info = payload_of(event).get("round")
+            if isinstance(info, dict) and finite_number(info.get("started_at")):
+                rows.append((event, info))
+    return sorted(rows, key=lambda row: row[1]["started_at"])
 
 
 def read_hand_session(
@@ -88,10 +65,9 @@ def read_hand_session(
     if identity.get("body_id") not in (None, body, "rh56_rps_robot"):
         raise ValueError("recording body does not match requested hand")
     for event in events:
-        if (
-            event.get("event_type") in {HEALTH_CHECK, ROUND_RESOLVED}
-            and event.get("body_id") not in (None, body, "rh56_rps_robot")
-        ):
+        if event.get("event_type") in {HEALTH_CHECK, ROUND_RESOLVED} and event.get(
+            "body_id"
+        ) not in (None, body, "rh56_rps_robot"):
             raise ValueError("telemetry body does not match requested hand")
     return {**scope, "body_id": body}, events
 
@@ -102,52 +78,27 @@ def extract_samples(
     hand: str = "right",
 ) -> list[TelemetrySample]:
     """Round-level samples for one hand from RPS practice events."""
-    health_checks: list[tuple[float, float]] = []
-    for event in events:
-        if event.get("event_type") != HEALTH_CHECK:
-            continue
-        temp = _hand_temperature(_payload(event), hand)
-        if temp is not None:
-            health_checks.append((_event_time(event), temp))
-    health_checks.sort()
-
-    rounds: list[dict[str, Any]] = []
-    for event in events:
-        if event.get("event_type") != ROUND_RESOLVED:
-            continue
-        payload = _payload(event)
-        round_info = payload.get("round") or {}
-        started = round_info.get("started_at")
-        if not isinstance(started, (int, float)):
-            continue
-        rounds.append(
-            {
-                "event_id": event.get("event_id"),
-                "started_at": float(started),
-                "ended_at": round_info.get("ended_at"),
-                "result": round_info.get("result"),
-                "verified": round_info.get("robot_gesture_verified"),
-                "failure_reason": round_info.get("robot_gesture_failure_reason"),
-            }
-        )
-    rounds.sort(key=lambda row: row["started_at"])
+    temperatures = HandTemperatures(events)
 
     samples: list[TelemetrySample] = []
     previous_started: float | None = None
-    for row in rounds:
-        started = row["started_at"]
+    for event, row in observed_rounds(events):
+        started = float(row["started_at"])
         result = str(row.get("result") or "").lower()
-        failure = bool(row.get("failure_reason")) or row.get("verified") is False
+        failure = (
+            bool(row.get("robot_gesture_failure_reason"))
+            or row.get("robot_gesture_verified") is False
+        )
         interval = started - previous_started if previous_started is not None else None
         samples.append(
             TelemetrySample(
                 timestamp=started,
-                temperature_c=_temperature_near(health_checks, started),
+                temperature_c=temperatures.at(hand, started),
                 invalid=(result == "invalid"),
                 failure=failure,
                 action_count=1,
                 gesture_interval_sec=interval,
-                evidence_ref=row.get("event_id"),
+                evidence_ref=event.get("event_id"),
             )
         )
         previous_started = started
@@ -166,12 +117,48 @@ def latest_session_dir(data_root: str | Path) -> Path:
     )
     if not candidates:
         raise FileNotFoundError(f"no session with raw/events.jsonl under {sessions}")
-    return candidates[-1]
+    return resolve_session_dir(root, candidates[-1].name)
 
 
 def resolve_session_dir(data_root: str | Path, practice_id: str) -> Path:
     root = Path(data_root).expanduser()
-    candidate = root / "sessions" / practice_id
+    if not practice_id or practice_id in {".", ".."} or Path(practice_id).name != practice_id:
+        raise ValueError("expected a single practice ID")
+    sessions = root / "sessions"
+    candidate = sessions / practice_id
+    if candidate.is_symlink() or sessions.is_symlink():
+        raise ValueError("recording directory cannot be a symlink")
     if not candidate.is_dir():
         raise FileNotFoundError(f"practice session not found: {candidate}")
     return candidate
+
+
+def recorded_regime_inputs(
+    directory: Path,
+    *,
+    hand: str,
+    robot_id: str | None = None,
+    body_id: str | None = None,
+    task_id: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[TelemetrySample]]:
+    """Bind a single recording before any timing reconstruction or retrieval."""
+    scope, events = read_hand_session(directory, hand)
+    for key, value in (
+        ("practice_id", directory.name),
+        ("robot_id", robot_id),
+        ("body_id", body_id),
+        ("task_id", task_id),
+    ):
+        if value is not None and scope[key] != value:
+            raise ValueError(f"recording does not match requested {key}")
+    samples = extract_samples(events, hand=hand)
+    if not samples:
+        raise ValueError("no measured rounds in recording")
+    return scope, events, samples
+
+
+def builder_identity(scope: dict[str, Any], samples: list[TelemetrySample]) -> dict[str, Any]:
+    return {
+        **{k: v for k, v in scope.items() if k not in ("practice_id", "session_id")},
+        "session_started_at": samples[0].timestamp,
+    }

@@ -181,7 +181,9 @@ class SelectiveInterventionPipeline:
             text=failure_signature, robot_id=regime.robot_id, body_id=body,
             tenant_id=regime.tenant_id, project_id=regime.project_id, site_id=regime.site_id,
             outcome="failure", safety_filter=True, limit=limit,
-            intervention_scope=InterventionScope(regime.task_id, regime.skill_id, joint, gesture, fault),
+            intervention_scope=InterventionScope(
+                regime.task_id, regime.skill_id, joint, gesture, fault, policy_id=regime.policy_id
+            ),
         )
         response = self._facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION)
         candidates = response.candidates

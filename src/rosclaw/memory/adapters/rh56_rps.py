@@ -19,26 +19,17 @@ leaves ``joint_name=None`` rather than inventing one.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from rosclaw.memory.document import MultilingualMemoryDocumentBuilder
 from rosclaw.memory.models import MemoryItem, MemoryType
+from rosclaw.memory.rh56_telemetry import HandTemperatures, finite_number, temperature
+from rosclaw.memory.rh56_telemetry import payload_of as _payload
 from rosclaw.memory.types import recording_time as _event_time
 
 from .base import TaskDistillationAdapter
 
 _RPS_EVENT_PREFIXES = ("rps.stress.", "rps.gesture.", "rps.telemetry")
-
-
-def _payload(event: dict[str, Any]) -> dict[str, Any]:
-    payload = event.get("payload")
-    if isinstance(payload, str):
-        try:
-            return json.loads(payload)
-        except json.JSONDecodeError:
-            return {}
-    return payload or {}
 
 
 def _round_key(event: dict[str, Any]) -> str | None:
@@ -82,11 +73,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
         # are the real linkage on production sessions.
         windows = _round_windows(events)
         gestures_by_round = _gestures_by_round(events, windows)
-        health_checks: list[dict[str, Any]] = []
-        for event in events:
-            etype = str(event.get("event_type", ""))
-            if etype == "health_check":
-                health_checks.append(event)
+        temperatures = HandTemperatures(events)
 
         memories: list[MemoryItem] = []
         invalid_rounds: set[str] = set()
@@ -127,7 +114,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                             ),
                             round_id=round_id,
                             round_index=_round_index(round_id),
-                            temperature=_temperature_near(health_checks, gesture_event, hand),
+                            temperature=temperatures.at(hand, _event_time(gesture_event)),
                             evidence=[event.get("event_id"), gesture_event.get("event_id")],
                             source_event=gesture_event,
                         )
@@ -150,7 +137,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         ),
                         round_id=round_id,
                         round_index=_round_index(round_id),
-                        temperature=_temperature_near(health_checks, event, hand),
+                        temperature=temperatures.at(hand, _event_time(event)),
                         evidence=[event.get("event_id")],
                         source_event=event,
                     )
@@ -180,7 +167,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         failure_reason=payload.get("failure_reason") or "unverified",
                         round_id=round_id,
                         round_index=_round_index(round_id),
-                        temperature=_temperature_near(health_checks, event, hand),
+                        temperature=temperatures.at(hand, _event_time(event)),
                         evidence=[event.get("event_id")],
                         source_event=event,
                     )
@@ -207,7 +194,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                     failure_reason=payload.get("failure_reason") or "unverified",
                     round_id="between_rounds",
                     round_index=None,
-                    temperature=_temperature_near(health_checks, event, hand),
+                    temperature=temperatures.at(hand, _event_time(event)),
                     evidence=[event.get("event_id")],
                     source_event=event,
                 )
@@ -274,25 +261,29 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
         invalid_temps = _invalid_temperatures(events)
         memories: list[MemoryItem] = []
         for side in ("left", "right"):
-            series: list[tuple[float, float, str | None]] = []
+            series = []
             for event in health:
                 payload = _payload(event)
-                temp = _side_max_temp(payload.get(side) or {})
+                temp = temperature(payload, side)
                 if temp is not None:
-                    series.append(
-                        (
-                            float(payload.get("runtime_s") or 0.0),
-                            temp,
-                            event.get("event_id"),
-                        )
-                    )
+                    series.append((event, temp, payload.get("runtime_s")))
             if len(series) < 2:
                 continue
-            t0, temp0, first_id = series[0]
-            t1, temp1, last_id = series[-1]
-            temps = [t for _, t, _ in series]
+            # Never mix relative runtime and epoch clocks. A reset or zero
+            # duration cannot establish a rate.
+            if all(finite_number(t) and t >= 0 for _, _, t in series):
+                times = [t for _, _, t in series]
+            else:
+                times = [_event_time(e) for e, _, _ in series]
+                if not all(finite_number(t) and t > 0 for t in times):
+                    continue
+            if times[-1] <= times[0] or any(b < a for a, b in zip(times, times[1:], strict=False)):
+                continue
+            temps = [temp for _, temp, _ in series]
+            temp0, temp1 = temps[0], temps[-1]
+            first_id, last_id = series[0][0].get("event_id"), series[-1][0].get("event_id")
             delta = temp1 - temp0
-            minutes = max((t1 - t0) / 60.0, 1e-6)
+            minutes = (times[-1] - times[0]) / 60.0
             first_fail_temp = invalid_temps.get(side)
             correlation = (
                 "observed_correlation"
@@ -338,7 +329,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         "first_failure_temperature": first_fail_temp,
                         "causal_status": correlation,
                     },
-                    event_time=_event_time(health[-1]),
+                    event_time=_event_time(series[-1][0]),
                 )
             )
         return memories
@@ -468,40 +459,10 @@ def _gesture_facts(
     return hand, gesture, joint
 
 
-def _side_max_temp(side_payload: dict[str, Any]) -> float | None:
-    summary = side_payload.get("summary") or {}
-    temp = summary.get("temperature_max")
-    if isinstance(temp, (int, float)):
-        return float(temp)
-    temps = side_payload.get("temperature_c")
-    if isinstance(temps, dict) and temps:
-        values = [float(v) for v in temps.values() if isinstance(v, (int, float))]
-        return max(values) if values else None
-    return None
-
-
-def _temperature_near(
-    health_checks: list[dict[str, Any]], event: dict[str, Any], hand: str | None
-) -> float | None:
-    if not health_checks or hand not in ("left", "right"):
-        return None
-    target = _event_time(event)
-    best: tuple[float, float] | None = None
-    for hc in health_checks:
-        payload = _payload(hc)
-        temp = _side_max_temp(payload.get(hand) or {})
-        if temp is None:
-            continue
-        distance = abs(_event_time(hc) - target)
-        if best is None or distance < best[0]:
-            best = (distance, temp)
-    return best[1] if best else None
-
-
 def _invalid_temperatures(events: list[dict[str, Any]]) -> dict[str, float]:
     """First invalid-round temperature per side (observation only)."""
     out: dict[str, float] = {}
-    health = [e for e in events if e.get("event_type") == "health_check"]
+    temperatures = HandTemperatures(events)
     gestures_by_round = _gestures_by_round(events, _round_windows(events))
     for event in events:
         if event.get("event_type") != "rps.stress.round.resolved":
@@ -514,7 +475,7 @@ def _invalid_temperatures(events: list[dict[str, Any]]) -> dict[str, float]:
         hand, _, _ = _gesture_facts(gestures_by_round.get(round_id or "", []), rnd)
         if hand not in ("left", "right") or hand in out:
             continue
-        temp = _temperature_near(health, event, hand)
+        temp = temperatures.at(hand, _event_time(event))
         if temp is not None:
             out[hand] = temp
     return out

@@ -1912,3 +1912,26 @@ def test_ledger_recovery_repairs_partial_lineage_against_seekdb(store, tmp_path,
     for item in items:
         (edge,) = store.query("lineage_edges", {"from_id": item["id"]})
         assert edge["to_id"] == run["episode_id"]
+
+
+def test_intervention_policy_is_exact_before_sql_window(store):
+    from rosclaw.memory.retrieval import InterventionScope, MemoryQuery
+
+    for key, policy, at in [("target", "A", 1), ("foreign", "a", 3), ("unbound", None, 2)]:
+        store.insert(
+            "memory_items",
+            {
+                "id": key,
+                "memory_type": "failure",
+                "status": "active",
+                "robot_id": "rig",
+                "event_time": at,
+                "policy_id": policy,
+            },
+        )
+    for policy, expected in (("A", "target"), (None, "unbound")):
+        query = MemoryQuery(
+            robot_id="rig",
+            intervention_scope=InterventionScope(None, None, None, None, policy_id=policy),
+        )
+        assert [row["id"] for row in store.memory_candidates(query, limit=1)] == [expected]

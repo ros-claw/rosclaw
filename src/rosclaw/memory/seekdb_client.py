@@ -1832,6 +1832,11 @@ class SeekDBSQLStore(StructuredStore):
             for key in ("tenant_id", "project_id", "site_id"):
                 if getattr(query, key) is None:
                     where += f" AND {key} IS NULL"
+            if scope.policy_id is None:
+                where += " AND policy_id IS NULL"
+            else:
+                where += " AND policy_id = BINARY %s"
+                params.append(scope.policy_id)
             for key in ("task_id", "skill_id"):
                 where += f" AND ({key} IS NULL OR {key} = BINARY %s)"
                 params.append(getattr(scope, key))
