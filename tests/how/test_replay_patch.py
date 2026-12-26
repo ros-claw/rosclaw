@@ -66,7 +66,11 @@ def test_replay_patch_allows_safe_cooldown(tmp_path: Path, capsys) -> None:
 
     assert cmd_how_replay_patch(_args(tmp_path, patch_file, practice_id)) == 0
     output = json.loads(capsys.readouterr().out)
-    assert output["allowed_for_real_experiment"] is True
+    # The original v4 CLI conflated model compatibility with permission.
+    # This fixture has no measured reveal, body identity or execution permit.
+    assert output["validation"]["allowed"] is True
+    assert output["reveal_observations"] == 0
+    assert output["allowed_for_real_experiment"] is False
     assert (
         output["patched_timeline_ms"]["cooldown"] - output["original_timeline_ms"]["cooldown"]
         == 5000.0

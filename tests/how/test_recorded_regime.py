@@ -287,3 +287,141 @@ def test_recorder_rejects_temperature_from_unrelated_sensor_body(tmp_path, capsy
     raw.write_text("".join(json.dumps(x) + "\n" for x in data))
     assert regime.cmd_regime_replay(_args(tmp_path)) == 2
     assert "timeline" not in json.loads(capsys.readouterr().out)
+
+
+def test_bundled_contract_survives_chdir_without_trusting_local_lookalikes(
+    tmp_path, monkeypatch, capsys
+):
+    _capture(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    patch = tmp_path / "patch"
+    patch.write_text('{"inter_round_cooldown_sec":1}')
+    for directory in ("regimes", "choreography"):
+        path = tmp_path / "configs" / directory / "rh56_rps_v1.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text("unknown: should_be_ignored")
+    assert regime.cmd_regime_status(_args(tmp_path)) == 0
+    assert json.loads(capsys.readouterr().out)["sample_count"] == 10
+    for name in (None, "rh56_rps_v1"):
+        args = _args(tmp_path, practice_id="p", patch=str(patch), contract=name)
+        assert cmd_how_replay_patch(args) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["contract_id"] == "rh56_rps_v1"
+        assert out["validation"]["allowed"]
+        assert out["replay_only"] and not out["allowed_for_real_experiment"]
+
+
+@pytest.mark.parametrize("key", ["config", "choreography_contract"])
+@pytest.mark.parametrize("contents", [None, "[]", "broken: [", "unknown: 1"])
+def test_missing_or_malformed_explicit_config_fails_before_ledger(
+    tmp_path, monkeypatch, capsys, key, contents
+):
+    _capture(tmp_path)
+    path = tmp_path / "custom.yaml"
+    if contents is not None:
+        path.write_text(contents)
+    monkeypatch.setattr(
+        how, "_open_knowledge", lambda args: pytest.fail("unexpected ledger access")
+    )
+    args = _args(tmp_path, body="rh56_right_01", **{key: str(path)})
+    assert how.cmd_how_decide(args) == 2
+    decision = json.loads(capsys.readouterr().out)
+    assert decision["action"] == "ABSTAIN" and decision["error"]
+    if key == "config":
+        assert regime.cmd_regime_replay(args) == 2
+        assert json.loads(capsys.readouterr().out)["error"]
+
+
+def test_replay_never_qualifies_unidentified_or_partial_history(tmp_path, capsys):
+    from tests.how.test_replay_patch import _write_session as anonymous
+
+    anonymous(tmp_path, "anon")
+    patch = tmp_path / "patch"
+    patch.write_text('{"inter_round_cooldown_sec":1}')
+    args = _args(tmp_path, practice_id="anon", patch=str(patch))
+    assert cmd_how_replay_patch(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["validation"]["allowed"] and report["replay_only"]
+    assert not report["allowed_for_real_experiment"]
+    path = tmp_path / "sessions/anon/raw/events.jsonl"
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    del rows[10]["payload"]["round"]["started_at"]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert cmd_how_replay_patch(args) == 2
+    assert json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "regime_thresholds: {temperature_hot_c: .nan}",
+        "regime_thresholds: {short_window_rounds: true}",
+        "regime_thresholds: {failure_rate_warn: -1}",
+        "regime_thresholds: {short_window_rounds: 1}\nregime_matcher: {abstain_below: .nan}",
+        "regime_thresholds: {short_window_rounds: 1}\nregime_matcher: {feature_scales: {temperature_c: 0}}",
+    ],
+)
+def test_invalid_thresholds_never_start_retrieval(tmp_path, capsys, monkeypatch, entry):
+    _capture(tmp_path)
+    path = tmp_path / "custom.yaml"
+    path.write_text(entry)
+    monkeypatch.setattr(how, "_open_knowledge", lambda args: pytest.fail("unexpected retrieval"))
+    args = _args(tmp_path, body="rh56_right_01", config=str(path))
+    assert how.cmd_how_decide(args) == 2
+    assert json.loads(capsys.readouterr().out)["action"] == "ABSTAIN"
+
+
+def test_observed_round_duration_cannot_be_erased_by_contract_midpoints(tmp_path, capsys):
+    _capture(tmp_path)
+    patch = tmp_path / "patch"
+    patch.write_text('{"inter_round_cooldown_sec":1}')
+    path = tmp_path / "sessions/p/raw/events.jsonl"
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    for i, event in enumerate(rows[2::2]):
+        info = event["payload"]["round"]
+        info.update(started_at=T0 + 30 * i, ended_at=T0 + 30 * i + 29)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert cmd_how_replay_patch(_args(tmp_path, practice_id="p", patch=str(patch))) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result["validation"]["total_round_budget_preserved"]
+
+
+def test_one_measured_budget_breach_survives_the_median(tmp_path, capsys):
+    _capture(tmp_path)
+    patch = tmp_path / "patch"
+    patch.write_text('{"inter_round_cooldown_sec":1}')
+    path = tmp_path / "sessions/p/raw/events.jsonl"
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    rows[-1]["payload"]["round"]["ended_at"] += 24
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert cmd_how_replay_patch(_args(tmp_path, practice_id="p", patch=str(patch))) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["observed_max_round_ms"] == 25500
+    assert not report["validation"]["total_round_budget_preserved"]
+
+
+@pytest.mark.parametrize("broken", ["duration", "phase", "window", "range"])
+def test_invalid_contract_cannot_supply_a_positive_timing_check(tmp_path, capsys, broken):
+    import yaml
+
+    from rosclaw.body.rh56.resources import rh56_config_path
+
+    _capture(tmp_path)
+    patch = tmp_path / "patch"
+    patch.write_text('{"inter_round_cooldown_sec":1}')
+    config = tmp_path / "contract.yaml"
+    contract = yaml.safe_load(rh56_config_path("choreography/rh56_rps_v1.yaml").read_text())[
+        "contract"
+    ]
+    if broken == "duration":
+        contract["maximum_round_duration_ms"] = float("inf")
+    elif broken == "phase":
+        contract["phases"].append(contract["phases"][-1])
+    elif broken == "window":
+        contract["reveal_window_start_ms"] = "invalid"
+    else:
+        contract["patchable_parameters"]["inter_round_cooldown_sec"]["max"] = {}
+    config.write_text(yaml.safe_dump(contract))
+    args = _args(tmp_path, practice_id="p", patch=str(patch), contract=str(config))
+    assert cmd_how_replay_patch(args) == 2
+    assert json.loads(capsys.readouterr().out)["error"]

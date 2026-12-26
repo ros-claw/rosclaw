@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from rosclaw.memory.rh56_telemetry import finite_number
+
 
 @dataclass(frozen=True)
 class ControlPhase:
@@ -55,6 +57,43 @@ class ControlChoreographyContract:
 
 def contract_from_dict(raw: dict[str, Any]) -> ControlChoreographyContract:
     section = raw.get("contract", raw)
+    for name in ("contract_id", "task_id"):
+        if not isinstance(section.get(name), str) or not section[name].strip():
+            raise ValueError(f"missing {name}")
+    budget = section["maximum_round_duration_ms"]
+    if not finite_number(budget) or budget <= 0:
+        raise ValueError("invalid round budget")
+    start, end = section.get("reveal_window_start_ms"), section.get("reveal_window_end_ms")
+    if (start is not None or end is not None) and not (
+        finite_number(start) and finite_number(end) and 0 <= start <= end <= budget
+    ):
+        raise ValueError("invalid reveal window")
+    names = set()
+    for phase in section["phases"]:
+        name = phase.get("name")
+        lo, hi = phase.get("minimum_duration_ms", 0), phase["maximum_duration_ms"]
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name in names
+            or not finite_number(lo)
+            or not finite_number(hi)
+            or not 0 <= lo <= hi
+        ):
+            raise ValueError("invalid or duplicate phase")
+        names.add(name)
+    for key, rule in section.get("patchable_parameters", {}).items():
+        kind = rule.get("type", "number")
+        if kind == "boolean":
+            continue
+        lo, hi = rule.get("min"), rule.get("max")
+        if (
+            kind not in ("integer", "number")
+            or not finite_number(lo)
+            or not finite_number(hi)
+            or lo > hi
+        ):
+            raise ValueError(f"invalid parameter bounds for {key}")
     phases = tuple(
         ControlPhase(
             name=str(item["name"]),
@@ -87,6 +126,23 @@ def contract_from_dict(raw: dict[str, Any]) -> ControlChoreographyContract:
 def load_contract(path: str) -> ControlChoreographyContract:
     import yaml
 
-    with open(path, encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
-    return contract_from_dict(raw)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = yaml.safe_load(handle)
+        if not isinstance(raw, dict) or not isinstance(raw.get("contract", raw), dict):
+            raise ValueError("expected choreography contract")
+        contract = contract_from_dict(raw)
+    except (yaml.YAMLError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        raise ValueError("invalid choreography contract") from exc
+    if not contract.phases or not contract.task_id or not contract.contract_id:
+        raise ValueError("incomplete choreography contract")
+    return contract
+
+
+def load_replay_contract(path: str | None) -> ControlChoreographyContract:
+    """Bundle names resolve identically in an installed wheel and a source tree."""
+    if path in (None, "rh56_rps_v1"):
+        from rosclaw.body.rh56.resources import rh56_config_path
+
+        path = str(rh56_config_path("choreography/rh56_rps_v1.yaml"))
+    return load_contract(path)

@@ -41,8 +41,15 @@ class TimingModel:
     reveal_offset_ms: float | None
     parameters: dict[str, Any] = field(default_factory=dict)
 
+    observed_max_round_ms: float = 0.0
+
     def round_duration_ms(self) -> float:
-        return sum(self.phase_durations_ms.values())
+        # Phase estimates may miss time that was actually measured.
+        return max(
+            self.observed_max_round_ms,
+            self.round_interval_ms,
+            sum(self.phase_durations_ms.values()),
+        )
 
 
 def build_timing_model(
@@ -89,7 +96,9 @@ def build_timing_model(
 
     return TimingModel(
         phase_durations_ms=phase_durations,
-        round_interval_ms=median_interval or sum(phase_durations.values()),
+        round_interval_ms=median_interval if median_interval is not None else median_round or 0.0,
+        # Model the typical timeline, but keep outliers for the hard budget.
+        observed_max_round_ms=max(max(durations, default=0.0), max(intervals, default=0.0)),
         cooldown_ms=cooldown_ms,
         reveal_offset_ms=reveal_offset,
         parameters=dict(current_parameters or {}),
@@ -145,6 +154,7 @@ def apply_patch(
     return TimingModel(
         phase_durations_ms=new_phases,
         round_interval_ms=model.round_interval_ms + extra_cooldown_ms,
+        observed_max_round_ms=model.observed_max_round_ms + extra_cooldown_ms,
         cooldown_ms=new_phases["cooldown"],
         reveal_offset_ms=model.reveal_offset_ms,  # between-round patches never move reveal
         parameters=parameters,

@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from rosclaw.memory.rh56_telemetry import finite_number
+
 
 class RegimeLabel(StrEnum):
     COLD_HEALTHY = "COLD_HEALTHY"
@@ -127,20 +129,53 @@ class RegimeThresholds:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> RegimeThresholds:
         known = set(cls.__dataclass_fields__)
-        unknown = sorted(set(raw) - known)
+        unknown = sorted(set(raw) - known, key=str)
         if unknown:
             raise ValueError(f"unknown regime threshold keys: {unknown}")
-        return cls(**{key: raw[key] for key in raw if key in known})
+        defaults = cls()
+        for key, value in raw.items():
+            if not finite_number(value):
+                raise ValueError(f"invalid regime threshold {key}")
+            if type(getattr(defaults, key)) is int and (type(value) is not int or value <= 0):
+                raise ValueError(f"invalid count threshold {key}")
+            if ("_rate_" in key or key == "min_feature_coverage") and not 0 <= value <= 1:
+                raise ValueError(f"invalid fraction {key}")
+        result = cls(**raw)
+        if (
+            result.temperature_hot_c < result.temperature_warm_c
+            or result.invalid_rate_high < result.invalid_rate_warn
+            or result.short_window_rounds > result.medium_window_rounds
+        ):
+            raise ValueError("inconsistent regime thresholds")
+        return result
+
+
+def load_regime_config(path: str | None = None) -> tuple[RegimeThresholds, dict[str, Any]]:
+    """Read labeling and matching settings from the same version of the file."""
+    import yaml
+
+    if path is None:
+        from rosclaw.body.rh56.resources import rh56_config_path
+
+        path = str(rh56_config_path("regimes/rh56_rps_v1.yaml"))
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = yaml.safe_load(handle)
+    except yaml.YAMLError as exc:
+        raise ValueError("invalid regime YAML") from exc
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("expected regime configuration")
+    section = raw.get("regime_thresholds", raw)
+    matcher = raw.get("regime_matcher", {})
+    if not isinstance(section, dict) or not section or not isinstance(matcher, dict):
+        raise ValueError("invalid regime configuration")
+    if "regime_thresholds" in raw and set(raw) - {"regime_thresholds", "regime_matcher"}:
+        raise ValueError("unknown regime configuration section")
+    return RegimeThresholds.from_dict(section), matcher
 
 
 def load_thresholds(path: str) -> RegimeThresholds:
-    """Load thresholds from a YAML config (never from code defaults alone)."""
-    import yaml
-
-    with open(path, encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle) or {}
-    section = raw.get("regime_thresholds", raw)
-    return RegimeThresholds.from_dict(section)
+    return load_regime_config(path)[0]
 
 
 def new_regime_id() -> str:

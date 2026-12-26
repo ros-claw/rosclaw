@@ -21,6 +21,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from rosclaw.memory.rh56_telemetry import finite_number
+
 from .envelope import UNSCOPED_BACKFILL, ApplicabilityEnvelope, EnvelopeType
 from .models import OperatingRegime
 
@@ -54,12 +56,32 @@ class MatcherConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> MatcherConfig:
-        return cls(
-            feature_weights=dict(raw.get("feature_weights") or {}) or cls().feature_weights,
-            feature_scales=dict(raw.get("feature_scales") or {}) or cls().feature_scales,
-            abstain_below=float(raw.get("abstain_below", 0.70)),
-            suggest_below=float(raw.get("suggest_below", 0.85)),
-        )
+        if set(raw) - set(cls.__dataclass_fields__):
+            raise ValueError("unknown regime matcher option")
+        config = cls(**raw)
+        if not (
+            finite_number(config.abstain_below)
+            and finite_number(config.suggest_below)
+            and 0 <= config.abstain_below <= config.suggest_below <= 1
+        ):
+            raise ValueError("invalid regime matcher thresholds")
+        for name, values in (
+            ("weights", config.feature_weights),
+            ("scales", config.feature_scales),
+        ):
+            if (
+                not isinstance(values, dict)
+                or not values
+                or any(
+                    key not in OperatingRegime.__dataclass_fields__
+                    or not finite_number(v)
+                    or v < 0
+                    or (name == "scales" and v == 0)
+                    for key, v in values.items()
+                )
+            ):
+                raise ValueError(f"invalid feature {name}")
+        return config
 
 
 @dataclass
@@ -201,7 +223,8 @@ class RegimeMatcher:
         # An out-of-range veto cannot supply positive evidence, even if
         # its continuous distance is small enough to score as a near match.
         envelopes = [
-            e for e in envelopes
+            e
+            for e in envelopes
             if e.envelope_type == EnvelopeType.VALIDATED
             or (e.envelope_type == EnvelopeType.OBSERVED and e.reason != UNSCOPED_BACKFILL)
         ]

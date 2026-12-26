@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
 from typing import Any
 
 from rosclaw.memory.models import practice_source_uri
@@ -14,9 +13,9 @@ from rosclaw.memory.regime import (
     CurrentRegimeBuilder,
     MatcherConfig,
     RegimeMatcher,
-    load_thresholds,
 )
 from rosclaw.memory.regime.cli import _DEFAULT_DATA_ROOT
+from rosclaw.memory.regime.models import load_regime_config
 from rosclaw.memory.regime.session_samples import (
     builder_identity,
     latest_session_dir,
@@ -34,9 +33,6 @@ from .pipeline import SelectiveInterventionPipeline
 # ADR-0010 compat (PR-DF-01): keep the pre-rename module attribute
 StorageFactory = StoreFactory
 SeekDBNativeStore = SeekDBRetrievalStore
-
-_DEFAULT_REGIME_CONFIG = "configs/regimes/rh56_rps_v1.yaml"
-_DEFAULT_CONTRACT = "configs/choreography/rh56_rps_v1.yaml"
 
 
 def _emit(payload: Any) -> None:
@@ -63,23 +59,23 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
             robot_id=getattr(args, "robot_id", None),
             task_id=getattr(args, "task_id", None),
         )
-        choreography = None
-        timing_model = None
-        contract_path = getattr(args, "choreography_contract", None) or _DEFAULT_CONTRACT
-        if Path(contract_path).is_file():
-            from rosclaw.how.choreography import ChoreographyValidator, load_contract
-            from rosclaw.how.choreography.cli import _rounds_from_events
-            from rosclaw.how.choreography.timing import build_timing_model
+        from rosclaw.how.choreography import ChoreographyValidator
+        from rosclaw.how.choreography.cli import _rounds_from_events
+        from rosclaw.how.choreography.contract import load_replay_contract
+        from rosclaw.how.choreography.timing import build_timing_model
 
-            contract = load_contract(contract_path)
-            if scope["task_id"] != contract.task_id or (
-                contract.skill_id and scope["skill_id"] != contract.skill_id
-            ):
-                raise ValueError("recording does not match choreography contract")
-            choreography = ChoreographyValidator(contract)
-            timing_model = build_timing_model(
-                contract, _rounds_from_events(events), current_parameters={}
-            )
+        contract = load_replay_contract(getattr(args, "choreography_contract", None))
+        if scope["task_id"] != contract.task_id or (
+            contract.skill_id and scope["skill_id"] != contract.skill_id
+        ):
+            raise ValueError("recording does not match choreography contract")
+        choreography = ChoreographyValidator(contract)
+        timing_model = build_timing_model(contract, _rounds_from_events(events))
+        thresholds, matcher = load_regime_config(getattr(args, "config", None))
+        matcher_config = MatcherConfig.from_dict(matcher)
+        regime = CurrentRegimeBuilder(thresholds).build(
+            samples, now=samples[-1].timestamp, **builder_identity(scope, samples)
+        )
     except (ValueError, OSError) as exc:
         _emit({"ok": False, "action": "ABSTAIN", "error": str(exc), "replay_only": True})
         return 2
@@ -91,19 +87,6 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
         native = retrieval_store(client)
         source = client if isinstance(client, SeekDBSQLStore) else None
         facade = build_retrieval_facade(native_store=native, source_store=source)
-        matcher_config = MatcherConfig()
-        config_path = getattr(args, "config", None) or _DEFAULT_REGIME_CONFIG
-        if Path(config_path).is_file():
-            import yaml
-
-            with open(config_path, encoding="utf-8") as handle:
-                matcher_config = MatcherConfig.from_dict(
-                    (yaml.safe_load(handle) or {}).get("regime_matcher", {})
-                )
-        thresholds = load_thresholds(config_path) if Path(config_path).is_file() else None
-        regime = CurrentRegimeBuilder(thresholds).build(
-            samples, now=samples[-1].timestamp, **builder_identity(scope, samples)
-        )
         pipeline = SelectiveInterventionPipeline(
             facade,
             ApplicabilityStore(client),
@@ -129,6 +112,7 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
             "recording": scope,
             "source_ref": source_ref,
             "evidence_domain": EvidenceDomain.REPLAY.value,
+            "contract_id": contract.contract_id,
             "replay_only": True,
             "reason_codes": decision.reason_codes,
             "decision": decision.to_dict(),

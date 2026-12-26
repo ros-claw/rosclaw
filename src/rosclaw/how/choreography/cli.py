@@ -6,7 +6,7 @@
     补丁后 Timeline
     违反的 Phase
     预计 Reveal Offset
-    是否允许真机实验
+    回放通过仅表示满足建模条件，不能授予真机实验权限
 
 All timing patches must pass replay before any real-machine experiment.
 """
@@ -19,19 +19,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rosclaw.memory.regime.cli import _DEFAULT_DATA_ROOT
 from rosclaw.memory.regime.session_samples import (
+    ROUND_RESOLVED,
     observed_rounds,
     resolve_session_dir,
 )
 from rosclaw.memory.rh56_telemetry import finite_number
 from rosclaw.practice.storage.events import read_session
 
-from .contract import load_contract
+from .contract import load_replay_contract
 from .timing import RoundTiming, build_timing_model
 from .validator import ChoreographyValidator
-
-_DEFAULT_CONTRACT = "configs/choreography/rh56_rps_v1.yaml"
-_DEFAULT_DATA_ROOT = "~/.rosclaw/practice/runs/rh56_rps"
 
 
 def _emit(payload: Any) -> None:
@@ -56,33 +55,33 @@ def _rounds_from_events(events: list[dict[str, Any]]) -> list[RoundTiming]:
                 reveal_at=float(started) + latency / 1000.0 if latency is not None else None,
             )
         )
+    if len(rounds) != sum(e.get("event_type") == ROUND_RESOLVED for e in events):
+        raise ValueError("missing or invalid recorded round start")
+    if any(r.started_at < 0 for r in rounds) or any(
+        a.started_at >= b.started_at for a, b in zip(rounds, rounds[1:], strict=False)
+    ):
+        raise ValueError("invalid recorded round sequence")
     if not rounds or len(rounds) < 2 and rounds[0].ended_at is None:
         raise ValueError("no measured round timing")
     return rounds
 
 
+def _parameters(path: str) -> dict[str, Any]:
+    with Path(path).open(encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict) or any(
+        type(v) is not bool and not finite_number(v) for v in data.values()
+    ):
+        raise ValueError("expected an object of finite numeric or boolean parameters")
+    return data
+
+
 def cmd_how_replay_patch(args: argparse.Namespace) -> int:
-    contract_path = getattr(args, "contract", None) or _DEFAULT_CONTRACT
-    if Path(contract_path).is_file():
-        contract = load_contract(contract_path)
-    else:
-        candidate = Path("configs/choreography") / f"{contract_path}.yaml"
-        if not candidate.is_file():
-            _emit({"ok": False, "error": f"contract not found: {contract_path}"})
-            return 2
-        contract = load_contract(str(candidate))
-
-    patch_file = Path(args.patch)
-    if not patch_file.is_file():
-        _emit({"ok": False, "error": f"patch file not found: {patch_file}"})
-        return 2
-    with open(patch_file, encoding="utf-8") as handle:
-        patch = json.load(handle)
-    if not isinstance(patch, dict):
-        _emit({"ok": False, "error": "patch JSON must be an object of parameter → value"})
-        return 2
-
     try:
+        contract = load_replay_contract(getattr(args, "contract", None))
+        patch = _parameters(args.patch)
+        params = getattr(args, "current_params", None)
+        current_parameters = _parameters(params) if params is not None else {}
         session_dir = resolve_session_dir(
             getattr(args, "data_root", None) or _DEFAULT_DATA_ROOT, args.practice_id
         )
@@ -94,18 +93,18 @@ def cmd_how_replay_patch(args: argparse.Namespace) -> int:
         ):
             raise ValueError("recording does not match choreography contract")
         rounds = _rounds_from_events(events)
+        model = build_timing_model(contract, rounds, current_parameters=current_parameters)
+        validation = ChoreographyValidator(contract).validate(patch, model)
     except (ValueError, OSError) as exc:
-        _emit({"ok": False, "error": str(exc), "allowed_for_real_experiment": False})
+        _emit(
+            {
+                "ok": False,
+                "error": str(exc),
+                "replay_only": True,
+                "allowed_for_real_experiment": False,
+            }
+        )
         return 2
-
-    current_parameters: dict[str, Any] = {}
-    if getattr(args, "current_params", None):
-        with open(args.current_params, encoding="utf-8") as handle:
-            current_parameters = json.load(handle)
-
-    model = build_timing_model(contract, rounds, current_parameters=current_parameters)
-    validator = ChoreographyValidator(contract)
-    validation = validator.validate(patch, model)
 
     output = {
         "contract_id": contract.contract_id,
@@ -125,7 +124,11 @@ def cmd_how_replay_patch(args: argparse.Namespace) -> int:
             contract.reveal_window_end_ms,
         ],
         "violations": validation.violations,
-        "allowed_for_real_experiment": validation.allowed,
+        "typical_round_ms": model.round_interval_ms,
+        "observed_max_round_ms": model.observed_max_round_ms,
+        "phase_timing_source": "contract_midpoints_with_estimated_cooldown",
+        "reveal_observations": sum(r.reveal_at is not None for r in rounds),
+        "allowed_for_real_experiment": False,
         "validation": validation.to_dict(),
     }
     _emit(output)
@@ -139,7 +142,7 @@ def register_replay_patch_command(how_subparsers: Any) -> None:
     )
     p.add_argument("--practice-id", required=True)
     p.add_argument("--patch", required=True, help="patch JSON file (parameter → value)")
-    p.add_argument("--contract", default=_DEFAULT_CONTRACT)
+    p.add_argument("--contract", default=None)
     p.add_argument("--current-params", default=None, help="current parameter JSON (optional)")
     p.add_argument("--data-root", default=None)
     p.set_defaults(how_handler=cmd_how_replay_patch)

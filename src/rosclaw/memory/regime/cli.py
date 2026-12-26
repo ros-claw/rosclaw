@@ -11,13 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from pathlib import Path
 from typing import Any
 
 from .builder import CurrentRegimeBuilder
 from .detector import RegimeChangeDetector
 from .explain import explain_regime
-from .models import load_thresholds
+from .models import load_regime_config
 from .session_samples import (
     builder_identity,
     latest_session_dir,
@@ -25,7 +24,6 @@ from .session_samples import (
     resolve_session_dir,
 )
 
-_DEFAULT_CONFIG = "configs/regimes/rh56_rps_v1.yaml"
 _DEFAULT_DATA_ROOT = "~/.rosclaw/practice/runs/rh56_rps"
 
 
@@ -35,10 +33,8 @@ def _emit(payload: Any) -> None:
 
 
 def _load_builder(args: argparse.Namespace) -> CurrentRegimeBuilder:
-    config = getattr(args, "config", None) or _DEFAULT_CONFIG
-    if Path(config).is_file():
-        return CurrentRegimeBuilder(load_thresholds(config))
-    return CurrentRegimeBuilder()
+    thresholds, _ = load_regime_config(getattr(args, "config", None))
+    return CurrentRegimeBuilder(thresholds)
 
 
 def _recording(args: argparse.Namespace):
@@ -62,12 +58,11 @@ def _recording(args: argparse.Namespace):
 def _inspect(args: argparse.Namespace, *, explain: bool) -> int:
     try:
         directory, scope, samples = _recording(args)
+        builder = _load_builder(args)
     except (OSError, ValueError) as exc:
         _emit({"ok": False, "error": str(exc)})
         return 2
-    regime = _load_builder(args).build(
-        samples, now=samples[-1].timestamp, **builder_identity(scope, samples)
-    )
+    regime = builder.build(samples, now=samples[-1].timestamp, **builder_identity(scope, samples))
     result = {"explanation": explain_regime(regime)} if explain else {"regime": regime.to_dict()}
     _emit(
         {"session_dir": str(directory), "sample_count": len(samples), "recording": scope, **result}
@@ -86,11 +81,11 @@ def cmd_regime_explain(args: argparse.Namespace) -> int:
 def cmd_regime_replay(args: argparse.Namespace) -> int:
     try:
         session_dir, scope, samples = _recording(args)
+        builder = _load_builder(args)
     except (OSError, ValueError) as exc:
         _emit({"ok": False, "error": str(exc)})
         return 2
     identity = builder_identity(scope, samples)
-    builder = _load_builder(args)
     detector = RegimeChangeDetector()
 
     timeline: list[dict[str, Any]] = []
@@ -161,7 +156,7 @@ def register_regime_commands(subparsers: Any) -> None:
 
     def _common(p: Any) -> None:
         p.add_argument("--data-root", default=_DEFAULT_DATA_ROOT)
-        p.add_argument("--config", default=_DEFAULT_CONFIG)
+        p.add_argument("--config", default=None)
         p.add_argument("--hand", choices=["left", "right"], default="right")
         p.add_argument("--robot-id", default=None)
         p.add_argument("--body-id", default=None)

@@ -287,12 +287,20 @@ configuration. The result is evidence for planning.
 | `how explain` | Explain recorded advice | `rosclaw how explain [-h] advice_id` |
 | `how recover` | Generate recovery plan | `rosclaw how recover [-h] [--output OUTPUT] episode_id` |
 | `how decide` | 回放录制对应的决策 | `rosclaw how decide --body BODY --failure SYMPTOM --data-root ROOT` |
+| `how replay-patch` | 按时序合约复核历史回合 | `rosclaw how replay-patch --practice-id ID --data-root ROOT --patch FILE` |
+| `regime status` | 查看指定手最后一次已记录的工况 | `rosclaw regime status --data-root ROOT --hand right` |
 | `how selective-metrics` | 按证据域计算风险 | `rosclaw how selective-metrics [--domain HARDWARE]` |
 
 `how decide` 仅记录 REPLAY 决策，即使输入为历史实录，也不会执行建议或接收效果评价。
 `how selective-metrics` 默认查询 HARDWARE，可另选 FIXTURE、SIMULATION、SHADOW 或 REPLAY。
 `passed` 只描述所选域的统计检查。截断、缺少必要字段、未裁定的 APPLY、相互冲突的结论以及回放均不能通过。
 重复投递同一决定或评价保留首条结果。相同 ID 的内容冲突会报错，检索原账本核对来源后再决定如何处理。
+
+RH56 命令默认读取安装包内的工况和时序配置。显式指定的文件缺失或无法解析时，命令报告错误。
+单手工况按录制身份、回合与手势归属筛选，手侧不明时不能用命令行指定的手补写。
+`how replay-patch` 用 `validation.allowed` 表示时序模型是否接受补丁，退出码 0 表示满足该模型的条件。
+模型保留实测最大回合耗时和展示时刻的观测数量。没有观测时，预计展示偏移使用合约窗口中点。
+`allowed_for_real_experiment` 固定为 false。回放不能授予真机实验许可。
 
 升级前先保留备份。更新后的 SQL 账本需要管理员通过 `rosclaw db provision` 补齐来源列，普通查询不会自动改表。
 领域导出格式为 v4，仍能读取 v2、v3。未标域的历史行保留在 `unattributed` 计数内，不参与任何域的通过率。
