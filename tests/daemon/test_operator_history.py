@@ -731,3 +731,86 @@ def test_shadow_review_checks_revocation_at_dispatch(tmp_path, monkeypatch):
         assert result["error_code"] == "PERMIT_REVOKED"
         assert result["receipt"]["verification_result"]["executor_dispatch_started"] is False
         assert service.get_runtime_status(OWNER)["supervision_state"] == "DISARMED"
+
+
+def test_elapsed_approval_window_only_reconciles_one_committed_shadow_action(tmp_path):
+    """Let a real clock cross expiry with one accepted and one pending proposal."""
+    from rosclaw.operator.protocol import checked_acceptance
+
+    action = _shadow("committed")
+    dispatched = []
+
+    def execute(envelope):
+        dispatched.append(envelope.action_id)
+        return _executor(envelope)
+
+    with _daemon(tmp_path) as service:
+        service.runtime.action_gateway.register_executor(
+            action.capability_id, ExecutionMode.SHADOW, execute
+        )
+        identity = make_identity(tmp_path / "operator")
+        service.register_operator_enrollment(
+            identity.enrollment_id,
+            public_key_pem=identity.public_key_pem,
+            operator_uid=identity.uid,
+            peer=OWNER,
+        )
+
+        def prepare(envelope):
+            proposal = service.create_operator_proposal(
+                envelope,
+                display=CARD,
+                peer=OWNER,
+                ttl_sec=5,
+                session_creation_id="test-" + envelope.action_id,
+            )["proposal"]
+            request_id = proposal["request_id"]
+            challenge = service.get_operator_challenge(request_id, OWNER)["challenge"]
+            return proposal, {
+                "decision": "ACCEPT",
+                "principal_id": "op",
+                "channel": "test",
+                "reason": "test",
+                "peer": OWNER,
+                "proof": build_proof(identity, challenge, "ACCEPT"),
+            }
+
+        initial, accepted = prepare(action)
+        rid = initial["request_id"]
+        first = service.decide_operator_proposal(rid, **accepted)
+        terminal = _wait(service, action)
+        assert terminal["receipt"]["final_state"] == "COMPLETED"
+        assert terminal["receipt"]["evidence_domain"] == "SHADOW"
+        never = _shadow("uncommitted")
+        pending, delayed = prepare(never)
+        expires = datetime.fromisoformat(pending["expires_at"])
+        time.sleep(max(0, (expires - datetime.now(UTC)).total_seconds()) + 0.01)
+        assert datetime.now(UTC) >= expires >= datetime.fromisoformat(initial["expires_at"])
+        with pytest.raises(ControlPlaneError):
+            service.decide_operator_proposal(pending["request_id"], **delayed)
+        assert (
+            service.get_operator_proposal(pending["request_id"], OWNER)["proposal"]["state"]
+            == "EXPIRED"
+        )
+        with pytest.raises(ControlPlaneError) as missing:
+            service.get_action_status(never.action_id, OWNER)
+        assert missing.value.code == "ACTION_NOT_FOUND"
+        before = len(service.ledger.events())
+        history = service.get_operator_proposal(rid, OWNER)
+        assert history["permit_exposed"] is False
+        stored = history["proposal"]
+        assert stored["state"] == "TERMINAL"
+        receipt = checked_acceptance(
+            stored,
+            service.daemon_identity_dict(),
+            action,
+            request_id=rid,
+            intent_hash=initial["action_intent_hash"],
+            generation=initial["daemon_instance_id"],
+            principal="op",
+        )
+        assert receipt.to_dict() == first["decision_receipt"]
+        assert stored["action_ref"] == terminal["action_ref"]
+        assert len(service.ledger.events()) == before
+        assert len(service.ledger.events(event_type="ACTION_SUBMITTED")) == 1
+        assert dispatched == [action.action_id]

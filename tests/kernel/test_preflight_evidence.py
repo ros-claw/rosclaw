@@ -120,6 +120,8 @@ def _gateway(monkeypatch, *requirements, calibration=CALIBRATION):
 @pytest.mark.parametrize(
     ("changes", "key_mismatch", "code"),
     [
+        ({"evidence_kind": "NUMERIC_CHECK"}, False, "PREFLIGHT_EVIDENCE_MISMATCH"),
+        ({"evidence_kind": "STATIC_CHECK"}, False, "PREFLIGHT_EVIDENCE_MISMATCH"),
         ({"evidence_kind": "FORMAL_PROOF"}, False, "PREFLIGHT_EVIDENCE_MISMATCH"),
         ({"evidence_kind": "REPLAY_ANALYSIS"}, False, "PREFLIGHT_EVIDENCE_MISMATCH"),
         ({"world_digest": "a" * 64}, False, "PREFLIGHT_EVIDENCE_MISMATCH"),
