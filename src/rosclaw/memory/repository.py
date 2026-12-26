@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Iterable
 from contextlib import nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -32,6 +34,27 @@ logger = logging.getLogger("rosclaw.memory.v2.repository")
 ITEMS_TABLE = "memory_items"
 EVIDENCE_TABLE = "memory_evidence"
 _SCOPE_UNSET = object()
+
+
+class CandidateSnapshot:
+    """Keep the rows used for scoring, including scoped SQL evidence links."""
+
+    def __init__(self, rows: Iterable[dict[str, Any]], query: MemoryQuery):
+        self._records: dict[str, dict[str, Any]] = {}
+        self.items: list[MemoryItem] = []
+        for row in rows:
+            key = row["id"]
+            if not key or key in self._records:
+                raise ValueError("ambiguous candidate identity")
+            # In-process stores may share mutable nested metadata with writers.
+            record = deepcopy(row)
+            self._records[key] = record
+            item = MemoryItem.from_record(record)
+            if query.accepts(item):
+                self.items.append(item)
+
+    def unchanged(self, latest: dict[str, dict[str, Any]]) -> set[str]:
+        return {key for key, row in latest.items() if key in self._records and row == self._records[key]}
 
 
 class MemoryRepository:
@@ -394,16 +417,29 @@ class MemoryRepository:
     def count(self, filters: dict[str, Any] | None = None) -> int:
         return self._client.count(ITEMS_TABLE, filters)
 
-    def candidates(self, query: MemoryQuery, *, limit: int = 1000) -> list[MemoryItem]:
+    def candidate_records(
+        self, query: MemoryQuery, *, ids: list[str] | None = None, limit: int = 1000,
+    ) -> dict[str, dict[str, Any]]:
+        """Use identical scope and evidence rules for selection and the final read."""
         if isinstance(self._client, SeekDBSQLStore):
-            rows = self._client.memory_candidates(query, limit=limit)
-            items = [MemoryItem.from_record(row) for row in rows]
+            rows = self._client.memory_candidates(query, ids=ids, limit=limit)
+        elif ids is not None:
+            return self.records_by_id(ids)
         else:
-            filters = query.filters()
+            filters = {"status": MemoryStatus.ACTIVE.value, **query.filters()}
             if len(query.memory_types) == 1:
                 filters["memory_type"] = query.memory_types[0]
-            items = self.query(filters, limit=limit)
-        return [item for item in items if query.accepts(item)]
+            rows = self._client.query(ITEMS_TABLE, filters=filters, limit=limit)
+        records = {row["id"]: row for row in rows}
+        if len(records) != len(rows):
+            raise ValueError("ambiguous candidate identity")
+        return records
+
+    def candidate_snapshot(self, query: MemoryQuery, *, limit: int = 1000) -> CandidateSnapshot:
+        return CandidateSnapshot(self.candidate_records(query, limit=limit).values(), query)
+
+    def candidates(self, query: MemoryQuery, *, limit: int = 1000) -> list[MemoryItem]:
+        return self.candidate_snapshot(query, limit=limit).items
 
     def verify_evidence(self) -> dict[str, Any]:
         """Count memory IDs with no linked evidence, independent of inline references."""

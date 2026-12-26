@@ -23,7 +23,6 @@ from rosclaw.embedding.errors import EmbeddingUnavailableError
 from rosclaw.kernel.contracts import EvidenceDomain
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.retrieval import MemoryQuery, QueryTerms
-from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
 from .active_resolver import ActiveCollectionResolver, ActiveIndexUnavailableError
 from .fallback import (
@@ -36,7 +35,12 @@ from .fallback import (
     REASON_PROVIDER_UNAVAILABLE,
     hybrid_mode_for,
 )
-from .native_retriever import CandidateValidationError, VersionedNativeRetriever, ranked_candidates
+from .native_retriever import (
+    CandidateValidationError,
+    VersionedNativeRetriever,
+    ranked_candidates,
+    validated_candidates,
+)
 from .physical import (
     PhysicalFactReader,
     PhysicalMemoryQuery,
@@ -299,7 +303,7 @@ class MemoryRetrievalFacade:
                 fallback=False, fallback_reason=None, reranker_required=policy.reranker_required,
             )
         if policy.requires_failure_evidence(query.outcome):
-            # SQL must check linked evidence during hydration and after reranking.
+            # SQL must check linked evidence during hydration and before returning results.
             query = replace(query, safety_filter=True)
         terms = QueryTerms(query.text or "")
         if not policy.cross_body_allowed and not query.body_id and terms.wanted_body:
@@ -325,7 +329,9 @@ class MemoryRetrievalFacade:
         # the first failed attempt — while `attempts` keeps the full chain.
         if self._source_store is not None:
             try:
-                items = MemoryRepository(self._source_store).candidates(query)
+                repository = MemoryRepository(self._source_store)
+                snapshot = repository.candidate_snapshot(query)
+                items = snapshot.items
                 candidates = ranked_candidates(
                     items, query, terms, policy,
                     semantics="source lexical+metadata fusion (source-of-truth store, "
@@ -335,7 +341,14 @@ class MemoryRetrievalFacade:
                     (a.reason for a in attempts if a.reason),
                     REASON_ACTIVE_UNAVAILABLE,
                 )
-                if items and not candidates and policy.requires_failure_evidence(query.outcome):
+                eligible = validated_candidates(
+                    candidates, query, snapshot, lambda ids: repository.candidate_records(query, ids=ids),
+                )
+                if len(eligible) != len(candidates):
+                    attempts.append(RetrievalAttempt(
+                        mode=MODE_SOURCE_LEXICAL, ok=True, reason="candidate_invalidated",
+                    ))
+                elif items and not candidates and policy.requires_failure_evidence(query.outcome):
                     attempts.append(RetrievalAttempt(
                         mode=MODE_SOURCE_LEXICAL, ok=True, reason="intervention_evidence_rejected",
                     ))
@@ -347,7 +360,7 @@ class MemoryRetrievalFacade:
                     purpose=purpose,
                     fallback=True,
                     fallback_reason=reason,
-                    candidates=candidates,
+                    candidates=eligible,
                     attempts=attempts,
                     reranker_required=policy.reranker_required,
                 )
@@ -412,17 +425,13 @@ class MemoryRetrievalFacade:
 
         source = self._source_store
         reader = None
-        if self._logical_name == DEFAULT_LOGICAL_NAME:
-            if isinstance(source, SeekDBSQLStore):
-                def read_candidates(ids: list[str]) -> dict[str, dict[str, Any]]:
-                    rows = source.memory_candidates(
-                        query, ids=ids, bind_evidence=self._reranker is not None and bool((query.text or "").strip()),
-                    )
-                    return {row["id"]: row for row in rows}
+        if self._logical_name == DEFAULT_LOGICAL_NAME and source is not None:
+            repository = MemoryRepository(source)
 
-                reader = read_candidates
-            elif source is not None:
-                reader = MemoryRepository(source).records_by_id
+            def read_candidates(ids: list[str]) -> dict[str, dict[str, Any]]:
+                return repository.candidate_records(query, ids=ids)
+
+            reader = read_candidates
         retriever = VersionedNativeRetriever(
             self._native_store, reranker=self._reranker, read_source=reader,
         )

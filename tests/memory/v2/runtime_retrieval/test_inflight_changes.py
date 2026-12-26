@@ -1,4 +1,4 @@
-"""Invalidations while an optional ranking worker is running."""
+"""Invalidations during retrieval with and without a ranking worker."""
 
 import pytest
 
@@ -221,3 +221,63 @@ def test_intervention_withdrawn_during_reranking_blocks_legacy_analogy():
     )
     assert memory.find_analogy("middle joint_not_reached") is None
     assert len(scored) == len(rows)
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "bm25", "lexical", "legacy"])
+@pytest.mark.parametrize("change", ["control", "task", "source", "evidence", "calibration"])
+def test_no_worker_rechecks_provenance_after_scoring(monkeypatch, mode, change):
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.memory.retrieval import MemoryRetriever, QueryTerms
+
+    store, rows = _index()
+    source = InMemoryStructuredStore()
+    source.connect()
+    for row in rows:
+        source.insert("memory_items", row)
+    updates = {
+        "task": {"task_id": "b"},
+        "source": {"metadata": '{"locator":"other"}'},
+        "evidence": {"evidence_refs": '["evt_2"]'},
+        "calibration": {"metadata": '{"calibration":"v2"}'},
+    }
+    original = QueryTerms.rank
+    calls = []
+
+    def rank_then_change(*args, **kwargs):
+        results = original(*args, **kwargs)
+        calls.append(len(results))
+        if change != "control":
+            source.update("memory_items", "drop", updates[change])
+        return results
+
+    monkeypatch.setattr(QueryTerms, "rank", rank_then_change)
+    query = MemoryQuery(text="middle failure", task_id="a", limit=2)
+    if mode == "legacy":
+        hits = MemoryRetriever(MemoryRepository(source)).retrieve(query)
+    else:
+        facade = build_retrieval_facade(
+            native_store=None if mode == "lexical" else store, source_store=source,
+            provider_resolver=_resolver(FakeProvider(FAKE_PROFILE, fail=mode == "bm25")),
+        )
+        response = facade.retrieve(query)
+        hits = response.candidates
+        if change != "control":
+            assert response.attempts[-1].reason == "candidate_invalidated"
+            assert hits[0].fusion_rank == 1
+    assert calls == [2]
+    assert sorted(hit.memory_id for hit in hits) == (["drop", "keep"] if change == "control" else ["keep"])
+
+
+def test_denied_lexical_recheck_cannot_reopen_history(monkeypatch, caplog):
+    source = InMemoryStructuredStore()
+    source.connect()
+    source.insert("memory_items", _failure_row("drop", "rh56_left_01", "middle"))
+
+    def deny(ids):
+        raise PermissionError("private document")
+
+    monkeypatch.setattr(source, "read_memory_items", deny)
+    response = build_retrieval_facade(source_store=source).retrieve(MemoryQuery(text="middle"))
+    assert response.retrieval_mode == MODE_ABSTAIN
+    assert not response.candidates and not response.allows_history_lookup
+    assert "private document" not in repr(response.to_dict()) + caplog.text

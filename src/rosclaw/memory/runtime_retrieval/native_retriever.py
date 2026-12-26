@@ -25,11 +25,11 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Iterable
-from copy import deepcopy
 from typing import Any
 
 from rosclaw.embedding.protocol import EmbeddingProvider
 from rosclaw.memory.models import MemoryItem
+from rosclaw.memory.repository import CandidateSnapshot
 from rosclaw.memory.retrieval import MemoryQuery, QueryTerms
 
 from .active_resolver import (
@@ -110,6 +110,23 @@ def ranked_candidates(
     return candidates
 
 
+def validated_candidates(
+    candidates: list[RetrievalCandidate], query: MemoryQuery,
+    snapshot: CandidateSnapshot, read: Callable[[list[str]], dict[str, dict[str, Any]]],
+) -> list[RetrievalCandidate]:
+    """Do not return an old score for a changed, withdrawn or expired record."""
+    if not candidates:
+        return []
+    current = snapshot.unchanged(read([c.memory_id for c in candidates]))
+    eligible = [
+        c for c in candidates
+        if c.memory_id in current and c.item is not None and query.accepts(c.item)
+    ]
+    for rank, candidate in enumerate(eligible, start=1):
+        candidate.fusion_rank = rank
+    return eligible
+
+
 class CandidateValidationError(RuntimeError):
     """A selected candidate could not be verified. Do not widen the search."""
 
@@ -185,8 +202,11 @@ class VersionedNativeRetriever:
             if len(rows) != len(ids):
                 notes["invalidated"] = True
         rerank = self._reranker is not None and bool(text.strip())
-        decoded = (MemoryItem.from_record(row) for row in rows)
-        items = [item for item in decoded if query.accepts(item)]
+        try:
+            snapshot = CandidateSnapshot(rows, query)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise CandidateValidationError("candidate_recheck_failed") from exc
+        items = snapshot.items
         if len(items) != len(rows):
             notes["invalidated"] = True
         candidates = ranked_candidates(
@@ -198,10 +218,7 @@ class VersionedNativeRetriever:
             if items and policy.requires_failure_evidence(query.outcome):
                 notes["rejected"] = True
             return [], notes
-        snapshot: dict[str, dict[str, Any]] = {}
         if self._reranker is not None and rerank:
-            by_id = {row["id"]: row for row in rows}
-            snapshot = {c.memory_id: deepcopy(by_id[c.memory_id]) for c in candidates}
             try:
                 documents = [c.item.document if c.item else "" for c in candidates]
                 scores = [float(score) for score in self._reranker.score(text, documents)]
@@ -225,19 +242,11 @@ class VersionedNativeRetriever:
         if active != descriptor:
             raise CandidateValidationError("active_index_changed")
 
-        if snapshot:
-            # Even a failed ranking call can outlive a withdrawal or scope change.
-            # Never attach an old score to a replacement record with the same ID.
-            latest = self._current_records(descriptor, list(snapshot))
-            candidates = [c for c in candidates if latest.get(c.memory_id) == snapshot[c.memory_id]]
-            if len(candidates) != len(snapshot):
-                notes["invalidated"] = True
-
-        eligible = [c for c in candidates if c.item is not None and query.accepts(c.item)]
+        eligible = validated_candidates(
+            candidates, query, snapshot, lambda ids: self._current_records(descriptor, ids),
+        )
         if len(eligible) != len(candidates):
             notes["invalidated"] = True
-        for rank, candidate in enumerate(eligible, start=1):
-            candidate.fusion_rank = rank
         return eligible[: max(0, query.limit)], notes
 
     # ------------------------------------------------------------------

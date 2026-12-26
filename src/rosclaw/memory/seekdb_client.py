@@ -1812,7 +1812,6 @@ class SeekDBSQLStore(StructuredStore):
 
     def memory_candidates(
         self, query: "MemoryQuery", *, ids: list[str] | None = None, limit: int = 1000,
-        bind_evidence: bool = False,
     ) -> list[dict[str, Any]]:
         """Apply hard constraints before the lexical window or during ACTIVE hydration."""
         if ids == []:
@@ -1845,18 +1844,19 @@ class SeekDBSQLStore(StructuredStore):
                 AND BINARY e.memory_id = BINARY memory_items.id))"""
         sql = "SELECT * FROM memory_items" + where
         with self._connection as connection, connection.cursor() as cursor:
+            if query.safety_filter:
+                # Bind the exact supporting rows in the same snapshot as the
+                # items. Release it before ranking, including lexical fallback.
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                cursor.execute("START TRANSACTION READ ONLY")
             if ids is None:
                 cursor.execute(sql + " ORDER BY event_time DESC, id LIMIT %s", [*params, limit])
                 # MemoryItem.from_record decodes only JSON columns, leaving text intact.
-                return list(cursor.fetchall())
-            if not (bind_evidence and query.safety_filter):
-                return self._memory_rows_by_id(cursor, ids, sql, params)
-
-            # Bind the exact supporting rows, not just their existence. Each
-            # read has its own snapshot, released before the ranking call.
-            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            cursor.execute("START TRANSACTION READ ONLY")
-            rows = self._memory_rows_by_id(cursor, ids, sql, params)
+                rows = list(cursor.fetchall())
+            else:
+                rows = self._memory_rows_by_id(cursor, ids, sql, params)
+            if not query.safety_filter:
+                return rows
             by_id = {row["id"]: row for row in rows}
             keys = list(by_id)
             for offset in range(0, len(keys), 256):

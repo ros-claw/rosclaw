@@ -175,7 +175,8 @@ def test_cli_and_facade_topk_match(shared_embedded_seekdb_target, capsys) -> Non
 
 
 @pytest.mark.parametrize("withdraw", [False, True])
-def test_rerank_rechecks_index_only_records(active_collection, withdraw):
+@pytest.mark.parametrize("rerank", [True, False])
+def test_rechecks_index_only_records(active_collection, withdraw, rerank, monkeypatch):
     client, physical = active_collection
     calls = []
 
@@ -190,9 +191,21 @@ def test_rerank_rechecks_index_only_records(active_collection, withdraw):
         provider_factory=lambda *args, **kwargs: FakeProvider(FAKE_PROFILE),
         profiles={FAKE_PROFILE.profile_id: FAKE_PROFILE},
     )
-    facade = build_retrieval_facade(native_store=client, provider_resolver=resolver, reranker=Worker())
+    search = client.hybrid_search
+
+    def search_then_change(*args, **kwargs):
+        rows = search(*args, **kwargs)
+        if withdraw:
+            client._collection(physical).delete(ids=["mem_it_left_middle"])
+        return rows
+
+    if not rerank:
+        monkeypatch.setattr(client, "hybrid_search", search_then_change)
+    facade = build_retrieval_facade(
+        native_store=client, provider_resolver=resolver, reranker=Worker() if rerank else None,
+    )
     result = facade.retrieve(MemoryQuery(text="middle", body_id="rh56_left_01"))
-    assert calls == [1]
-    assert result.reranker_applied and not result.fallback
+    assert calls == ([1] if rerank else [])
+    assert result.reranker_applied is rerank and not result.fallback
     assert [c.memory_id for c in result.candidates] == ([] if withdraw else ["mem_it_left_middle"])
     assert result.attempts[-1].reason == ("candidate_invalidated" if withdraw else None)

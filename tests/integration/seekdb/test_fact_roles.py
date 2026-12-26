@@ -288,10 +288,11 @@ def test_episode_discovery_against_scoped_seekdb(roles, record_testsuite_propert
     "control", "retask", "revise", "revoke", "detach", "replace",
     "how-control", "how-detach", "how-retask",
 ])
-def test_rerank_rechecks_reader_access_and_record_version(roles, change):
-    """A second connection commits while the worker holds the old documents."""
+@pytest.mark.parametrize("mode", ["rerank", "hybrid", "lexical"])
+def test_recheck_reader_access_and_record_version(roles, change, mode, monkeypatch):
+    """A second connection commits after scoring, even without a ranking worker."""
     pytest.importorskip("pyseekdb")
-    from rosclaw.memory.retrieval import InterventionScope, MemoryQuery
+    from rosclaw.memory.retrieval import InterventionScope, MemoryQuery, QueryTerms
     from rosclaw.memory.runtime_retrieval import (
         MODE_ABSTAIN,
         RetrievalPurpose,
@@ -302,6 +303,7 @@ def test_rerank_rechecks_reader_access_and_record_version(roles, change):
     from tests.embedding.test_embedding_providers import FAKE_PROFILE, FakeProvider
     from tests.memory.v2.runtime_retrieval.test_facade import _resolver
 
+    rerank = mode == "rerank"
     how = change.startswith("how-")
     change = change.removeprefix("how-")
     admin, base, site, _, _, reader, url = roles
@@ -333,49 +335,71 @@ def test_rerank_rechecks_reader_access_and_record_version(roles, change):
     )
     scored = []
 
+    def change_source(documents):
+        scored.extend(documents)
+        if change == "retask":
+            admin.execute(f"UPDATE {base}.memory_items SET task_id='b' WHERE id='drop'")
+        elif change == "revise":
+            admin.execute(f"UPDATE {base}.memory_items SET document='middle new' WHERE id='drop'")
+        elif change == "detach":
+            admin.execute(f"DELETE FROM {base}.memory_evidence WHERE memory_id='drop'")
+        elif change == "replace":
+            admin.execute(f"UPDATE {base}.memory_evidence SET source_event_id='new' WHERE memory_id='drop'")
+        elif change == "revoke":
+            admin.execute(f"REVOKE SELECT ON {base}.memory_items FROM {reader}")
+
     class Worker:
         def score(self, text, documents):
-            scored.extend(documents)
-            if change == "retask":
-                admin.execute(f"UPDATE {base}.memory_items SET task_id='b' WHERE id='drop'")
-            elif change == "revise":
-                admin.execute(f"UPDATE {base}.memory_items SET document='middle new' WHERE id='drop'")
-            elif change == "detach":
-                admin.execute(f"DELETE FROM {base}.memory_evidence WHERE memory_id='drop'")
-            elif change == "replace":
-                admin.execute(f"UPDATE {base}.memory_evidence SET source_event_id='new' WHERE memory_id='drop'")
-            elif change == "revoke":
-                admin.execute(f"REVOKE SELECT ON {base}.memory_items FROM {reader}")
+            change_source(documents)
             return [float(doc == "middle drop") for doc in documents]
 
+    if not rerank:
+        rank = QueryTerms.rank
+
+        def rank_then_change(*args, **kwargs):
+            hits = rank(*args, **kwargs)
+            change_source([item.document for _, _, item in hits])
+            return hits
+
+        monkeypatch.setattr(QueryTerms, "rank", rank_then_change)
+
+    limit = 1 if rerank else 2
     try:
         source.connect()
-        index.connect()
-        manager = VersionedCollectionManager(index, FakeProvider(FAKE_PROFILE))
-        manager.build("memory_items", rows, analyzer="ik")
-        manager.activate("memory_items", analyzer="ik")
+        if mode != "lexical":
+            index.connect()
+            manager = VersionedCollectionManager(index, FakeProvider(FAKE_PROFILE))
+            manager.build("memory_items", rows, analyzer="ik")
+            manager.activate("memory_items", analyzer="ik")
         facade = build_retrieval_facade(
-            native_store=index, source_store=source, reranker=Worker(), provider_resolver=_resolver(),
+            native_store=None if mode == "lexical" else index, source_store=source,
+            reranker=Worker() if rerank else None, provider_resolver=_resolver(),
         )
         if how:
             response = facade.retrieve(
                 MemoryQuery(
                     text="middle joint_not_reached", robot_id="r1", body_id="rh56_left_01",
-                    limit=1, outcome="failure", intervention_scope=InterventionScope("a", None, "middle", None),
+                    limit=limit, outcome="failure", intervention_scope=InterventionScope("a", None, "middle", None),
                 ),
                 purpose=RetrievalPurpose.HOW_INTERVENTION,
             )
         else:
-            response = facade.retrieve(MemoryQuery(text="middle", task_id="a", limit=1, safety_filter=True))
+            response = facade.retrieve(MemoryQuery(text="middle", task_id="a", limit=limit, safety_filter=True))
         assert sorted(scored) == ["middle drop", "middle keep"], response.attempts
         if change == "revoke":
             assert response.retrieval_mode == MODE_ABSTAIN
             assert not response.candidates
             assert reader not in repr(response.attempts)
         else:
-            assert response.reranker_applied and not response.fallback
-            expected = "drop" if change == "control" else "keep"
-            assert [(c.memory_id, c.fusion_rank) for c in response.candidates] == [(expected, 1)]
+            assert response.reranker_applied is rerank
+            assert response.fallback == (mode == "lexical")
+            if change != "control":
+                assert response.attempts[-1].reason == "candidate_invalidated"
+            if change == "control" and not rerank:
+                assert sorted(c.memory_id for c in response.candidates) == ["drop", "keep"]
+            else:
+                expected = "drop" if change == "control" else "keep"
+                assert [(c.memory_id, c.fusion_rank) for c in response.candidates] == [(expected, 1)]
     finally:
         index.disconnect()
         source.disconnect()

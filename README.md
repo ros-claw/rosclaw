@@ -677,11 +677,15 @@ search do not need the model. Enable `storage.retrieval.enabled` in
 `~/.rosclaw/config/rosclaw.yaml` (under `$ROSCLAW_HOME` for a custom home). The optional index lives in
 `<database>_index` on the same server.
 
-When a ranking worker runs, ROSClaw checks the active index again and
-rereads the selected records before returning results, even if scoring fails.
-SQL queries with `safety_filter=True` also compare linked evidence across
-those reads. If a record changes, `attempts[].reason` reports
-`candidate_invalidated` and the next valid result can take its place.
+Hybrid, BM25 and source-only searches reread selected records by ID before
+returning results. This check also runs when the optional ranking worker is
+absent or fails. Indexed searches recheck the active collection first.
+With `safety_filter=True`, each SQL read captures both the record and its
+supporting evidence in one snapshot. A task reassignment, changed calibration,
+replaced link or other revision drops the hit and sets `attempts[].reason`
+to `candidate_invalidated`. The remaining hits keep their relative order,
+so a search can return fewer results than requested.
+
 An index switch or a failed recheck returns `abstain` and blocks a retry
 through legacy history. These checks describe the last read. A client
 holding a result for later use must revalidate it at that time.

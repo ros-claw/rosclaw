@@ -421,7 +421,7 @@ def test_native_scope_expiry_ranking_and_final_limit() -> None:
 
 
 def test_lagging_index_cannot_replay_deleted_or_reassigned_memory() -> None:
-    from unittest.mock import Mock
+    from unittest.mock import Mock, call
 
     rows = [_failure_row(key, "rh56_left_01") for key in ("gone", "moved", "old", "fresh")]
     store = FakeNativeStore(
@@ -439,7 +439,7 @@ def test_lagging_index_cannot_replay_deleted_or_reassigned_memory() -> None:
     [hit] = response.candidates
     assert hit.memory_id == "fresh"
     assert hit.item.document == "updated recovery instructions"
-    source.read_memory_items.assert_called_once()
+    assert source.read_memory_items.call_args_list == [call(["gone", "moved", "old", "fresh"]), call(["fresh"])]
 
 
 def test_repeat_sdk_query_rechecks_authoritative_scope() -> None:

@@ -419,7 +419,8 @@ class MemoryRetriever:
     def _results(self, query: MemoryQuery, target: str | None = None) -> list[RetrievalResult]:
         if query.limit <= 0:
             return []
-        candidates = self._repo.candidates(query)
+        snapshot = self._repo.candidate_snapshot(query)
+        candidates = snapshot.items
         if not candidates:
             return []
         terms = QueryTerms(query.text)
@@ -427,10 +428,16 @@ class MemoryRetriever:
             candidates, query, vectors=self._vector_scores(candidates, query.text),
             weights=self._weights, half_life_s=self._recency_half_life_s,
         )
+        selected = scored[:query.limit]
+        if not selected:
+            return []
+        ids = [item.memory_id for _, _, item in selected]
+        current = snapshot.unchanged(self._repo.candidate_records(query, ids=ids))
         results: list[RetrievalResult] = []
         tokens = sorted(terms.tokens)[:20]
         filters = query.filters()
-        for rank, (fusion, parts, item) in enumerate(scored[:query.limit], start=1):
+        eligible = (row for row in selected if row[2].memory_id in current and query.accepts(row[2]))
+        for rank, (fusion, parts, item) in enumerate(eligible, start=1):
             if target is not None and item.memory_id != target:
                 continue
             score_type = self._score_type(parts)
