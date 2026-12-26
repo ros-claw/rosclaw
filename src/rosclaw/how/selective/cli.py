@@ -92,6 +92,7 @@ def cmd_how_decide(args: argparse.Namespace) -> int:
             facade,
             ApplicabilityStore(client),
             matcher=RegimeMatcher(matcher_config),
+            thresholds=thresholds,
             choreography_validator=choreography,
             timing_model=timing_model,
         )

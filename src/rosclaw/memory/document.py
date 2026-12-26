@@ -187,9 +187,13 @@ _JOINT_COMPLAINT = re.compile(
 )
 
 
+def unconfirmed_observation(text: str) -> bool:
+    return bool(_UNCONFIRMED.search(text)) or denies_observation(text)
+
+
 def joint_tracking_complaint(text: str) -> bool:
     """Use the alias boundaries of exact extraction without declaring a fault."""
-    if _UNCONFIRMED.search(text):
+    if unconfirmed_observation(text):
         return False
     joints, _ = _entity_patterns()["joints"]
     lowered = text.lower()

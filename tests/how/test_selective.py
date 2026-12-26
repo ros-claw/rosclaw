@@ -872,3 +872,130 @@ def test_recovery_vocabulary_does_not_establish_a_joint_tracking_complaint():
         result = pipeline.decide(prompt, _regime(joint_name="thumb"))
         assert result.action is InterventionAction.ABSTAIN, prompt
         assert result.selected_memory_id is None
+
+
+def _drift_history():
+    candidate = _candidate("prior", joint="index")
+    candidate.item.document = "食指 57°C 热漂移，位置误差增大，joint_not_reached"
+    return candidate, _validated_envelope("prior", joints=["index"])
+
+
+def test_hot_tracking_history_requires_independent_conditions_and_never_offers_a_patch():
+    candidate, envelope = _drift_history()
+    pipeline, _ = _pipeline(_response([candidate]), [envelope], choreography=object())
+    for prompt, joint in (
+        ("食指热机，冷却间隔呢？", "index"),
+        ("hot session index finger cooldown", "index"),
+        ("cooldown following temperature drift at 57C", None),
+        ("57°C 热漂移，回合间冷却", None),
+    ):
+        regime = _regime(joint_name=joint)
+        before = regime.to_dict()
+        result = pipeline.decide(prompt, regime)
+        assert result.action is InterventionAction.SUGGEST, prompt
+        assert result.selected_memory_id == "prior"
+        assert result.matched_envelope_id == envelope.envelope_id
+        assert "thermal_history_review" in result.reason_codes
+        assert "unverified_identity" in result.reason_codes
+        assert result.suggested_patch is None and result.selected_rule_id is None
+        assert "failure_type" in result.explanation
+        assert ("joint_name" in result.explanation) == (joint is None)
+        assert regime.to_dict() == before
+
+
+def test_thermal_history_requires_current_tracking_evidence_and_validated_scope():
+    from dataclasses import replace
+
+    candidate, envelope = _drift_history()
+    prompt = "食指热机 冷却"
+    regime = _regime(joint_name="index")
+    pipeline, _ = _pipeline(_response([candidate]), [envelope], choreography=object())
+    for changes in (
+        {"position_error_p95": None}, {"position_error_p95": 4.5},
+        {"position_error_p95": float("inf")}, {"position_error_p95": True},
+        {"temperature_c": 52.0}, {"temperature_c": None}, {"temperature_c": 60.01},
+        {"temperature_c": float("nan")}, {"regime_label": "THERMAL_DRIFT"},
+        {"recent_failure_rate": 0}, {"recent_failure_rate": None},
+        {"sensor_health": "bad"}, {"communication_error_rate": 0.5},
+        {"session_elapsed_sec": 1.0}, {"joint_name": "middle"}, {"body_id": "rh56_left_01"},
+        {"robot_id": "r2"}, {"task_id": "other"}, {"task_id": None}, {"confidence": 0},
+        {"failure_type": "overcurrent"},
+    ):
+        result = pipeline.decide(prompt, replace(regime, **changes))
+        assert result.action is InterventionAction.ABSTAIN, changes
+    for changes in (
+        {"envelope_type": EnvelopeType.OBSERVED.value}, {"success_count": 0},
+        {"joints": []}, {"body_ids": []}, {"task_ids": []}, {"regime_labels": []},
+        {"temperature_min": None}, {"calibration_hashes": ["other"]},
+        {"failure_types": ["overcurrent"]},
+    ):
+        other, _ = _pipeline(_response([candidate]), [replace(envelope, **changes)])
+        result = other.decide(prompt, regime)
+        assert result.action is InterventionAction.ABSTAIN, changes
+        assert result.suggested_patch is None
+    veto = _validated_envelope("prior", joints=["index"], envelope_type="contraindicated")
+    other, _ = _pipeline(_response([candidate]), [envelope, veto])
+    result = other.decide(prompt, regime)
+    assert result.action is InterventionAction.ABSTAIN
+    assert REASON_CONTRAINDICATED in result.reason_codes
+
+
+def test_thermal_review_cannot_invent_a_symptom_or_ignore_conflicting_evidence():
+    candidate, envelope = _drift_history()
+    pipeline, _ = _pipeline(_response([candidate]), [envelope], choreography=object())
+    regime = _regime(joint_name="index")
+    for prompt in (
+        "食指热机 正常 冷却", "食指热机 39度 冷却", "食指热机", "食指冷却", "食指热机 冷却 位置正常", "食指热机 不要冷却",
+        "假设食指热机 冷却", "食指热机 冷却只是预防", "食指热机 冷却 误差正常",
+        "食指热机 冷却 过流", "left index hot session cooldown", "食指热机 冷却 CH340",
+        "热机 冷却", "食指和中指热机冷却", "index hot session cooldown without errors",
+        "cooldown for thermal drift, 59C", "cooldown for thermal drift, -57C",
+        "cooldown for thermal drift, 57°F", "cooldown for thermal drift, 57C 58C",
+        "no thermal drift at 57C, cooldown", "cooldown for thermal drift, 57C current spike",
+    ):
+        result = pipeline.decide(prompt, regime)
+        assert result.action is InterventionAction.ABSTAIN, prompt
+    for text in ("食指 未到位", "食指 热漂移已排除", "middle 热退化 未到位", "食指 温度正常"):
+        candidate.item.document = text
+        assert pipeline.decide("食指热机 冷却", regime).action is InterventionAction.ABSTAIN
+    candidate, envelope = _drift_history()
+    pipeline, _ = _pipeline(_response([candidate]), [envelope])
+    for hint in ("禁止冷却", "increase current", "cooldown failed", "冷却无效"):
+        candidate.item.metadata["recovery_hint"] = hint
+        assert pipeline.decide("食指热机 冷却", regime).action is InterventionAction.ABSTAIN
+
+
+def test_conditional_faults_have_no_intervention_authority():
+    candidate = _candidate("prior")
+    pipeline, _ = _pipeline(
+        _response([candidate]), [_validated_envelope("prior")], choreography=object()
+    )
+    for prompt in (
+        "如果 middle 未到位 需要冷却吗", "假设 middle JNR", "if middle joint_not_reached",
+        "suppose middle joint not reached", "middle joint_not_reached 已经排除",
+    ):
+        result = pipeline.decide(prompt, _regime())
+        assert result.action is InterventionAction.ABSTAIN, prompt
+        assert result.selected_memory_id is None
+    candidate.item.document = "if middle joint_not_reached, add a break"
+    assert pipeline.decide("middle joint_not_reached", _regime()).action is InterventionAction.ABSTAIN
+
+
+def test_thermal_review_respects_configured_thresholds_and_degraded_provider():
+    from rosclaw.memory.regime import RegimeThresholds
+
+    candidate, envelope = _drift_history()
+    degraded = _response([candidate], mode="source_lexical")
+    pipeline, store = _pipeline(degraded, [envelope])
+    prompt = "食指热机 冷却"
+    regime = _regime(joint_name="index")
+    result = pipeline.decide(prompt, regime)
+    assert REASON_PROVIDER_DEGRADED_HIGH_RISK in result.reason_codes
+    assert result.suggested_patch is None
+    for changes in (
+        {"position_error_p95_warn": 30}, {"temperature_hot_c": 60}, {"failure_rate_warn": 0.5},
+    ):
+        pipeline = SelectiveInterventionPipeline(
+            _StubFacade(_response([candidate])), store, thresholds=RegimeThresholds(**changes)
+        )
+        assert pipeline.decide(prompt, regime).action is InterventionAction.ABSTAIN

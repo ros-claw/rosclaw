@@ -449,3 +449,23 @@ def test_tokenizer_profile_distinguishes_loaded_segmenter_from_core(monkeypatch)
     monkeypatch.setattr(tokenizer, "_HAS_JIEBA", True)
     monkeypatch.setattr(tokenizer, "jieba", SimpleNamespace(__version__="fixture"))
     assert runner.tokenizer_profile() == {"name": "jieba", "version": "fixture"}
+
+
+def test_corroborated_thermal_reviews_preserve_original_fault_and_joint_information():
+    rows = _all_queries()
+    raw = run_queries(rows)
+    reviews = {r["query_id"]: r for r in raw if "thermal_history_review" in r["reason_codes"]}
+    assert set(reviews) == {"hq_rh56_023", "hq_rh56_050"}
+    assert all(r["observed_fault"] is None and r["decision"] == "SUGGEST" for r in reviews.values())
+    assert aggregate(raw)["original_gate_passed"] and not aggregate(raw)["suggest_misses"]
+    # Changing the judgment cannot influence retrieval or authorize a patch.
+    unseen = [
+        dict(row, applicable_validated=[], relevant=[], applicable=[])
+        for row in rows if row["query_id"] in reviews
+    ]
+    for r in run_queries(unseen):
+        assert r["decision"] == "SUGGEST" and r["suggest_correct"] is False
+        assert r["selected_memory_id"] == reviews[r["query_id"]]["selected_memory_id"]
+    for field in ({"regime": "cold"}, {"body_id": "rh56_left_01"}, {"temperature_c": 47}):
+        actual = run_queries([dict(row, **field) for row in unseen])
+        assert all(r["decision"] == "ABSTAIN" for r in actual)

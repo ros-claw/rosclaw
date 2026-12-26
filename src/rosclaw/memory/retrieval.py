@@ -36,15 +36,15 @@ from typing import Any
 
 from rosclaw.memory.document import (
     aliases_for,
-    denies_observation,
     extract_exact_terms,
     fault_identifiers,
     historical_note,
     joint_tracking_complaint,
     physical_measurements,
     physical_units,
+    unconfirmed_observation,
 )
-from rosclaw.memory.models import MemoryItem
+from rosclaw.memory.models import MemoryItem, recovery_hint_text
 from rosclaw.memory.repository import MemoryRepository
 from rosclaw.memory.tokenizer import expand_tokens, token_set, tokenize
 
@@ -80,6 +80,7 @@ class InterventionScope:
     gesture_name: str | None
     failure_type: str | None = None
     policy_id: str | None = None
+    thermal_history: bool = False
 
     def accepts(self, item: MemoryItem) -> bool:
         return (
@@ -228,6 +229,15 @@ _TRACKING_SYMPTOM = re.compile(
 # A temperature reading and the name of a remedy do not corroborate a
 # tracking failure. A report of drift can only match a record of drift.
 _DRIFT = re.compile(r"热漂移|温度漂移|\b(?:thermal|temperature) drift\b", re.IGNORECASE)
+_HOT_SESSION = re.compile(r"热机|热退化|\b(?:hot (?:run|session)|thermal degradation)\b", re.I)
+_COOLDOWN = re.compile(r"冷却|\bcool[ -]?down\b", re.I)
+_NO_COOLING_REVIEW = re.compile(
+    r"禁止|不要|无需|无效|预防|正常|冷机|凉机|未冷却|不冷却|"
+    r"\b(?:cold|preventive|prophylactic|failed|ineffective|avoid|normal)\b", re.I
+)
+# C alone is ambiguous. Only bind this shorthand when a thermal history
+# request names a temperature, never as a generic unit or device alias.
+_SESSION_C = re.compile(r"(?<![\w.+−-])([+−-]?\d+(?:\.\d+)?)C(?![\w/])", re.ASCII)
 _NORMAL_POSITION = re.compile(
     r"(?:位置|角度|跟踪|关节)(?:误差|偏差)?\s*(?:正常|无异常)|"
     r"\b(?:position|angle|tracking) (?:error )?(?:is )?(?:normal|fine|ok)\b",
@@ -270,7 +280,7 @@ class QueryTerms:
         self.tokens = set(expand_tokens(sorted(original)))
         self._weight_terms = len(original) > 1
         self.exact = extract_exact_terms(text)
-        self.denied = denies_observation(text)
+        self.denied = unconfirmed_observation(text)
         self._normal_position = bool(_NORMAL_POSITION.search(text))
         self._drift = bool(_DRIFT.search(text))
         self._tracking_symptom = bool(_TRACKING_SYMPTOM.search(text)) or (
@@ -278,6 +288,17 @@ class QueryTerms:
         )
         self.units = physical_units(text)
         self.measurements = physical_measurements(text)
+        # A specific position complaint takes its usual, stricter identity
+        # path, even when the operator also mentions a recovery technique.
+        self.cooling_review = bool(
+            not self._tracking_symptom and _COOLDOWN.search(text)
+            and (self._drift or _HOT_SESSION.search(text))
+        )
+        self._temperatures: set[tuple[str, str]] = set()
+        if self.cooling_review:
+            self._temperatures.update(pair for pair in self.measurements if pair[1] == "°C")
+            for raw in _SESSION_C.findall(text):
+                self._temperatures.add((raw.replace("−", "-").removeprefix("+"), "°C"))
         self.identifiers = fault_identifiers(text)
         self.devices = self.identifiers - set(self.exact.get("error_codes", ()))
         hands = self.exact.get("hands") or []
@@ -295,9 +316,41 @@ class QueryTerms:
             not self.measurements or self.measurements <= physical_measurements(text)
         )
 
+    def cooling_request_matches(self, text: str, temperature_c: float | None) -> bool:
+        """Require a named joint or a temperature-bound drift report."""
+        if (
+            not self.cooling_review or self._normal_position or self._tracking_symptom
+            or self.denied or _NO_COOLING_REVIEW.search(text)
+            or re.search(r"[0-9]\s*(?:度|[Ff]|[cC]\s*/)", text)
+            or self.identifiers or self.exact.get("failure_types")
+        ):
+            return False
+        temperatures = self._temperatures
+        if self.measurements - temperatures or len(temperatures) > 1:
+            return False
+        if temperatures and float(next(iter(temperatures))[0]) != temperature_c:
+            return False
+        return len(self.exact.get("joints", ())) == 1 or bool(self._drift and temperatures)
+
+    def _supports_cooling_history(self, item: MemoryItem, text: str) -> bool:
+        hint = recovery_hint_text(item.metadata.get("recovery_hint"))
+        report = text + "\n" + hint
+        return bool(
+            item.failure_type == "joint_not_reached" and item.joint_name
+            and self._consistent_report(text) and self.cooling_review
+            and (_DRIFT.search(text) or (not self._drift and _HOT_SESSION.search(text)))
+            and _COOLDOWN.search(hint)
+            and not unconfirmed_observation(hint)
+            and not _NO_COOLING_REVIEW.search(report)
+            and not _NORMAL_POSITION.search(text)
+            and self._temperatures <= physical_measurements(text)
+        )
+
     def review_fault(self, query: MemoryQuery) -> str | None:
-        """Expand only a scoped, single-joint intervention. Never infer scope from a hit."""
+        """Expand BM25 for scoped history, never the current observed failure."""
         scope = query.intervention_scope
+        if scope and scope.thermal_history and self.cooling_review:
+            return "joint_not_reached"
         if (
             not self._tracking_symptom
             or self.denied
@@ -329,6 +382,8 @@ class QueryTerms:
         text = f"{item.title}\n{item.document}"
         if not _matches_identity(extract_exact_terms(text), item):
             return False
+        if query and query.intervention_scope and query.intervention_scope.thermal_history:
+            return self._supports_cooling_history(item, text)
         if item.failure_type == "joint_not_reached" and query and query.intervention_scope:
             if self._normal_position:
                 return False
@@ -350,7 +405,7 @@ class QueryTerms:
 
     def _consistent_report(self, text: str) -> bool:
         return (
-            not self.denied and not denies_observation(text)
+            not self.denied and not unconfirmed_observation(text)
             and not historical_note(text) and self.matches_literals(text)
         )
 

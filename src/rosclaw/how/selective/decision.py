@@ -33,6 +33,7 @@ class InterventionAction(StrEnum):
 REASON_NO_SAME_BODY_MEMORY = "no_same_body_memory"
 REASON_NO_SAME_JOINT_MEMORY = "no_same_joint_memory"
 REASON_INCOMPLETE_EVIDENCE = "incomplete_applicability_evidence"
+REASON_THERMAL_HISTORY = "thermal_history_review"
 REASON_UNVERIFIED_IDENTITY = "unverified_identity"
 REASON_REGIME_FEATURE_MISSING = "regime_required_feature_missing"
 REASON_REGIME_SCORE_LOW = "regime_score_below_threshold"

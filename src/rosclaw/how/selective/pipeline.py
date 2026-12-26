@@ -35,11 +35,14 @@ from rosclaw.memory.models import recovery_hint_text
 from rosclaw.memory.regime import (
     ApplicabilityStore,
     EnvelopeType,
+    RegimeLabel,
     RegimeMatcher,
+    RegimeThresholds,
 )
 from rosclaw.memory.regime.models import OperatingRegime
 from rosclaw.memory.regime.persistence import IncompleteApplicabilityEvidenceError
 from rosclaw.memory.retrieval import InterventionScope, MemoryQuery, QueryTerms
+from rosclaw.memory.rh56_telemetry import finite_number
 from rosclaw.memory.runtime_retrieval import (
     MemoryRetrievalFacade,
     RetrievalPurpose,
@@ -60,6 +63,7 @@ from .decision import (
     REASON_REGIME_SCORE_LOW,
     REASON_SAFETY_ESCALATION,
     REASON_SUGGEST_BAND,
+    REASON_THERMAL_HISTORY,
     REASON_UNVERIFIED_IDENTITY,
     REASON_VALIDATED_MATCH,
     InterventionAction,
@@ -81,6 +85,7 @@ class SelectiveInterventionPipeline:
         applicability_store: ApplicabilityStore,
         *,
         matcher: RegimeMatcher | None = None,
+        thresholds: RegimeThresholds | None = None,
         engine: Any | None = None,
         choreography_validator: Any | None = None,
         timing_model: Any | None = None,
@@ -88,9 +93,32 @@ class SelectiveInterventionPipeline:
         self._facade = facade
         self._envelopes = applicability_store
         self._matcher = matcher or RegimeMatcher()
+        self._thresholds = thresholds or RegimeThresholds()
         self._engine = engine
         self._choreography = choreography_validator
         self._timing_model = timing_model
+
+    def _thermal_evidence(self, regime: OperatingRegime) -> bool:
+        # The label can also fire on timing or invalid rounds alone. Demand
+        # independent evidence of heat, tracking error and recent failures.
+        t = self._thresholds
+        comm = regime.communication_error_rate
+        if any(value is None or not finite_number(value) for value in (
+            regime.temperature_c, regime.position_error_p95, regime.recent_failure_rate,
+            regime.session_elapsed_sec, regime.confidence,
+        )):
+            return False
+        return bool(
+            regime.task_id and regime.regime_label == RegimeLabel.THERMAL_TRACKING_DEGRADATION
+            and regime.sensor_health in (None, "ok", "healthy")
+            and (comm is None or finite_number(comm) and 0 <= comm < t.communication_error_rate_warn)
+            and 0 < regime.confidence <= 1 and regime.session_elapsed_sec > 0
+            and regime.temperature_c is not None and regime.temperature_c >= t.temperature_hot_c
+            and regime.position_error_p95 is not None
+            and regime.position_error_p95 >= t.position_error_p95_warn
+            and regime.recent_failure_rate is not None
+            and t.failure_rate_warn <= regime.recent_failure_rate <= 1
+        )
 
     def decide(
         self,
@@ -177,12 +205,19 @@ class SelectiveInterventionPipeline:
             if terms.exact.get(key) and terms.exact[key] != [value]:
                 return _verdict(InterventionAction.ABSTAIN, [REASON_NO_CANDIDATE])
         regime = replace(regime, joint_name=joint, gesture_name=gesture, failure_type=fault)
+        thermal_history = terms.cooling_review and not fault
+        if thermal_history and (
+            not self._thermal_evidence(regime)
+            or not terms.cooling_request_matches(failure_signature, regime.temperature_c)
+        ):
+            return _verdict(InterventionAction.ABSTAIN, [REASON_NO_CANDIDATE])
         query = MemoryQuery(
             text=failure_signature, robot_id=regime.robot_id, body_id=body,
             tenant_id=regime.tenant_id, project_id=regime.project_id, site_id=regime.site_id,
             outcome="failure", safety_filter=True, limit=limit,
             intervention_scope=InterventionScope(
-                regime.task_id, regime.skill_id, joint, gesture, fault, policy_id=regime.policy_id
+                regime.task_id, regime.skill_id, joint, gesture, fault, policy_id=regime.policy_id,
+                thermal_history=thermal_history,
             ),
         )
         response = self._facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION)
@@ -322,6 +357,33 @@ class SelectiveInterventionPipeline:
                 continue
             if key not in unverified and (not recorded or getattr(regime, key) != recorded):
                 unverified.append(key)
+        if thermal_history:
+            # Review the historical recovery only inside its validated
+            # conditions. A near match never fills in the missing diagnosis.
+            if not (
+                validated and success_evidence and matched_envelope
+                and score >= self._matcher.config.suggest_below
+                and body in matched_envelope.body_ids and regime.task_id in matched_envelope.task_ids
+                and regime.regime_label in matched_envelope.regime_labels
+                and top_candidate.item.joint_name in matched_envelope.joints
+                and (not matched_envelope.failure_types
+                     or top_candidate.item.failure_type in matched_envelope.failure_types)
+                and matched_envelope.temperature_min is not None
+                and matched_envelope.temperature_max is not None
+                and not any(top_match.feature_scores.values())
+                and set(unverified) <= {"joint_name", "failure_type"}
+            ):
+                return _verdict(InterventionAction.ABSTAIN, [REASON_INCOMPLETE_EVIDENCE])
+            reasons = [REASON_UNVERIFIED_IDENTITY, REASON_THERMAL_HISTORY]
+            if response.degraded:
+                reasons.append(REASON_PROVIDER_DEGRADED_HIGH_RISK)
+            return _verdict(
+                InterventionAction.SUGGEST, reasons,
+                memory_id=top_candidate.memory_id, score=score, envelope_id=top_match.matched_envelope_id,
+                evidence_confidence=evidence_confidence,
+                explanation="Review the previous cooldown and verify tracking before any intervention. "
+                "Unverified operating conditions: " + ", ".join(unverified),
+            )
         if unverified:
             reasons = [REASON_UNVERIFIED_IDENTITY]
             if response.degraded:
