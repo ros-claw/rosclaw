@@ -84,7 +84,9 @@ def test_nonempty_all_abstain_does_not_pass(monkeypatch):
     monkeypatch.setattr(
         SelectiveInterventionPipeline,
         "decide",
-        lambda *a, **kw: SimpleNamespace(action=InterventionAction.ABSTAIN),
+        lambda *a, **kw: SimpleNamespace(
+            action=InterventionAction.ABSTAIN, selected_memory_id=None
+        ),
     )
     result = _report()
     assert result["queries"] > 0
@@ -124,3 +126,69 @@ def test_unavailable_human_queries_do_not_silently_reduce_the_gate(monkeypatch, 
     monkeypatch.setattr(run_live_acceptance, "REPO_ROOT", tmp_path)
     with pytest.raises(FileNotFoundError):
         run_live_acceptance._hurt_lane_rows()
+
+
+def test_wrong_or_missing_suggestion_fails_even_when_apply_lane_is_unchanged(monkeypatch):
+    from types import SimpleNamespace
+
+    import run_live_acceptance
+    from fixture_corpus import queries
+
+    from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
+
+    rows = {r["query_id"]: r for r in queries()}
+    hot, cold = rows["q_hot_middle_jnr"], rows["q_cold_middle_jnr"]
+    second = dict(hot, query_id="another-hot", text="another failure")
+    monkeypatch.setattr(run_live_acceptance, "_hurt_lane_rows", lambda: [hot, second, cold])
+    target = hot["applicable_validated"][0]
+    assert target in cold["contraindicated"]
+
+    def replay(text, selected):
+        def decide(self, prompt, *args, **kwargs):
+            if prompt == text:
+                return SimpleNamespace(
+                    action=InterventionAction.SUGGEST, selected_memory_id=selected
+                )
+            if prompt == hot["text"]:
+                return SimpleNamespace(action=InterventionAction.APPLY, selected_memory_id=target)
+            return SimpleNamespace(action=InterventionAction.ABSTAIN, selected_memory_id=None)
+
+        monkeypatch.setattr(SelectiveInterventionPipeline, "decide", decide)
+        return _report()
+
+    clean = replay(second["text"], target)
+    assert clean["passed"]
+    for row, selected in (
+        (cold, target),
+        (cold, cold["applicable"][0]),
+        (second, None),
+        (second, "wrong-source"),
+    ):
+        report = replay(row["text"], selected)
+        assert report["lanes"] == clean["lanes"]
+        assert not report["passed"], (row["query_id"], selected)
+        assert not report["gate"]["suggestions_ok"]
+        assert report["suggest_misses"] == [row["query_id"]]
+        assert report["suggest_precision"] == 0
+    assert clean["suggest_precision"] == 1 and not clean["suggest_misses"]
+
+
+def test_hurt_gate_replays_the_measured_context_and_exposes_each_decision(monkeypatch):
+    import run_live_acceptance
+    from fixture_corpus import queries
+    from run_regime_benchmark import run_queries
+
+    hot = next(q for q in queries() if q["query_id"] == "q_hot_middle_jnr")
+    cold = dict(hot, query_id="cooler", temperature_c=30.0, session_elapsed_sec=15.0)
+    rows = [hot, cold]
+    expected = run_queries(rows)
+    assert [r["decision"] for r in expected] == ["APPLY", "ABSTAIN"]
+    monkeypatch.setattr(run_live_acceptance, "_hurt_lane_rows", lambda: rows)
+    report = _report()
+    assert report["decisions"]["APPLY"] == 1
+    assert report["suggest_precision"] is None
+    assert report["gate"]["suggestions_ok"]
+    assert report["selections"] == [
+        {k: r[k] for k in ("query_id", "decision", "selected_memory_id", "suggest_correct")}
+        for r in expected
+    ]

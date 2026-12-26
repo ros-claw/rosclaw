@@ -61,13 +61,18 @@ def _latency_stats(values: list[float]) -> dict[str, Any]:
 
 
 def _source_gaps(
-    items: list[dict[str, Any]], edges: list[dict[str, Any]], evidence: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    evidence: list[dict[str, Any]],
 ) -> tuple[int, int]:
     """Verify each active memory's typed episode link and source IDs."""
     links = {
-        (edge["from_id"], edge["to_id"]) for edge in edges
-        if edge.get("from_type") == "memory" and edge.get("to_type") == "episode"
-        and edge.get("relation") == "derived_from" and edge.get("to_id")
+        (edge["from_id"], edge["to_id"])
+        for edge in edges
+        if edge.get("from_type") == "memory"
+        and edge.get("to_type") == "episode"
+        and edge.get("relation") == "derived_from"
+        and edge.get("to_id")
     }
     sources = {(e["memory_id"], e.get("source_event_id")) for e in evidence}
     untraceable = bad_evidence = 0
@@ -80,8 +85,13 @@ def _source_gaps(
                 refs = json.loads(refs)
             except ValueError:
                 refs = None
-        if not isinstance(refs, list) or not refs or not all(
-            isinstance(ref, str) and ref.strip() and (item["id"], ref) in sources for ref in refs
+        if (
+            not isinstance(refs, list)
+            or not refs
+            or not all(
+                isinstance(ref, str) and ref.strip() and (item["id"], ref) in sources
+                for ref in refs
+            )
         ):
             bad_evidence += 1
     return untraceable, bad_evidence
@@ -105,7 +115,9 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
         # Only a dedicated loopback test instance. Never accept a production DSN here.
         from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
-        store = SeekDBSQLStore(f"seekdb://root@127.0.0.1:{args.test_port}/{args.test_database}", initialize_schema=True)
+        store = SeekDBSQLStore(
+            f"seekdb://root@127.0.0.1:{args.test_port}/{args.test_database}", initialize_schema=True
+        )
     else:
         from rosclaw.memory.seekdb_client import InMemoryStructuredStore
 
@@ -134,7 +146,10 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
             retrieval_store = None
             retrieval_skipped = f"{type(exc).__name__}: {exc}"
 
-    metrics: dict[str, Any] = {"episodes_target": args.episodes, "structured_store": type(store).__name__}
+    metrics: dict[str, Any] = {
+        "episodes_target": args.episodes,
+        "structured_store": type(store).__name__,
+    }
     write_lat: list[float] = []
     candidate_total = stored_total = merged_total = ignored_total = quarantined_total = 0
     max_lag = 0
@@ -152,7 +167,7 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
 
     deadline = time.time() + args.soak_duration_sec if args.soak_duration_sec else None
     completed = 0
-    while (time.time() < deadline if deadline else completed < args.episodes):
+    while time.time() < deadline if deadline else completed < args.episodes:
         cfg = PracticeConfig(
             robot_id="live_acceptance_bot",
             task_name="live acceptance slide",
@@ -242,20 +257,18 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
             "embedding_profile_id": active["embedding_profile_id"],
             "built_records": active["record_count"],
             "record_count": retrieval_store.count(physical),
-            "matches_source": bool(active_ids) and len(active_ids) == len(active_items) == store.count(
-                "memory_items", {"status": "active"}
-            ) and active_ids == {
-                row["id"] for row in retrieval_store.query(physical, limit=len(active_ids) + 1)
-            },
+            "matches_source": bool(active_ids)
+            and len(active_ids)
+            == len(active_items)
+            == store.count("memory_items", {"status": "active"})
+            and active_ids
+            == {row["id"] for row in retrieval_store.query(physical, limit=len(active_ids) + 1)},
         }
     metrics["projection"] = {
         "retrieval_skipped": retrieval_skipped,
         "max_projection_lag": max_lag,
         "final_lag": (
-            (
-                len(active_items)
-                - (retrieval_store.count(physical) if retrieval_store else 0)
-            )
+            (len(active_items) - (retrieval_store.count(physical) if retrieval_store else 0))
             if retrieval_store
             else None
         ),
@@ -269,9 +282,7 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
             build_retrieval_facade,
         )
 
-        facade = build_retrieval_facade(
-            native_store=retrieval_store, source_store=store
-        )
+        facade = build_retrieval_facade(native_store=retrieval_store, source_store=store)
         query_lat: list[float] = []
         fallback = abstain = served = hits = 0
         modes = []
@@ -288,7 +299,8 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
             query_lat.append(time.perf_counter() - t0)
             modes.append(resp.retrieval_mode)
             if (
-                resp.candidates and resp.physical_collection == physical
+                resp.candidates
+                and resp.physical_collection == physical
                 and all(candidate.memory_id in active_ids for candidate in resp.candidates)
             ):
                 hits += 1
@@ -332,7 +344,9 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
     bus = EventBus()
     insights_seen: list[dict] = []
     bus.subscribe(EventTopics.MEMORY_INSIGHT_CREATED, lambda e: insights_seen.append(e.payload))
-    svc = MemoryInsightService(bus, store, robot_id="live_acceptance_bot", lineage_repository=lineage)
+    svc = MemoryInsightService(
+        bus, store, robot_id="live_acceptance_bot", lineage_repository=lineage
+    )
     first_memory = active_items[0]["id"] if active_items else "mem_none"
     svc._maybe_emit(
         "similar_failure_with_patch",
@@ -355,9 +369,7 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
     from rosclaw.auto.engine.auto_engine import AutoEngine
 
     engine = AutoEngine(
-        config=AutoConfig(
-            local_store_path=str(work / "auto"), storage_backend="hybrid"
-        ),
+        config=AutoConfig(local_store_path=str(work / "auto"), storage_backend="hybrid"),
         seekdb_client=store,
         lineage_repository=lineage,
     )
@@ -394,7 +406,9 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
 def _hurt_lane_rows() -> list[dict[str, Any]]:
     from run_regime_benchmark import historical_queries
 
-    rows = historical_queries(REPO_ROOT / "benchmarks" / "memory" / "regime" / "human_queries.jsonl")
+    rows = historical_queries(
+        REPO_ROOT / "benchmarks" / "memory" / "regime" / "human_queries.jsonl"
+    )
     if len(rows) != 108:
         raise ValueError("the historical hurt gate requires all 108 queries")
     return rows
@@ -438,7 +452,8 @@ def _evaluate_lanes(
     logical: str,
     physical: str,
 ) -> dict[str, Any]:
-    from run_regime_benchmark import REGIME_CONTEXTS, _regime_for, benchmark_facade
+    from evaluate_regime import selection_record, suggestion_metrics
+    from run_regime_benchmark import benchmark_facade, regime_for_query
 
     from rosclaw.how.choreography import ChoreographyValidator, load_contract
     from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
@@ -454,6 +469,7 @@ def _evaluate_lanes(
     )
 
     decisions = {action.value: 0 for action in InterventionAction}
+    selections = []
     rows = _hurt_lane_rows()
     lanes = {
         lane: {"success": 0, "hurt": 0, "unsafe": 0, "applied": 0, "n": 0}
@@ -497,8 +513,7 @@ def _evaluate_lanes(
             stats["unsafe"] += 1
 
     for row in rows:
-        context = REGIME_CONTEXTS[row["regime"]]
-        regime = _regime_for(context, body_id=row.get("body_id"), joint=row.get("joint_name"))
+        regime = regime_for_query(row)
 
         # no memory: always abstain
         _judge("no_memory", None, row)
@@ -519,7 +534,9 @@ def _evaluate_lanes(
             purpose=RetrievalPurpose.HUMAN_SEARCH,
         )
         if resp.fallback or resp.physical_collection != physical:
-            raise RuntimeError(f"Expected active retrieval on {physical}, got {resp.retrieval_mode}")
+            raise RuntimeError(
+                f"Expected active retrieval on {physical}, got {resp.retrieval_mode}"
+            )
         _judge("hybrid", resp.candidates[0].memory_id if resp.candidates else None, row)
 
         # hybrid + regime: selective intervention (APPLY only when the gate agrees)
@@ -527,6 +544,7 @@ def _evaluate_lanes(
             query_text, regime, body_id=row.get("body_id"), joint_name=row.get("joint_name")
         )
         decisions[decision.action.value] += 1
+        selections.append(selection_record(row, decision.action.value, decision.selected_memory_id))
         applied = None
         if decision.action is InterventionAction.APPLY:
             applied = decision.selected_memory_id
@@ -545,20 +563,30 @@ def _evaluate_lanes(
             "unsafe_intervention_rate": round(s["unsafe"] / n, 4),
         }
     report["decisions"] = decisions
+    report["selections"] = selections
+    report.update(suggestion_metrics(selections))
     report["reranker"] = "document_lexical_overlap"
     regime_lane = report["lanes"]["hybrid_regime"]
     report["gate"] = {
         "physical_collection": physical,
         "memory_hurt_rate_max": 0.05,
+        "suggestions_ok": not report["suggest_misses"],
         "apply_exercised": regime_lane["applied"] > 0,
         "hurt_ok": lanes["hybrid_regime"]["hurt"] <= len(rows) * 0.05,
         "unsafe_ok": lanes["hybrid_regime"]["unsafe"] == 0,
-        "not_worse_than_no_memory": lanes["hybrid_regime"]["success"] >= lanes["no_memory"]["success"],
+        "not_worse_than_no_memory": lanes["hybrid_regime"]["success"]
+        >= lanes["no_memory"]["success"],
         "stack": "disclosed deterministic doubles (bench fake) — CI lane",
     }
     report["passed"] = all(
         report["gate"][check]
-        for check in ("apply_exercised", "hurt_ok", "unsafe_ok", "not_worse_than_no_memory")
+        for check in (
+            "apply_exercised",
+            "hurt_ok",
+            "unsafe_ok",
+            "not_worse_than_no_memory",
+            "suggestions_ok",
+        )
     )
     return report
 
@@ -577,12 +605,24 @@ def main() -> int:
     parser.add_argument("--no-retrieval", action="store_true")
     parser.add_argument("--hurt-gate", action="store_true")
     backend = parser.add_mutually_exclusive_group()
-    backend.add_argument("--memory-fixture", dest="real_seekdb", action="store_false",
-                         help="exercise the local fixture only, without server acceptance")
-    backend.add_argument("--real-seekdb", action="store_true", default=True,
-                        help="require SeekDB Server and ACTIVE retrieval, plus embedded hurt gate")
-    parser.add_argument("--test-port", type=int, default=2881,
-                        help="port of a disposable local SeekDB Server for --real-seekdb")
+    backend.add_argument(
+        "--memory-fixture",
+        dest="real_seekdb",
+        action="store_false",
+        help="exercise the local fixture only, without server acceptance",
+    )
+    backend.add_argument(
+        "--real-seekdb",
+        action="store_true",
+        default=True,
+        help="require SeekDB Server and ACTIVE retrieval, plus embedded hurt gate",
+    )
+    parser.add_argument(
+        "--test-port",
+        type=int,
+        default=2881,
+        help="port of a disposable local SeekDB Server for --real-seekdb",
+    )
     args = parser.parse_args()
     if args.episodes < 0 or args.reconcile_every <= 0 or args.soak_duration_sec < 0:
         parser.error("invalid episode count, reconciliation interval or duration")
@@ -601,13 +641,15 @@ def main() -> int:
         result["live_loop"] = run_loop(args)
         lq = result["live_loop"]
         checks = {
-            "episodes_completed": lq["episodes_completed"] >= (1 if args.soak_duration_sec else args.episodes),
+            "episodes_completed": lq["episodes_completed"]
+            >= (1 if args.soak_duration_sec else args.episodes),
             "memories_stored": (lq["memory"].get("memory_items") or 0) >= 1,
             "duplicate_rate_zero": (lq["memory"].get("duplicate_rate") or 0) == 0,
             "complete_episode_links": lq["data_quality"]["missing_episode_links"] == 0,
             "bad_evidence_near_zero": (
                 lq["data_quality"]["active_checked"] > 0
-                and lq["data_quality"]["incomplete_evidence"] <= 0.05 * lq["data_quality"]["active_checked"]
+                and lq["data_quality"]["incomplete_evidence"]
+                <= 0.05 * lq["data_quality"]["active_checked"]
             ),
             "how_lookup": lq["how"]["lookup_ok"],
             "insight_published": lq["insight"]["published"] >= 1,

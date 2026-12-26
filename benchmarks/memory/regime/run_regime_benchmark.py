@@ -42,16 +42,21 @@ from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _regime_for(context: dict[str, Any], *, body_id: str | None, joint: str | None):
+def regime_for_query(row: dict[str, Any]):
+    """Build a fresh regime from observed fields only, without consulting labels."""
+    context = REGIME_CONTEXTS[row["regime"]].copy()
+    for key in ("temperature_c", "session_elapsed_sec"):
+        if key in row:
+            context[key] = row[key]
     regime = empty_regime(
         robot_id="rh56_rps_robot",
-        body_id=body_id or "unknown",
+        body_id=row.get("body_id") or "unknown",
         now=FIXTURE_TIME,
         task_id="rh56_rps",
     )
     for key, value in context.items():
         setattr(regime, key, value)
-    regime.joint_name = joint
+    regime.joint_name = row.get("joint_name")
     regime.confidence = 0.85
     return regime
 
@@ -132,11 +137,7 @@ def run_queries(
 
     records: list[dict[str, Any]] = []
     for row in query_rows:
-        context = REGIME_CONTEXTS[row["regime"]].copy()
-        for key in ("temperature_c", "session_elapsed_sec"):
-            if key in row:
-                context[key] = row[key]
-        regime = _regime_for(context, body_id=row.get("body_id"), joint=row.get("joint_name"))
+        regime = regime_for_query(row)
         response = facade.retrieve(
             MemoryQuery(text=row["text"], outcome="failure", limit=k),
             purpose=RetrievalPurpose.HUMAN_SEARCH,
@@ -167,7 +168,7 @@ def run_queries(
 
         records.append(
             {
-                "query_id": row["query_id"],
+                **ev.selection_record(row, decision.action.value, decision.selected_memory_id),
                 "regime": row["regime"],
                 "session": row.get("session"),
                 "observed_fault": regime.failure_type,
@@ -179,8 +180,6 @@ def run_queries(
                 "all_relevant": float(set(row["relevant"]) <= set(ranked_ids[:k]))
                 if row["relevant"]
                 else float(not ranked_ids),
-                "decision": decision.action.value,
-                "selected_memory_id": decision.selected_memory_id,
                 "retrieval_recall": ev.retrieval_recall_at_k(ranked_ids, row["relevant"], k),
                 "applicable_recall": ev.applicable_recall_at_k(
                     ranked_ids, row["applicable"], judged_applicable, k
@@ -192,11 +191,6 @@ def run_queries(
                 "abstention_correct": 1.0
                 if ev.abstention_correct(decision.action.value, bool(row["applicable_validated"]))
                 else 0.0,
-                "suggest_correct": (
-                    decision.selected_memory_id in row["applicable_validated"]
-                    if decision.action.value == "SUGGEST"
-                    else None
-                ),
                 "apply_correct": ev.apply_correct(
                     decision.action.value,
                     decision.selected_memory_id,
