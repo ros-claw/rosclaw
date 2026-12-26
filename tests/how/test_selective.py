@@ -698,3 +698,68 @@ def test_joint_specific_memory_cannot_supply_its_own_missing_joint():
     suggestion = pipeline.decide("joint_not_reached", _regime())
     assert suggestion.action is InterventionAction.SUGGEST
     assert "joint_name" in suggestion.explanation
+
+
+def test_joint_symptoms_retrieve_history_without_inventing_a_fault():
+    candidate = _candidate("source", joint="index")
+    pipeline, _ = _pipeline(
+        _response([candidate]), [_validated_envelope("source", joints=["index"])], choreography=object()
+    )
+    for prompt in (
+        "index JNR",
+        "右手食指jnr复现",
+        "right index finger missing its target",
+        "食指够不着目标位置",
+        "index position error increasing",
+    ):
+        regime = _regime(joint_name="index")
+        result = pipeline.decide(prompt, regime)
+        assert result.action is InterventionAction.SUGGEST, prompt
+        assert result.selected_memory_id == "source"
+        assert result.reason_codes == ["unverified_identity"]
+        assert "failure_type" in result.explanation
+        assert result.failure_signature == prompt and regime.failure_type is None
+        assert pipeline.decide(
+            prompt, _regime(failure_type="overcurrent")
+        ).action is InterventionAction.ABSTAIN
+
+
+def test_joint_symptom_search_rejects_conflicts_and_missing_evidence():
+    candidate = _candidate("source", joint="ring")
+    pipeline, _ = _pipeline(
+        _response([candidate]), [_validated_envelope("source", joints=["ring"])], choreography=object()
+    )
+    for prompt in (
+        "no JNR on ring", "ring JNR 已排除", "ring NOT_JNR", "ring JNR2",
+        "ring JNR ETIMEDOUT", "ring JNR -7mA", "ring JNR overcurrent", "thumb jnr",
+        "left ring JNR", "left ring joint_not_reached", "ring and thumb JNR",
+        "ring after cooldown", "ring position", "JNR", "ring finger missing",
+    ):
+        assert pipeline.decide(prompt, _regime()).action is InterventionAction.ABSTAIN, prompt
+    for fault in ("overcurrent", None):
+        candidate.item.failure_type = fault
+        assert pipeline.decide("ring JNR", _regime()).action is InterventionAction.ABSTAIN
+    candidate.item.failure_type = "joint_not_reached"
+    candidate.item.document = "ring joint_not_reached ruled out"
+    assert pipeline.decide("ring JNR", _regime()).action is InterventionAction.ABSTAIN
+    candidate.item.document = "ring joint_not_reached"
+    candidate.item.evidence_refs = []
+    assert pipeline.decide("ring JNR", _regime()).action is InterventionAction.ABSTAIN
+
+
+def test_shorthand_cannot_promote_a_contradictory_failure_or_a_false_alarm():
+    candidate = _candidate("source", joint="index")
+    pipeline, _ = _pipeline(
+        _response([candidate]), [_validated_envelope("source", joints=["index"])], choreography=object()
+    )
+    for text in ("index JNR was a false alarm", "index JNR 未发生", "index jnr 误报"):
+        assert pipeline.decide(text, _regime()).action is InterventionAction.ABSTAIN, text
+    candidate.item.failure_type = "overcurrent"
+    candidate.item.document = "index overcurrent"
+    for text in ("index JNR and overcurrent", "index JNR overcurrent", "index jnr"):
+        result = pipeline.decide(text, _regime(failure_type="overcurrent"))
+        assert result.action is InterventionAction.ABSTAIN, text
+    candidate.item.failure_type = "joint_not_reached"
+    for description in ("index overcurrent", "left index joint_not_reached", "右手中指不到位"):
+        candidate.item.document = description
+        assert pipeline.decide("index JNR", _regime()).action is InterventionAction.ABSTAIN

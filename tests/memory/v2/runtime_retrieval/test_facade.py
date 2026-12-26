@@ -810,3 +810,79 @@ def test_aliases_only_expand_the_failure_search_without_changing_evidence_or_emb
     for conflict in ("中指和拇指都未到位", "中指未出现关节未到位", "中指过流且关节未到位"):
         result = facade.retrieve(MemoryQuery(text=conflict), purpose=RetrievalPurpose.HOW_INTERVENTION)
         assert searches[-1] == conflict and not result.candidates
+
+
+def test_shorthand_matches_only_scoped_interventions_against_typed_evidence():
+    from dataclasses import replace
+
+    from rosclaw.memory.retrieval import InterventionScope
+
+    row = _failure_row("ring", "rh56_left_01", "ring")
+    store = FakeNativeStore(
+        collections={PHYSICAL: [row]}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL)
+    )
+    source = InMemoryStructuredStore()
+    source.connect()
+    source.insert("memory_items", row)
+    provider = FakeProvider(FAKE_PROFILE)
+    searches = []
+    original = store.hybrid_search
+
+    def observe(table, text, *args, **kwargs):
+        searches.append(text)
+        if "joint_not_reached" not in text.split():
+            return []
+        return original(table, text, *args, **kwargs)
+
+    store.hybrid_search = observe
+    how = RetrievalPurpose.HOW_INTERVENTION
+    query = MemoryQuery(
+        text="left ring JNR", robot_id="r1", body_id="rh56_left_01", outcome="failure",
+        intervention_scope=InterventionScope("grasp", None, "ring", None),
+    )
+    active = build_retrieval_facade(native_store=store, provider_resolver=_resolver(provider))
+    for facade in (active, build_retrieval_facade(source_store=source)):
+        response = facade.retrieve(query, purpose=how)
+        assert [c.memory_id for c in response.candidates] == ["ring"]
+        assert response.candidates[0].failure_type_match is None
+        for request in (
+            replace(query, intervention_scope=None),
+            replace(query, body_id=None),
+            replace(query, robot_id=None),
+            replace(query, text="ring JNR denied"),
+            replace(query, text="ring JNR EBUSY"),
+            replace(query, text="right ring JNR"),
+        ):
+            assert not facade.retrieve(request, purpose=how).candidates
+    assert searches[0].startswith(query.text)
+    assert provider.calls[0] == ("query", [query.text])
+    for purpose in (RetrievalPurpose.HUMAN_SEARCH, RetrievalPurpose.KNOW_REASONING):
+        active.retrieve(query, purpose=purpose)
+        assert searches[-1] == query.text
+
+
+def test_scoped_symptom_is_rechecked_after_reranking():
+    from rosclaw.memory.retrieval import InterventionScope
+
+    row = _failure_row("ring", "rh56_left_01", "ring")
+    store = FakeNativeStore(
+        collections={PHYSICAL: [row]}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL)
+    )
+    seen = []
+
+    class Withdraw:
+        def score(self, text, documents):
+            seen.append((text, documents))
+            store.collections[PHYSICAL].clear()
+            return [1.0]
+
+    facade = build_retrieval_facade(
+        native_store=store, provider_resolver=_resolver(), reranker=Withdraw()
+    )
+    query = MemoryQuery(
+        text="left ring JNR", robot_id="r1", body_id="rh56_left_01", outcome="failure",
+        intervention_scope=InterventionScope("grasp", None, "ring", None),
+    )
+    response = facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION)
+    assert seen == [(query.text, [row["document"]])]
+    assert not response.candidates and not response.allows_history_lookup

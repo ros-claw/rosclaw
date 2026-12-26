@@ -372,3 +372,11 @@ def test_latin_terms_in_running_chinese_keep_all_distinct_joint_constraints():
         assert extract_exact_terms(text)["joints"] == ["thumb_rot"]
         for other in ("大拇指", "thumb"):
             assert extract_exact_terms(f"{other}和{text}")["joints"] == ["thumb", "thumb_rot"]
+
+
+def test_direction_is_a_hand_constraint_only_when_attached_to_a_named_joint():
+    for text in ("LEFT ring", "left-thumb_rot", "left middle finger", "left 拇指"):
+        assert extract_exact_terms(text)["hands"] == ["left"]
+    assert extract_exact_terms("right index and left thumb")["hands"] == ["left", "right"]
+    for text in ("left before invoking middle", "upright index", "left right", "right axis"):
+        assert "hands" not in extract_exact_terms(text)

@@ -211,7 +211,7 @@ class SelectiveInterventionPipeline:
         eligible = [
             c for c in same_joint
             if (item := c.item) is not None and c.memory_id == item.memory_id
-            and query.accepts(item) and terms.supports_intervention(item)
+            and query.accepts(item) and terms.supports_intervention(item, query=query)
         ]
         if not eligible:
             return _verdict(

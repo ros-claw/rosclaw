@@ -66,7 +66,8 @@ def ranked_candidates(
     """Rank eligible records from either store, preserving unknown attributions."""
     intervention = policy.purpose is RetrievalPurpose.HOW_INTERVENTION
     if policy.requires_failure_evidence(query.outcome):
-        items = filter(terms.supports_intervention, items)
+        scoped = query if intervention and query.intervention_scope else None
+        items = (item for item in items if terms.supports_intervention(item, query=scoped))
     ranked = terms.rank(
         items, query, recovery_boost=INTERVENTION_ACTIONABILITY_BOOST if intervention else 1.0,
         # BM25 already used corpus statistics. Its shortlist is a biased sample.
@@ -182,16 +183,19 @@ class VersionedNativeRetriever:
         # Retry only changes metadata constraints, never the query embedding.
         vector = provider.encode_queries([text])[0] if provider is not None else None
         # A local-language report and a canonical event can share no BM25
-        # tokens. Only expand the index lookup for an unambiguous fault.
-        # Retain the original text for embedding, rechecks and reranking.
+        # tokens. Exact aliases and scoped symptom hints only expand BM25.
+        # Keep the original text for embedding, rechecks and reranking.
         lexical = text
+        review = terms.review_fault(query) if policy.purpose is RetrievalPurpose.HOW_INTERVENTION else None
         if (
             policy.requires_failure_evidence(query.outcome)
-            and terms.exact.get("failure_types")
+            and (terms.exact.get("failure_types") or review)
             and not terms.denied
             and all(len(values) == 1 for values in terms.exact.values())
         ):
             present = set(text.lower().split())
+            if review:
+                lexical += " " + review
             for key in ("joints", "gestures", "failure_types"):
                 if (names := terms.exact.get(key)) and names[0] not in present:
                     lexical += " " + names[0]

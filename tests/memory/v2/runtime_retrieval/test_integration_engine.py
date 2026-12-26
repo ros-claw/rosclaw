@@ -229,3 +229,31 @@ def test_active_bm25_can_find_a_canonical_fault_from_chinese(active_collection):
     assert [c.memory_id for c in hit.candidates] == ["alias-only"]
     for text in ("左手拇指根关节未到位", "右手拇指关节未到位", "左手拇指过流", "左手拇指未出现关节未到位"):
         assert not facade.retrieve(MemoryQuery(text=text), purpose=purpose).candidates
+
+
+def test_scoped_shorthand_survives_real_bm25_without_upgrading_fault_identity(active_collection):
+    from rosclaw.memory.retrieval import InterventionScope
+
+    client, _ = active_collection
+    facade = build_retrieval_facade(native_store=client)
+    scope = InterventionScope("lab", None, "middle", None)
+
+    def lookup(text):
+        query = MemoryQuery(
+            text=text, robot_id="r1", body_id="rh56_left_01", outcome="failure",
+            intervention_scope=scope,
+        )
+        return facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION)
+
+    # The base fixture has matching metadata but no evidence references.
+    assert not lookup("左手中指JNR复现").candidates
+    manager = VersionedCollectionManager(client, FakeProvider(FAKE_PROFILE))
+    rows = [dict(row, evidence_refs='["evt"]') for row in _records()]
+    manager.build("memory_items", rows, analyzer="ik")
+    manager.activate("memory_items", analyzer="ik")
+    response = lookup("左手中指JNR复现")
+    assert response.retrieval_mode == MODE_ACTIVE_BM25
+    assert [hit.memory_id for hit in response.candidates] == ["mem_it_left_middle"]
+    assert response.candidates[0].failure_type_match is None
+    for text in ("right middle JNR", "左手中指JNR已排除", "左手中指JNR EBUSY"):
+        assert not lookup(text).candidates

@@ -308,7 +308,12 @@ class MemoryRetrievalFacade:
             # SQL must check linked evidence during hydration and before returning results.
             query = replace(query, safety_filter=True)
         terms = QueryTerms(query.text or "", recency_reference=self._recency_reference)
-        if not policy.cross_body_allowed and not query.body_id and terms.wanted_body:
+        # A textual hand is a search constraint, never a substitute for a
+        # caller-supplied body when reviewing a scoped tracking symptom.
+        if (
+            not policy.cross_body_allowed and not query.body_id
+            and terms.wanted_body and not query.intervention_scope
+        ):
             query = replace(query, body_id=terms.wanted_body)
         attempts: list[RetrievalAttempt] = []
 

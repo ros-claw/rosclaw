@@ -99,8 +99,8 @@ _HISTORICAL_NOTE = re.compile(
 # These terms deny an observation. Preserve positive fault descriptions
 # such as "joint not reached" and "no frames". Do not rewrite the source.
 _DENIAL = re.compile(
-    r"(?<![a-z0-9_])(?:ruled out|excluded|absent|no(?! frames?\b)|not(?! reached\b))"
-    r"(?![a-z0-9_])|并非|不是|未出现|未发生|未发现|未检测到|未复现|没有|已排除",
+    r"(?<![a-z0-9_])(?:ruled out|false alarm|false positive|excluded|absent|denied|no(?! frames?\b)|not(?! reached\b))"
+    r"(?![a-z0-9_])|误报|并非|不是|未出现|未发生|未发现|未检测到|未复现|没有|已排除",
     re.IGNORECASE,
 )
 
@@ -158,6 +158,15 @@ def _entity_patterns() -> dict[str, tuple[re.Pattern[str], dict[str, set[str]]]]
                 # reports, while retaining identifier boundaries elsewhere.
                 term = rf"(?:(?<!\w)|(?<=[一-鿿])){term}(?:(?!\w)|(?=[一-鿿]))"
             alternatives.append(term)
+        if dim == "hands":
+            # A direction alone is ambiguous. Accept "left index", "right-thumb"
+            # and similar phrases only before a complete joint alias.
+            joint_pattern = patterns["joints"][0].pattern
+            for side in exact_term_config()["hands"]:
+                names[side] = {side}
+                alternatives.append(
+                    rf"(?<![a-z0-9_]){re.escape(side)}(?=(?:[ \t]+|-)(?:{joint_pattern}))"
+                )
         patterns[dim] = (re.compile("|".join(alternatives)), names)
     return patterns
 

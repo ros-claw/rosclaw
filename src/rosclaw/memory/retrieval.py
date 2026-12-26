@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import time
 from collections import Counter
 from collections.abc import Iterable
@@ -212,6 +213,15 @@ def score_parts(
     return parts
 
 
+# These phrases describe tracking symptoms. They can locate typed history for
+# operator review, but never supply an observed fault or enter exact_terms.
+_TRACKING_SYMPTOM = re.compile(
+    r"(?<![a-z0-9_])(?:jnr|miss(?:ed|ing) (?:its |the )?target|position error)(?![a-z0-9_])"
+    r"|够不着|够不到目标|位置误差|角度偏差",
+    re.IGNORECASE,
+)
+
+
 class QueryTerms:
     """Parse each request once, including retries and lexical fallback."""
 
@@ -224,6 +234,7 @@ class QueryTerms:
         self._weight_terms = len(original) > 1
         self.exact = extract_exact_terms(text)
         self.denied = denies_observation(text)
+        self._tracking_symptom = bool(_TRACKING_SYMPTOM.search(text))
         self.units = physical_units(text)
         self.measurements = physical_measurements(text)
         self.identifiers = fault_identifiers(text)
@@ -239,7 +250,27 @@ class QueryTerms:
             not self.measurements or self.measurements <= physical_measurements(text)
         )
 
-    def supports_intervention(self, item: MemoryItem) -> bool:
+    def review_fault(self, query: MemoryQuery) -> str | None:
+        """Expand only a scoped, single-joint intervention. Never infer scope from a hit."""
+        scope = query.intervention_scope
+        if (
+            not self._tracking_symptom
+            or self.denied
+            or self.exact.get("failure_types")
+            or not query.robot_id or query.robot_id == "unknown"
+            or not query.body_id or query.body_id == "unknown"
+            or (self.hand_body and self.hand_body != query.body_id)
+            or not scope
+            or not scope.joint_name
+            or self.exact.get("joints") != [scope.joint_name]
+            or scope.failure_type not in (None, "joint_not_reached")
+        ):
+            return None
+        return "joint_not_reached"
+
+    def supports_intervention(
+        self, item: MemoryItem, *, query: MemoryQuery | None = None
+    ) -> bool:
         """A common body or generic failure word cannot establish the same fault."""
         if (
             item.memory_type not in {"failure", "intervention"}
@@ -257,10 +288,36 @@ class QueryTerms:
             if requested and requested != [actual]:
                 return False
         text = f"{item.title}\n{item.document}"
+        if self._tracking_symptom and query and query.intervention_scope:
+            # A symptom beside a different named failure is not evidence
+            # that either one's remedy is appropriate for the combination.
+            if item.failure_type != "joint_not_reached":
+                return False
+            if not self.exact.get("failure_types") and not self.review_fault(query):
+                return False
+            if not self._consistent_report(text):
+                return False
+            described = extract_exact_terms(text)
+            hands = described.get("hands", [])
+            if hands and (len(hands) != 1 or item.body_id != f"rh56_{hands[0]}_01"):
+                return False
+            return all(
+                not described.get(key) or described[key] == [actual]
+                for key, actual in (
+                    ("failure_types", item.failure_type), ("joints", item.joint_name),
+                    ("gestures", item.gesture_name),
+                )
+            )
         return self.supports_failure_text(text, structured=True)
 
+    def _consistent_report(self, text: str) -> bool:
+        return (
+            not self.denied and not denies_observation(text)
+            and not historical_note(text) and self.matches_literals(text)
+        )
+
     def supports_failure_text(self, text: str, *, structured: bool = False) -> bool:
-        if self.denied or denies_observation(text) or historical_note(text) or not self.matches_literals(text):
+        if not self._consistent_report(text):
             return False
         if not structured:
             # Legacy events have no trustworthy typed identity. Require it
