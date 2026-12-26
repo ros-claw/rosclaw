@@ -7,7 +7,7 @@ import json
 import urllib.parse
 from typing import Any
 
-from ._http import ServiceClient, ServiceUnavailableError
+from ._http import REFERENCE_REJECTED, ServiceClient, ServiceUnavailableError
 from .contracts import (
     KnowledgeUsageFeedbackV1,
     ReferenceContextV2,
@@ -93,7 +93,7 @@ class HttpKnowClient(ServiceClient):
         try:
             raw = self._request("GET", f"/know/v2/reference-packs/{key}")
         except KnowUnavailableError as exc:
-            if exc.status in (401, 403, 404, 410):
+            if exc.status in REFERENCE_REJECTED:
                 return None
             raise
         try:

@@ -31,7 +31,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
@@ -550,6 +550,7 @@ class Runtime(LifecycleMixin):
             try:
                 from rosclaw.knowledge import KnowledgeFacade
                 from rosclaw.knowledge.service_manager import (
+                    KnowledgeMode,
                     KnowledgeServiceConfig,
                     KnowledgeServiceManager,
                 )
@@ -573,7 +574,7 @@ class Runtime(LifecycleMixin):
                             federation["memory_database"] = db
                 federation["practice_path"] = str(workspace_home / "data" / "practice")
                 service_config = KnowledgeServiceConfig(
-                    mode=v2_mode,
+                    mode=cast(KnowledgeMode, v2_mode),
                     know_url=knowledge_cfg.url,
                     how_url=self.config.how_url,
                     know_api_key=knowledge_cfg.api_key or "",

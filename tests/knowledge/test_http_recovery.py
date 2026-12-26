@@ -125,7 +125,7 @@ def test_temporary_read_outage_keeps_the_original_use(service, code):
     assert finish(s, ref) and len(s.saved) == 2
 
 
-@pytest.mark.parametrize("code", [401, 403, 404, 410])
+@pytest.mark.parametrize("code", [401, 403, 404, 409, 410])
 def test_withdrawal_during_post_blocks_remaining_items_even_if_read_replica_lags(service, code):
     s = service
     ref = present(s)
@@ -219,7 +219,7 @@ def test_opaque_pack_id_remains_one_path_segment(service):
     assert finish(s, present(s))
 
 
-@pytest.mark.parametrize("code", [403, 404, 503])
+@pytest.mark.parametrize("code", [403, 404, 409, 503])
 def test_active_references_hide_inaccessible_pack_and_its_metadata(service, code):
     s = service
     s.pack.warnings = ["private warning"]
@@ -392,3 +392,146 @@ def test_opaque_reference_cannot_redirect_the_policy_check(service):
     s.reads["pack_1"] = 302
     assert s.facade.active_references()["stale"]
     assert not s.redirected
+
+
+@pytest.mark.parametrize("code", [403, 409, 410])
+def test_denial_seen_by_reader_cannot_revive_adoption_or_deferred_feedback(service, code):
+    s = service
+    adopted = present(s, "adopted")
+    pending = present(s, "pending")
+    s.replies = ["lost"]
+    assert not finish(s, pending) and len(s.saved) == 1
+    s.reads["pack_1"] = code
+    assert not s.facade.active_references()["reference_pack_ids"]
+    s.reads.clear()  # An old replica can still serve identical bytes.
+    assert not finish(s, adopted)
+    assert not s.tracker.retry(pending)
+    assert not s.tracker.tracked_count and len(s.sent) == 1
+    assert not s.facade.active_references()["reference_pack_ids"]
+    assert finish(s, present(s, "fresh"))
+    assert [json.loads(x)["receipt_ref"] for x in s.sent] == ["r-pending", "r-fresh", "r-fresh"]
+
+
+def test_reimport_changed_exception_then_old_response_never_restores_a_support(service):
+    s = service
+    support = s.pack.model_copy(deep=True, update={"reference_pack_id": "exception"})
+    s.packs["exception"] = support
+    _, joined = s.facade.tracked_reference_pack(
+        query="q", context={}, scope="site", attempt="joined", role="r", required_packs=(support,)
+    )
+    assert s.tracker.adopt(joined, episode="joined", units=["a"])
+    other = present(s, "independent")
+    replacement = support.model_copy(deep=True)
+    replacement.items[0].incompatibilities = ["except in wet conditions"]
+    s.packs["exception"] = replacement
+    assert s.facade.get_reference_pack("exception") == replacement
+    s.packs["exception"] = support
+    assert not finish(s, joined)
+    assert finish(s, other)
+    assert s.issues == [(joined, "exception", "dependency_changed")]
+    assert [json.loads(x)["receipt_ref"] for x in s.sent] == ["r-independent"] * 2
+
+
+def test_late_denial_cannot_cancel_a_fresh_presentation_with_identical_bytes(service, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    s = service
+    old = present(s, "old")
+    started, resume = threading.Event(), threading.Event()
+    know = s.facade.manager.know
+    read = know.get_reference_pack
+
+    def delayed(key):
+        if started.is_set():
+            return read(key)
+        started.set()
+        assert resume.wait(5)
+        return None
+
+    monkeypatch.setattr(know, "get_reference_pack", delayed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stale = pool.submit(s.facade.active_references)
+        try:
+            assert started.wait(5)
+            fresh = present(s, "fresh")
+        finally:
+            resume.set()
+        assert stale.result(timeout=5)["stale"]
+    assert not finish(s, old)
+    assert s.facade.active_references()["reference_pack_ids"] == ["pack_1"]
+    assert finish(s, fresh) and len(s.sent) == 2
+
+
+def test_feedback_conflict_is_local_to_one_use(service):
+    s = service
+    old, other = present(s, "old"), present(s, "other")
+    s.replies = [409]
+    assert not finish(s, old) and not s.tracker.retry(old)
+    assert finish(s, other)
+    assert [json.loads(x)["receipt_ref"] for x in s.sent] == ["r-old", "r-other", "r-other"]
+
+
+def test_direct_replacement_cannot_reopen_old_workspace_metadata(service):
+    s = service
+    old = present(s, "old")
+    replacement = s.pack.model_copy(deep=True)
+    replacement.items[0].source_version = "new"
+    s.packs["pack_1"] = replacement
+    assert s.facade.get_reference_pack("pack_1") == replacement
+    s.packs["pack_1"] = s.pack
+    assert not s.facade.active_references()["reference_pack_ids"]
+    assert not finish(s, old) and not s.saved
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_late_search_cannot_replace_newer_display_or_adoption(service, monkeypatch, stale):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+
+    s = service
+    started, resume = threading.Event(), threading.Event()
+    know = s.facade.manager.know
+    search = know.reference_pack
+
+    def delayed(**kwargs):
+        pack = search(**kwargs)
+        if not started.is_set():
+            started.set()
+            assert resume.wait(5)
+            if stale:
+                pack.warnings = ["expired"]
+                pack.cached = pack.stale = True
+        return pack
+
+    monkeypatch.setattr(know, "reference_pack", delayed)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old = pool.submit(s.facade.reference_pack, query="q", context={})
+        try:
+            assert started.wait(5)
+            s.pack.items[0].evidence_refs[0].snapshot_id = "reimported"
+            s.pack.items[0].evidence_refs[0].evidence_id = "ev_new"
+            fresh = present(s, "fresh")
+        finally:
+            resume.set()
+        with pytest.raises(KnowUnavailableError):
+            old.result(timeout=5)
+    assert s.facade.active_references()["open_evidence_ids"] == ["ev_new"]
+    assert finish(s, fresh) and len(s.saved) == 2
+
+
+def test_tracker_rejects_unvalidated_reads_even_if_adapter_omits_notifications(
+    service, monkeypatch
+):
+    s = service
+    first = present(s, "first")
+    second = present(s, "other")
+    monkeypatch.setattr(s.facade, "get_reference_pack", lambda key: None)
+    assert not finish(s, first)
+    assert not s.sent and s.issues == [(first, "pack_1", "dependency_missing")]
+    replacement = s.pack.model_copy(deep=True)
+    replacement.items[0].source_version = "other"
+    monkeypatch.setattr(s.facade, "get_reference_pack", lambda key: replacement)
+    assert not finish(s, second)
+    assert s.issues[-1] == (second, "pack_1", "dependency_changed")
+    assert not s.tracker.tracked_count and not s.sent

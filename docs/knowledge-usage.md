@@ -69,11 +69,19 @@ failure cannot undo earlier deliveries or erase historical observations.
 
 ## Recovery at the service boundary
 
-A missing, withdrawn or inaccessible reference (HTTP 404, 410, 401 or 403)
-ends the affected use. A feedback write with any of those responses ends it
-even when a read replica still returns the pack. A host may rebuild an
-authorized scope, recheck every source and record a new adoption. Never
-transfer the previous adoption, proof or feedback to the new handle.
+A reference read that returns HTTP 401, 403, 404, 409 or 410 ends all prior
+uses of that source in the same facade, including uses that depend on it as
+support. A changed source invalidates uses pinned to a different digest.
+This also applies when the workspace or the advice reader observed the
+change. A stale replica returning the old text cannot revive those uses.
+A late read cannot revoke a presentation opened after that read began.
+
+A rejected feedback write with one of those status codes ends only the
+individual use. A write conflict alone does not establish that the source
+was withdrawn. A host may rebuild an authorized scope, recheck every source
+and record a new adoption. Never transfer the previous adoption, proof or
+feedback to the new handle. The tracker operates within one process and
+cannot recall a write that the receiver has already stored.
 
 On a temporary read failure (including 429 or 503), the open-reference
 tool returns `unavailable`. The tracker keeps the handle within its original

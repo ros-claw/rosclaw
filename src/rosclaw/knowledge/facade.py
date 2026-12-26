@@ -19,7 +19,7 @@ from .feedback_adapter import feedback_ack
 from .intent_router import KnowledgeIntentRouter, KnowledgeIntentRouteV1
 from .know_client import KnowUnavailableError
 from .policy import bounded_research_request
-from .usage_tracker import KnowledgeUsageTracker, UsageRef
+from .usage_tracker import KnowledgeUsageTracker, UsageRef, pack_snapshot
 from .workspace import ActiveReferenceWorkspace
 
 
@@ -119,16 +119,24 @@ class KnowledgeFacade:
             if isinstance(context, ReferenceContextV2)
             else ReferenceContextV2.model_validate(context)
         )
+        tracker = self.usage_tracker
+        through = tracker.checkpoint() if tracker else 0
+        displayed = self.workspace.checkpoint()
         pack = self.manager.know.reference_pack(
             query=query, context=context, top_k=top_k, token_budget=token_budget
         )
-        if pack.stale:
-            self.workspace.discard(pack.reference_pack_id)
+        accepted = self.workspace.observe_pack(pack, through=displayed)
+        if tracker and (accepted or pack.stale):
+            tracker.observe_source(
+                pack.reference_pack_id,
+                None if pack.stale else pack_snapshot(pack),
+                through=through,
+                stale=pack.stale,
+            )
+        if not accepted:
             raise KnowUnavailableError("stale reference response")
-        self.workspace.observe_pack(pack)
         ref = None
-        tracker = self.usage_tracker
-        if tracker is not None:
+        if tracker is not None and tracker is self.usage_tracker:
             try:
                 ref = tracker.present(
                     pack, scope=scope, attempt=attempt, role=role, required_packs=required_packs
@@ -139,14 +147,21 @@ class KnowledgeFacade:
         return pack, ref
 
     def get_reference_pack(self, reference_pack_id: str) -> ReferencePackV2 | None:
+        tracker = self.usage_tracker
+        through = tracker.checkpoint() if tracker else 0
+        displayed = self.workspace.checkpoint()
         try:
             pack = self.manager.know.get_reference_pack(reference_pack_id)
         except (ValueError, OSError) as exc:
             raise KnowUnavailableError("reference read unavailable") from exc
-        if pack is None or pack.stale or pack.reference_pack_id != reference_pack_id:
-            self.workspace.discard(reference_pack_id)
-            if pack is not None and pack.reference_pack_id != reference_pack_id:
-                raise KnowUnavailableError("reference response identity mismatch")
+        wrong_id = pack is not None and pack.reference_pack_id != reference_pack_id
+        stale = pack is not None and pack.stale
+        digest = None if pack is None or wrong_id or stale else pack_snapshot(pack)
+        self.workspace.discard_changed(reference_pack_id, digest, through=displayed)
+        if tracker:
+            tracker.observe_source(reference_pack_id, digest, through=through, stale=stale)
+        if wrong_id:
+            raise KnowUnavailableError("reference response identity mismatch")
         return pack
 
     def advise(
@@ -165,6 +180,7 @@ class KnowledgeFacade:
         ):
             raise KnowUnavailableError("advice does not match the current request")
         if advice.reference_pack_id or not advice.abstained or advice.recommendations:
+            displayed = self.workspace.checkpoint()
             pack = self._advice_source(advice.reference_pack_id)
             for suggestion in advice.recommendations:
                 citations = _evidence_for(pack, suggestion.knowledge_unit_ids)
@@ -172,7 +188,8 @@ class KnowledgeFacade:
                     raise KnowUnavailableError("advice cites unavailable evidence")
             if advice.explanation is not None:
                 self._check_explanation(advice.advice_id, advice.explanation, pack, advice.mode)
-            self.workspace.observe_pack(pack)
+            if not self.workspace.observe_pack(pack, through=displayed):
+                raise KnowUnavailableError("superseded advice source")
         elif advice.explanation is not None and (
             advice.explanation.reference_pack_id is not None
             or advice.explanation.knowledge_used

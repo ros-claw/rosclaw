@@ -46,7 +46,9 @@ class ResearchConstraintsV2(StrictWireModel):
 
 
 class ResearchRequestV2(StrictWireModel):
-    SCHEMA_VERSION: ClassVar[str] = "rosclaw.know.research_request.v2"
+    SCHEMA_VERSION: ClassVar[Literal["rosclaw.know.research_request.v2"]] = (
+        "rosclaw.know.research_request.v2"
+    )
 
     schema_version: Literal["rosclaw.know.research_request.v2"] = SCHEMA_VERSION
     request_id: str = Field(min_length=1, max_length=200)
@@ -71,7 +73,9 @@ class ResearchRequestV2(StrictWireModel):
 
 
 class EvidenceRefV2(StrictWireModel):
-    SCHEMA_VERSION: ClassVar[str] = "rosclaw.know.evidence_ref.v2"
+    SCHEMA_VERSION: ClassVar[Literal["rosclaw.know.evidence_ref.v2"]] = (
+        "rosclaw.know.evidence_ref.v2"
+    )
 
     schema_version: Literal["rosclaw.know.evidence_ref.v2"] = SCHEMA_VERSION
     evidence_id: str = Field(min_length=1, max_length=240)
@@ -133,7 +137,9 @@ class ReferenceComparisonV2(StrictWireModel):
 
 
 class ReferencePackV2(StrictWireModel):
-    SCHEMA_VERSION: ClassVar[str] = "rosclaw.know.reference_pack.v2"
+    SCHEMA_VERSION: ClassVar[Literal["rosclaw.know.reference_pack.v2"]] = (
+        "rosclaw.know.reference_pack.v2"
+    )
 
     schema_version: Literal["rosclaw.know.reference_pack.v2"] = SCHEMA_VERSION
     reference_pack_id: str = Field(min_length=1)
@@ -179,9 +185,7 @@ class AdviceRecommendationV2(StrictWireModel):
 class AdviceCandidateDecisionV1(StrictWireModel):
     knowledge_unit_ids: list[str] = Field(min_length=1)
     title: str = Field(min_length=1)
-    compatibility: Literal[
-        "compatible", "partially_compatible", "incompatible", "unknown"
-    ]
+    compatibility: Literal["compatible", "partially_compatible", "incompatible", "unknown"]
     accepted: bool
     reasons: list[str] = Field(min_length=1)
     evidence_ids: list[str] = Field(min_length=1)
@@ -190,7 +194,7 @@ class AdviceCandidateDecisionV1(StrictWireModel):
 class HowExplanationV1(StrictWireModel):
     """Public decision evidence; deliberately excludes private reasoning."""
 
-    SCHEMA_VERSION: ClassVar[str] = "rosclaw.how.explanation.v1"
+    SCHEMA_VERSION: ClassVar[Literal["rosclaw.how.explanation.v1"]] = "rosclaw.how.explanation.v1"
 
     schema_version: Literal["rosclaw.how.explanation.v1"] = SCHEMA_VERSION
     advice_id: str = Field(min_length=1)
@@ -206,7 +210,7 @@ class HowExplanationV1(StrictWireModel):
 
 
 class HowAdviceBundleV2(StrictWireModel):
-    SCHEMA_VERSION: ClassVar[str] = "rosclaw.how.advice.v2"
+    SCHEMA_VERSION: ClassVar[Literal["rosclaw.how.advice.v2"]] = "rosclaw.how.advice.v2"
 
     schema_version: Literal["rosclaw.how.advice.v2"] = SCHEMA_VERSION
     advice_id: str = Field(min_length=1)
@@ -238,7 +242,9 @@ class HowAdviceBundleV2(StrictWireModel):
 
 
 class KnowledgeUsageFeedbackV1(StrictWireModel):
-    SCHEMA_VERSION: ClassVar[str] = "rosclaw.knowledge_usage_feedback.v1"
+    SCHEMA_VERSION: ClassVar[Literal["rosclaw.knowledge_usage_feedback.v1"]] = (
+        "rosclaw.knowledge_usage_feedback.v1"
+    )
 
     schema_version: Literal["rosclaw.knowledge_usage_feedback.v1"] = SCHEMA_VERSION
     feedback_id: str = Field(min_length=1)
@@ -316,7 +322,9 @@ class HowContextV2(StrictWireModel):
 
 
 class HowAdviceRequestV2(StrictWireModel):
-    SCHEMA_VERSION: ClassVar[str] = "rosclaw.how.advice_request.v2"
+    SCHEMA_VERSION: ClassVar[Literal["rosclaw.how.advice_request.v2"]] = (
+        "rosclaw.how.advice_request.v2"
+    )
 
     schema_version: Literal["rosclaw.how.advice_request.v2"] = SCHEMA_VERSION
     request_id: str

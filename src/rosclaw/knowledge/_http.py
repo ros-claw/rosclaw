@@ -10,6 +10,10 @@ from typing import Any
 
 from .feedback_adapter import FeedbackRejectedError, feedback_ack
 
+# A reference conflict requires a fresh presentation. Retrying the original
+# use is reserved for ambiguous delivery or temporary service failures.
+REFERENCE_REJECTED = frozenset({401, 403, 404, 409, 410})
+
 
 class ServiceUnavailableError(RuntimeError):
     def __init__(self, message: str, *, status: int | None = None) -> None:
@@ -61,7 +65,7 @@ class ServiceClient:
         try:
             raw = self._request("POST", path, payload)
         except ServiceUnavailableError as exc:
-            if exc.status in (401, 403, 404, 410):
+            if exc.status in REFERENCE_REJECTED:
                 raise FeedbackRejectedError("feedback permission or source unavailable") from exc
             raise
         ack = json.loads(raw)

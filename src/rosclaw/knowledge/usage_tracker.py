@@ -87,6 +87,7 @@ class _Usage:
     pack: str
     units: frozenset[str]
     expires: float
+    sequence: int
     dependencies: tuple[tuple[str, str], ...]
     advice: dict[str, str] = field(default_factory=dict)
     episode: str = ""
@@ -130,6 +131,7 @@ class KnowledgeUsageTracker:
         self._pid = os.getpid()
         self._lock = threading.RLock()
         self._open: dict[str, _Usage] = {}
+        self._sequence = 0
         self.stats: Counter[str] = Counter()
 
     def subscribe(self) -> None:
@@ -213,8 +215,14 @@ class KnowledgeUsageTracker:
             eligible = bool(dependencies) and all(map(_valid, (scope, attempt, role)))
             if not eligible:
                 ref = UsageRef(ref.key, "", "", "", ref.snapshot)
+            self._sequence += 1
             use = _Usage(
-                ref, pack.reference_pack_id, units, time.monotonic() + self._ttl, dependencies
+                ref,
+                pack.reference_pack_id,
+                units,
+                time.monotonic() + self._ttl,
+                self._sequence,
+                dependencies,
             )
             for unit in sorted(units):
                 self._record(use, unit, "presented")
@@ -236,14 +244,41 @@ class KnowledgeUsageTracker:
             self.stats["cancelled"] += 1
             return True
 
+    def checkpoint(self) -> int:
+        """Only uses already open at the start of a read can be revoked by it."""
+        with self._lock:
+            return self._sequence
+
+    def observe_source(self, key: str, current: str | None, *, through: int, stale: bool) -> None:
+        """Apply an authoritative source read to all earlier dependent uses."""
+        reason = "dependency_changed"
+        if current is None:
+            reason = "dependency_stale" if stale else "dependency_missing"
+        with self._lock:
+            self._expire()
+            affected = [
+                use.ref
+                for use in self._open.values()
+                if use.sequence <= through
+                and any(k == key and version != current for k, version in use.dependencies)
+            ]
+            for ref in affected:
+                del self._open[ref.key]
+            self.stats["invalidated"] += len(affected)
+        # Diagnostic callbacks may perform I/O or re-enter the tracker.
+        for ref in affected:
+            self._report(ref, key, reason)
+
     def _current(self, ref: UsageRef) -> bool:
         with self._lock:
             use = self._get(ref)
-            if not use:
+            if not use or self._facade.usage_tracker is not self:
                 return False
         for key, version in use.dependencies:
             try:
                 pack = self._facade.get_reference_pack(key)
+                # A custom reader may not notify the tracker. Always check
+                # the returned evidence against this use's frozen dependency.
                 if pack is None:
                     reason = "dependency_missing"
                 elif pack.stale:
@@ -251,18 +286,21 @@ class KnowledgeUsageTracker:
                 elif pack_snapshot(pack) != version:
                     reason = "dependency_changed"
                 else:
-                    continue
+                    reason = ""
             except Exception:
                 reason = "read_failed"
-            self._issue(ref, key, reason)
-            return False
+            with self._lock:
+                if self._facade.usage_tracker is not self or self._open.get(ref.key) is not use:
+                    return False
+                if reason and reason != "read_failed":
+                    del self._open[ref.key]
+                    self.stats["invalidated"] += 1
+            if reason:
+                self._report(ref, key, reason)
+                return False
         return True
 
-    def _issue(self, ref: UsageRef, key: str, reason: str) -> None:
-        if reason != "read_failed":
-            if not self.cancel(ref):
-                return
-            self.stats["invalidated"] += 1
+    def _report(self, ref: UsageRef, key: str, reason: str) -> None:
         self.stats[reason] += 1
         if self._dependency_issue:
             try:
@@ -404,7 +442,9 @@ class KnowledgeUsageTracker:
             try:
                 created = self._facade._submit_feedback(feedback.model_copy(deep=True))
             except FeedbackRejectedError:
-                self._issue(use.ref, use.pack, "feedback_rejected")
+                if self.cancel(use.ref):
+                    self.stats["invalidated"] += 1
+                    self._report(use.ref, use.pack, "feedback_rejected")
                 return False
             except Exception:
                 # Preserve this payload and the entire unsent suffix. A later
