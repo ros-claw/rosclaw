@@ -539,6 +539,14 @@ class MemoryInterface(LifecycleMixin):
         keywords = set(tokens)
         return top(len(keywords.intersection(self._tokenize(label))) for label in labels)
 
+    def _history(self, outcome: str | None, limit: int) -> list[dict]:
+        if isinstance(self._client, SeekDBSQLStore):
+            return self._client.unlinked_experiences(self._robot_id, outcome, limit)
+        filters = {"robot_id": self._robot_id}
+        if outcome:
+            filters["outcome"] = outcome
+        return self._client.query("experience_graph", filters=filters, order_by="-timestamp", limit=limit)
+
     def find_similar_experiences(
         self,
         instruction: str,
@@ -565,16 +573,10 @@ class MemoryInterface(LifecycleMixin):
         ):
             return []
 
-        filters = {"robot_id": self._robot_id}
-        if outcome_filter:
-            filters["outcome"] = outcome_filter
         results: list[dict] = []
         for window in (200, 600):
             # One extra row determines whether expanding can find anything new.
-            rows = self._client.query(
-                "experience_graph", filters=filters, order_by="-timestamp",
-                limit=201 if window == 200 else window,
-            )
+            rows = self._history(outcome_filter, 201 if window == 200 else window)
             if not rows:
                 return []
             results = self._rank_history(instruction, query_tokens, rows[:window], window, limit)
@@ -627,14 +629,7 @@ class MemoryInterface(LifecycleMixin):
         if self._retrieval_facade is not None and (response is None or not response.allows_history_lookup):
             return None
 
-        filters = {"robot_id": self._robot_id, "outcome": "failure"}
-
-        all_failures = self._client.query(
-            "experience_graph",
-            filters=filters,
-            order_by="-timestamp",
-            limit=100,
-        )
+        all_failures = self._history("failure", 100)
 
         if not all_failures:
             return None

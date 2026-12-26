@@ -762,7 +762,10 @@ SeekDB connection cannot create a local business database. The SDK's
 Remove old SQLite settings and set `ROSCLAW_SEEKDB_URL`. The migration
 above reads a snapshot of `experience_graph` into `memory_items`. Repeated
 experiences can share a memory. Each source ID remains traceable through
-its evidence. Rerun the same snapshot to repair missing references from an
+its evidence. SQL history searches exclude events linked to a memory for
+the same robot, including a superseded memory. This keeps the raw event
+available for audit without returning it as a separate recovery suggestion.
+Rerun the same snapshot to repair missing references from an
 earlier import. Check `skipped` and retain the archive for other tables
 and individual event times. SQLite URLs, fixture flags and
 `--backend sqlite` cannot reactivate the retired backend.

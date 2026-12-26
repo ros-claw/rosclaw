@@ -1419,3 +1419,46 @@ def test_practice_commit_reply_loss_against_sql(store, tmp_path, monkeypatch):
         retry = ingestor.ingest_practice(pid)
         assert retry.success and retry.committed and retry.replayed
         assert rows == store.query("episodes")
+
+
+def test_source_only_miss_cannot_replay_migrated_history(store):
+    """An inactive migration can leave a perfectly readable raw event."""
+    from rosclaw.memory.interface import MemoryInterface
+    from rosclaw.memory.repository import MemoryRepository
+
+    memory = MemoryInterface("r1", seekdb_client=store)
+    memory.initialize()
+    try:
+        for key in ("migrated", "duplicate"):
+            memory.store_experience(
+                key, "failure", "gripper drift", outcome="failure",
+                error_details="gripper drift", metadata={"recovery_hint": "retired"},
+            )
+        repo = MemoryRepository(store)
+        assert repo.migrate_experience_graph()["migrated"] == 1
+        [item] = repo.query()
+        assert set(item.evidence_refs) == {"migrated", "duplicate"}
+        assert repo.mark_status(item.memory_id, "superseded")
+        assert not repo.query()
+        # Exact source identities matter even with case-insensitive SQL defaults.
+        store.insert("memory_evidence", {
+            "id": "alias", "memory_id": item.memory_id,
+            "source_event_id": "RAW", "evidence_type": "practice_event",
+        })
+        memory.store_experience(
+            "raw", "failure", "gripper drift", outcome="failure",
+            error_details="gripper drift", metadata={"recovery_hint": "original"},
+        )
+        # Skip the newer, linked events before applying the size-one window.
+        assert store.update("experience_graph", "raw", {"timestamp": 1})
+        assert [row["id"] for row in store.unlinked_experiences("r1", "failure", 1)] == ["raw"]
+        assert not store.unlinked_experiences("R1", "failure", 1)
+        assert not store.unlinked_experiences("r1", "FAILURE", 1)
+        assert [row["id"] for row in memory.search("gripper drift")] == ["raw"]
+        assert memory.find_analogy("gripper drift")["id"] == "raw"
+        assert memory.delete_experience("raw")
+        assert not memory.search("gripper drift")
+        assert memory.find_analogy("gripper drift") is None
+        assert store.count("experience_graph") == 2
+    finally:
+        memory.stop()

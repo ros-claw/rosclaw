@@ -1634,6 +1634,32 @@ class SeekDBSQLStore(StructuredStore):
             )
         return self._query_rows(lambda: self._connection, table, filters, order_by, limit)
 
+    def unlinked_experiences(
+        self, robot_id: str, outcome: str | None, limit: int,
+    ) -> list[dict]:
+        """Only uncurated events may extend a typed-memory miss.
+
+        Even a retired memory owns its source events. Apply this before
+        LIMIT so those events cannot crowd unrelated history out.
+        """
+        sql = """
+            SELECT x.* FROM experience_graph x
+            WHERE x.robot_id = BINARY %s
+            AND NOT EXISTS (
+                SELECT 1 FROM memory_evidence e
+                JOIN memory_items m ON m.id = e.memory_id AND BINARY m.id = BINARY e.memory_id
+                WHERE e.source_event_id = x.id AND BINARY e.source_event_id = BINARY x.id
+                AND BINARY m.robot_id = BINARY x.robot_id
+            )"""
+        params: list[Any] = [robot_id]
+        if outcome:
+            sql += " AND x.outcome = BINARY %s"
+            params.append(outcome)
+        sql += " ORDER BY x.timestamp DESC, x.id LIMIT %s"
+        with self._connection as connection, connection.cursor() as cursor:
+            cursor.execute(sql, [*params, max(0, limit)])
+            return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
+
     def read_episodes(
         self, body_id: str | None, skill_id: str | None, outcome: str | None, limit: int
     ) -> list[dict]:
