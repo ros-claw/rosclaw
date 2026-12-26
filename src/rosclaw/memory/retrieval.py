@@ -215,7 +215,10 @@ def score_parts(
 class QueryTerms:
     """Parse each request once, including retries and lexical fallback."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, *, recency_reference: float | None = None):
+        if recency_reference is not None and not math.isfinite(recency_reference):
+            raise ValueError("invalid recency reference")
+        self._recency_reference = recency_reference
         original = self.original = set(tokenize(text))
         self.tokens = set(expand_tokens(sorted(original)))
         self._weight_terms = len(original) > 1
@@ -343,7 +346,9 @@ class QueryTerms:
     ) -> list[tuple[float, dict[str, Any], MemoryItem]]:
         """Fuse eligible items. Preserve input order on equal domain scores."""
         weights = weights or DEFAULT_FUSION_WEIGHTS
-        now = time.time()
+        # This instant affects only the recency score. Expiry always uses
+        # the live clock in MemoryQuery.accepts and in SQL.
+        now = time.time() if self._recency_reference is None else self._recency_reference
         scored = []
         require_match = query.require_term_match and bool(query.text.strip())
         # An explicit reading must match both the signed magnitude and the unit.

@@ -82,12 +82,14 @@ class MemoryRetrievalFacade:
         provider_resolver: EmbeddingProviderResolver | None = None,
         reranker: Any | None = None,
         logical_name: str = DEFAULT_LOGICAL_NAME,
+        recency_reference: float | None = None,
     ) -> None:
         self._native_store = native_store
         self._source_store = source_store
         self._provider_resolver = provider_resolver or EmbeddingProviderResolver()
         self._reranker = reranker
         self._logical_name = logical_name
+        self._recency_reference = recency_reference
 
     @property
     def logical_name(self) -> str:
@@ -305,7 +307,7 @@ class MemoryRetrievalFacade:
         if policy.requires_failure_evidence(query.outcome):
             # SQL must check linked evidence during hydration and before returning results.
             query = replace(query, safety_filter=True)
-        terms = QueryTerms(query.text or "")
+        terms = QueryTerms(query.text or "", recency_reference=self._recency_reference)
         if not policy.cross_body_allowed and not query.body_id and terms.wanted_body:
             query = replace(query, body_id=terms.wanted_body)
         attempts: list[RetrievalAttempt] = []
@@ -500,6 +502,7 @@ def build_retrieval_facade(
     provider_resolver: EmbeddingProviderResolver | None = None,
     reranker: Any | None = None,
     logical_name: str = DEFAULT_LOGICAL_NAME,
+    recency_reference: float | None = None,
 ) -> MemoryRetrievalFacade:
     """Construct the facade.  Either store may be None; the facade degrades
     through the declared chain instead of failing at construction time."""
@@ -509,4 +512,5 @@ def build_retrieval_facade(
         provider_resolver=provider_resolver,
         reranker=reranker,
         logical_name=logical_name,
+        recency_reference=recency_reference,
     )

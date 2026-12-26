@@ -5,6 +5,13 @@ Set `ROSCLAW_BENCHMARK_REPORT` to a fresh file to retain each comparison.
 Use the same evaluator for both revisions. The run uses a disposable embedded
 database and fails if any hybrid query falls back.
 
+The report records `recency_reference`, the latest event timestamp in the
+input corpus. All queries use that instant for recency scoring, including
+the post-retirement checks. Live expiry and evidence rechecks still apply.
+Earlier reports without this field used the run date, so rerun both
+revisions before comparing scores. Equal scores can retain the order
+returned by the search backend.
+
 The 100 synthetic queries include 95 with annotated evidence and five decoys.
 Use `answerable_hit@5` for the fraction of positive queries with at least one
 labeled result in the first five. Use `decoy_empty_rate` to measure abstention.

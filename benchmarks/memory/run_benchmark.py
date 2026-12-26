@@ -302,7 +302,11 @@ def main() -> int:
     dataset = _load_jsonl(HERE / "dataset.jsonl")
     queries = _load_jsonl(HERE / "queries.jsonl")
     answers = _load_jsonl(HERE / "relevance_labels.jsonl")
+    # Compare revisions at the same age of every event. The fixture ends
+    # at its latest recorded observation, independent of the replay date.
+    reference = max(row["event_time"] for row in dataset)
     results: dict[str, object] = {
+        "recency_reference": reference,
         "dataset_size": len(dataset), "query_count": len(queries),
         "label_audit": audit_labels(dataset, queries, answers),
     }
@@ -318,7 +322,9 @@ def main() -> int:
             native.connect()
             rebuild_memory_index(source, native)
             for mode, index in (("keyword", None), ("hybrid", native)):
-                facade = build_retrieval_facade(native_store=index, source_store=source)
+                facade = build_retrieval_facade(
+                    native_store=index, source_store=source, recency_reference=reference,
+                )
                 results[f"{mode}_fault_pairs"] = _fault_pairs(
                     facade, require_hybrid=index is not None
                 )
@@ -351,7 +357,9 @@ def main() -> int:
                 if not repo.mark_status(old, "superseded"):
                     raise RuntimeError("could not retire fixture record")
             for mode, index in (("keyword", None), ("hybrid", native)):
-                facade = build_retrieval_facade(native_store=index, source_store=source)
+                facade = build_retrieval_facade(
+                    native_store=index, source_store=source, recency_reference=reference,
+                )
                 check = _revision_checks(facade, queries, labels, hybrid=index is not None)
                 if check["old_returned"] or check["current_missing"]:
                     raise RuntimeError("retired record returned or current replacement missing")

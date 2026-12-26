@@ -739,3 +739,39 @@ def test_intervention_binds_unlisted_identifiers_denials_and_signed_sensor_value
         ("D405 17.0 ℃", "hot"), ("motor current +120 毫安", "reading"), ("CH340 −17.0°C", "cold"),
     ):
         assert hits(text) == [key], text
+
+
+def test_benchmark_recency_is_independent_of_live_expiry(monkeypatch):
+    from rosclaw.memory import retrieval
+
+    source = InMemoryStructuredStore()
+    source.connect()
+    old, recent = [_failure_row(key, "rh56_left_01", "middle") for key in ("old", "recent")]
+    old.update(event_time=1.0)
+    recent.update(event_time=3_000_000.0, expires_at=8_000_000.0)
+    for row in (old, recent):
+        source.insert("memory_items", row)
+    observed = []
+    score = retrieval.score_parts
+
+    def record(*args, **kwargs):
+        observed.append(kwargs["now"])
+        return score(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval, "score_parts", record)
+    store = FakeNativeStore(
+        collections={PHYSICAL: [old, recent]}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    query = MemoryQuery(text="middle")
+    for native in (None, store):
+        common = {"native_store": native, "source_store": source, "provider_resolver": _resolver()}
+        replay = build_retrieval_facade(**common, recency_reference=3_000_000.0)
+        current = build_retrieval_facade(**common)
+        for clock in (4_000_000.0, 7_000_000.0, 8_000_000.0):
+            monkeypatch.setattr(time, "time", lambda t=clock: t)
+            expected = ["recent", "old"] if clock < 8_000_000 else ["old"]
+            for facade, scoring_time in ((replay, 3_000_000.0), (current, clock)):
+                observed.clear()
+                response = facade.retrieve(query)
+                assert [hit.memory_id for hit in response.candidates] == expected
+                assert observed == [scoring_time] * len(expected)
