@@ -173,7 +173,10 @@ feed. SeekDB reconciles duplicates using their immutable identity. The
 outbox retains the configured scope and socket binding across restarts.
 The PowerContext worker queues only exact locators from committed SQL facts.
 It checks for an existing Source before retrying a lost acknowledgement and
-records its returned position on delivery. The `powercontext_outbox` counters
+records the position only after verifying the captured Source and its projection.
+A compact creation response requires a read of the same Source at the same
+position. A conflicting response fails even if a later read would match.
+The `powercontext_outbox` counters
 include retries and dead letters alongside the SQL outbox counters. The
 resulting Source and the artifact revision are separate observations. Query
 the artifact search or Prepared Context to confirm indexing. The generator

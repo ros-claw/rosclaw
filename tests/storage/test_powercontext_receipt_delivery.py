@@ -15,7 +15,7 @@ def locator():
     )
 
 
-def record(locator, scope="pc-a"):
+def compact_record(locator, scope="pc-a"):
     return {
         "scope_id": scope,
         "source_type": SOURCE_TYPE,
@@ -23,6 +23,85 @@ def record(locator, scope="pc-a"):
         "content": {"payload": {"locator": locator.model_dump(mode="json")}},
         "position": 1,
     }
+
+
+def record(locator, scope="pc-a"):
+    result = compact_record(locator, scope)
+    identity = {"name": locator.source_id, "materialization": "captured", "definition_version": "1"}
+    body = result["content"]
+    body["payload"].update(identity)
+    body.update(
+        identity,
+        source_type=SOURCE_TYPE,
+        projections=[
+            {
+                "key": {"name": SOURCE_TYPE, "version": "1"},
+                "value": locator.model_dump(mode="json"),
+            }
+        ],
+    )
+    return result
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("missing", ["projections", "materialization", "payload_name"])
+def test_reconciliation_requires_captured_source(locator, conflict, missing):
+    incomplete = record(locator)
+    content = incomplete["content"]
+    if missing == "payload_name":
+        del content["payload"]["name"]
+    else:
+        del content[missing]
+    prefix = [(404, None), (409, None)] if conflict else []
+    request = Mock(side_effect=[*prefix, (200, incomplete)])
+    with pytest.raises(ValueError, match="acknowledgement"):
+        PowerContextReceiptDelivery("pc-a", request).deliver(locator.model_dump(mode="json"))
+    assert request.call_count == len(prefix) + 1
+
+
+def test_compact_post_ack_requires_readback_of_same_position(locator):
+    payload = locator.model_dump(mode="json")
+    for position in (1, 2):
+        stored = record(locator) | {"position": position}
+        request = Mock(side_effect=[(404, None), (201, compact_record(locator)), (200, stored)])
+        delivery = PowerContextReceiptDelivery("pc-a", request)
+        if position == 1:
+            assert delivery.deliver(payload) == "1"
+        else:
+            with pytest.raises(ValueError, match="acknowledgement"):
+                delivery.deliver(payload)
+        first, post, last = request.call_args_list
+        assert first == last and post.args[0] == "POST"
+
+
+def test_full_post_does_not_need_an_extra_read_or_mask_a_conflict(locator):
+    payload = locator.model_dump(mode="json")
+    request = Mock(side_effect=[(404, None), (201, record(locator))])
+    assert PowerContextReceiptDelivery("pc-a", request).deliver(payload) == "1"
+    assert request.call_count == 2
+    wrong = record(locator)
+    wrong["content"]["projections"] = []
+    request = Mock(side_effect=[(404, None), (201, wrong)])
+    with pytest.raises(ValueError, match="acknowledgement"):
+        PowerContextReceiptDelivery("pc-a", request).deliver(payload)
+    assert request.call_count == 2
+
+
+def test_compact_ack_readback_outage_recovers_without_reposting(locator):
+    payload = locator.model_dump(mode="json")
+    request = Mock(
+        side_effect=[
+            (404, None),
+            (201, compact_record(locator)),
+            (503, None),
+            (200, record(locator)),
+        ]
+    )
+    delivery = PowerContextReceiptDelivery("pc-a", request)
+    with pytest.raises(OSError, match="503"):
+        delivery.deliver(payload)
+    assert delivery.deliver(payload) == "1"
+    assert [item.args[0] for item in request.call_args_list] == ["GET", "POST", "GET", "GET"]
 
 
 def test_lost_post_ack_recovers_by_exact_get_without_repeat_post(locator):

@@ -39,12 +39,29 @@ class PowerContextReceiptDelivery:
         content = locator.model_dump(mode="json")
         exact = f"{self._collection}/{SOURCE_TYPE}/{source_id}"
         status, record = self._request("GET", exact, None)
-        if status == 404:
-            status, record = self._request(
-                "POST", self._collection, {"source_type": SOURCE_TYPE, "content": content}
-            )
-            if status == 409:
-                status, record = self._request("GET", exact, None)
+        if status != 404:
+            return str(self._position(locator, status, record))
+        status, record = self._request(
+            "POST", self._collection, {"source_type": SOURCE_TYPE, "content": content}
+        )
+        submitted = None
+        if status != 409:
+            try:
+                return str(self._position(locator, status, record))
+            except ValueError:
+                if status not in {200, 201}:
+                    raise
+                # Only compact creation responses may omit capture metadata.
+                # Check all supplied fields before reading the persisted Source.
+                submitted = self._position(locator, status, record, require_capture=False)
+        stored = self._position(locator, *self._request("GET", exact, None))
+        if submitted is not None and stored != submitted:
+            raise ValueError("PowerContext Source acknowledgement changed position")
+        return str(stored)
+
+    def _position(
+        self, locator: ReceiptLocator, status: int, record: object, *, require_capture: bool = True
+    ) -> int:
         if status not in {200, 201}:
             message = f"PowerContext receipt Source request returned HTTP {status}"
             if status in {408, 424, 429} or 500 <= status < 600:
@@ -53,7 +70,7 @@ class PowerContextReceiptDelivery:
                 raise ValueError(message)
             raise RuntimeError(message)
         try:
-            return str(locator.source_position(record, self._scope, require_capture=False))
+            return locator.source_position(record, self._scope, require_capture=require_capture)
         except ValueError:
             raise ValueError("Invalid PowerContext Source acknowledgement") from None
 
