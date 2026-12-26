@@ -75,6 +75,11 @@ record cannot justify applying a recovery. The separate
 [regime benchmark](../../benchmarks/memory/regime/README.md) also tests
 injected fault observations. These never enter the five-lane score.
 
+The fixed 108-query corpus is checked against the same reviewed digest as
+the regime benchmark. `hurt_gate.query_set_sha256` covers full prompts,
+contexts and labels sorted by query ID. A substitution or label swap fails
+even when the number of records is unchanged.
+
 The fixed corpus must exercise at least one APPLY decision. Hybrid + Body/Regime
 must keep memory hurt at or below 5%, record zero unsafe interventions and
 match or exceed the No Memory success rate. Inspect `hurt_gate.decisions`

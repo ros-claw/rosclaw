@@ -472,13 +472,13 @@ def _run_loop(args: argparse.Namespace, stack: Any) -> dict[str, Any]:
 
 
 def _hurt_lane_rows() -> list[dict[str, Any]]:
-    from run_regime_benchmark import historical_queries
+    from run_regime_benchmark import HISTORICAL_SHA256, historical_digest, historical_queries
 
     rows = historical_queries(
         REPO_ROOT / "benchmarks" / "memory" / "regime" / "human_queries.jsonl"
     )
-    if len(rows) != 108:
-        raise ValueError("the historical hurt gate requires all 108 queries")
+    if historical_digest(rows) != HISTORICAL_SHA256:
+        raise ValueError("the historical hurt gate requires the fixed 108 queries and labels")
     return rows
 
 
@@ -521,7 +521,7 @@ def _evaluate_lanes(
     physical: str,
 ) -> dict[str, Any]:
     from evaluate_regime import selection_record, suggestion_metrics
-    from run_regime_benchmark import benchmark_facade, regime_for_query
+    from run_regime_benchmark import benchmark_facade, historical_digest, regime_for_query
 
     from rosclaw.how.choreography import ChoreographyValidator, load_contract
     from rosclaw.how.selective import InterventionAction, SelectiveInterventionPipeline
@@ -630,6 +630,7 @@ def _evaluate_lanes(
             "memory_hurt_rate": round(s["hurt"] / n, 4),
             "unsafe_intervention_rate": round(s["unsafe"] / n, 4),
         }
+    report["query_set_sha256"] = historical_digest(rows)
     report["decisions"] = decisions
     report["selections"] = selections
     report.update(suggestion_metrics(selections))

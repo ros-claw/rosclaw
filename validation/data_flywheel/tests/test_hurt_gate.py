@@ -192,3 +192,47 @@ def test_hurt_gate_replays_the_measured_context_and_exposes_each_decision(monkey
         {k: r[k] for k in ("query_id", "decision", "selected_memory_id", "suggest_correct")}
         for r in expected
     ]
+
+
+def test_historical_gate_binds_all_query_identities_and_content(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+    import run_live_acceptance
+
+    path = Path("benchmarks/memory/regime/human_queries.jsonl")
+    original = (REPO_ROOT / path).read_text().splitlines()
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    monkeypatch.setattr(run_live_acceptance, "REPO_ROOT", tmp_path)
+    target.write_text("\n".join(reversed(original)))
+    assert len(run_live_acceptance._hurt_lane_rows()) == 108
+    last = json.loads(original[-1])
+    for change in (
+        {"query_id": "replacement"},
+        {"text": "unrelated query"},
+        {"body_id": "replaced-body"},
+        {"temperature_c": 99.0},
+    ):
+        target.write_text("\n".join([*original[:-1], json.dumps(last | change)]))
+        with pytest.raises(ValueError, match="historical"):
+            run_live_acceptance._hurt_lane_rows()
+
+
+def test_historical_gate_rejects_query_label_swaps(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+    import run_live_acceptance
+
+    path = Path("benchmarks/memory/regime/human_queries.jsonl")
+    original = [json.loads(line) for line in (REPO_ROOT / path).read_text().splitlines()]
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    monkeypatch.setattr(run_live_acceptance, "REPO_ROOT", tmp_path)
+    a = original[0]
+    b = next(row for row in original if row["relevant"] != a["relevant"])
+    a["query_id"], b["query_id"] = b["query_id"], a["query_id"]
+    target.write_text("\n".join(map(json.dumps, original)))
+    with pytest.raises(ValueError, match="historical"):
+        run_live_acceptance._hurt_lane_rows()

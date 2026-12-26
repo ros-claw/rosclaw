@@ -7,6 +7,7 @@ in a separate paired arm. Never infer a failure type from a relevance label.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import time
@@ -38,8 +39,39 @@ from rosclaw.memory.regime import (
 )
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
 from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
+from rosclaw.utils.files import parse_json_object
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+# Independently frozen from 275e68c0. Changes to the historical prompts or
+# their labels require a new reviewed baseline, never a fresh hash at runtime.
+HISTORICAL_SHA256 = "dc51d88b88b94d4c828f6c1efa25468a5299bc949b32792cdca0d104ba0fe86b"
+
+
+def _digest(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def historical_digest(rows: list[dict[str, Any]]) -> str:
+    """Bind every field, independent of JSON formatting and query order."""
+    return _digest(sorted(rows, key=lambda row: row["query_id"]))
+
+
+def _identity(rows: list[dict[str, Any]], results: list[dict[str, Any]], k: int) -> dict[str, Any]:
+    digest = historical_digest(rows)
+    expected = {row["query_id"]: _digest([row, k, None]) for row in rows}
+    actual = {r["query_id"]: r.get("input_sha256") for r in results}
+    return {
+        "sha256": digest,
+        "fixed_corpus": digest == HISTORICAL_SHA256,
+        "results_match": (
+            len(rows) == len(expected) == len(results)
+            and expected == actual
+            and all(r["observed_fault"] is None for r in results)
+        ),
+    }
 
 
 def regime_for_query(row: dict[str, Any]):
@@ -168,6 +200,7 @@ def run_queries(
 
         records.append(
             {
+                "input_sha256": _digest([row, k, observed_fault]),
                 **ev.selection_record(row, decision.action.value, decision.selected_memory_id),
                 "regime": row["regime"],
                 "session": row.get("session"),
@@ -206,7 +239,9 @@ def run_queries(
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows = [
-        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+        parse_json_object(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
     ]
     if not rows:
         raise ValueError(f"empty query file: {path}")
@@ -290,6 +325,7 @@ def main() -> int:
         parser.error(str(exc))
 
     historical_results = run_queries(historical, k=args.k)
+    identity = _identity(historical, historical_results, args.k)
     dev = [r for r in historical_results if r["session"] not in TEST_SESSIONS]
     test = [r for r in historical_results if r["session"] in TEST_SESSIONS]
     groups = {
@@ -302,6 +338,7 @@ def main() -> int:
     }
     summary = {
         "benchmark": "regime_applicability_v2",
+        "historical_identity": identity,
         "stack": {
             "store": "in_memory_double",
             "provider": BENCH_PROFILE.profile_id,
@@ -318,6 +355,13 @@ def main() -> int:
             "transfer_sessions": sorted({q["session"] for q in probes}),
         },
     }
+    overall = summary["all"]
+    summary["historical_gate_passed"] = bool(
+        identity["fixed_corpus"]
+        and identity["results_match"]
+        and overall.get("original_gate_passed")
+        and not overall["suggest_misses"]
+    )
     out_dir = args.out or Path(f"/tmp/regime_bench_{int(time.time())}")
     out_dir.mkdir(parents=True, exist_ok=True)
     for key, rows in groups.items():
@@ -327,11 +371,7 @@ def main() -> int:
     report = json.dumps(summary, indent=2, ensure_ascii=False)
     (out_dir / "metrics.json").write_text(report, encoding="utf-8")
     print(report)
-    overall = summary["all"]
-    return int(
-        args.require_gate
-        and not (overall["original_gate_passed"] and not overall["suggest_misses"])
-    )
+    return int(args.require_gate and not summary["historical_gate_passed"])
 
 
 if __name__ == "__main__":

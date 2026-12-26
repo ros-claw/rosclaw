@@ -254,6 +254,9 @@ def test_runner_reads_supplied_lanes_and_rejects_incomplete_input(tmp_path, monk
     assert runner.main() == 0
     summary = json.loads((out / "metrics.json").read_text())
     assert summary["all"]["queries"] == 2
+    assert summary["historical_identity"]["results_match"]
+    assert not summary["historical_identity"]["fixed_corpus"]
+    assert not summary["historical_gate_passed"]
     monkeypatch.setattr(sys, "argv", [*args, "--require-gate"])
     assert runner.main() == 1
     assert summary["session_split"]["shared_with_corpus"] == []
@@ -332,3 +335,75 @@ def test_source_gesture_survives_projection_without_becoming_an_observed_gesture
         assert decision["decision"] == "ABSTAIN"
     conflict = {**cases[0], "text": "左手 rock 中指不到位"}
     assert run_queries([conflict])[0]["selected_memory_id"] is None
+
+
+@pytest.mark.parametrize("alteration", ["drop", "repeat", "foreign", "fault"])
+def test_require_gate_rejects_incomplete_or_wrong_lane(tmp_path, monkeypatch, alteration):
+    import run_regime_benchmark as runner
+
+    original = runner.run_queries
+
+    def changed(rows, **opts):
+        if rows[0]["query_id"] != queries()[0]["query_id"] or opts.get("observed_fault"):
+            return original(rows, **opts)
+        if alteration == "fault":
+            records = original(rows, observed_fault="joint_not_reached")
+        else:
+            records = original(rows, **opts)
+            failed = [i for i, row in enumerate(records) if not row["abstention_correct"]]
+            # Keep the mutation meaningful if future decisions fix every miss.
+            if not failed:
+                failed = [next(i for i, row in enumerate(records) if row["decision"] == "ABSTAIN")]
+            if alteration == "drop":
+                records = [r for i, r in enumerate(records) if i not in failed]
+            else:
+                correct = next(
+                    r
+                    for i, r in enumerate(records)
+                    if i not in failed and r["decision"] == "ABSTAIN" and r["abstention_correct"]
+                )
+                for i in failed:
+                    records[i] = (
+                        correct if alteration == "repeat" else dict(correct, query_id=f"other_{i}")
+                    )
+        assert aggregate(records)["original_gate_passed"]
+        return records
+
+    monkeypatch.setattr(runner, "run_queries", changed)
+    monkeypatch.setattr(sys, "argv", ["bench", "--require-gate", "--out", str(tmp_path)])
+    assert runner.main() == 1
+    report = json.loads((tmp_path / "metrics.json").read_text())
+    assert not report["historical_identity"]["results_match"]
+
+
+def test_query_file_rejects_duplicate_keys_and_nonfinite_values(tmp_path):
+    import run_regime_benchmark as runner
+
+    human = tmp_path / "human"
+    row = json.dumps(_all_queries()[-1])
+    for prefix in ('"text": "first",', '"nested": {"extra": NaN},', '"unused": 1e9999,'):
+        human.write_text("{" + prefix + row[1:])
+        with pytest.raises(ValueError):
+            runner.historical_queries(human)
+
+
+def test_fixed_identity_checks_prompt_lane_and_k_independent_of_order():
+    import run_regime_benchmark as runner
+
+    rows = _all_queries()
+    results = run_queries(rows)
+    assert runner._identity(rows[::-1], results, 5) == {
+        "sha256": runner.HISTORICAL_SHA256,
+        "fixed_corpus": True,
+        "results_match": True,
+    }
+    assert not runner._identity(rows, results, 6)["results_match"]
+    assert not runner._identity(rows, [], 5)["results_match"]
+    changed = [*rows[:-1], dict(rows[-1], text="changed prompt")]
+    assert not runner._identity(changed, results, 5)["fixed_corpus"]
+    assert not runner._identity(changed, results, 5)["results_match"]
+    results[-1]["query_id"], results[0]["query_id"] = (
+        results[0]["query_id"],
+        results[-1]["query_id"],
+    )
+    assert not runner._identity(rows, results, 5)["results_match"]
