@@ -476,43 +476,40 @@ class TestRuntimeIntegrationAPIs:
         """Acceptance: the task example runs without crashing."""
         from rosclaw.core.runtime import Runtime, RuntimeConfig
 
-        config = RuntimeConfig(
-            enable_provider=True,
-            enable_memory=True,
-            enable_how=True,
-            enable_firewall=True,
-            robot_model_path=None,
+        runtime = Runtime(
+            RuntimeConfig(
+                robot_id="ur5e",
+                seekdb_backend="memory",
+                enable_provider=True,
+                enable_memory=True,
+                enable_how=True,
+                enable_firewall=True,
+            )
         )
-        runtime = Runtime(config)
-        runtime._do_initialize()
+        runtime.initialize()
+        try:
+            result = runtime.capability_invoke("vlm.object_grounding", {"query": "red_cup"})
+            assert result["status"] == "ok"
+            plan = runtime.plan_action("pick red cup", result)
+            assert plan["status"] == "ok"
 
-        # Step 1: VLM object grounding
-        result = runtime.capability_invoke("vlm.object_grounding", {"query": "red_cup"})
-        assert "status" in result
+            # A planner response wraps the action. Never validate or run
+            # the wrapper itself as if it were a zero-length motion.
+            rejected = runtime.sandbox_check(plan)
+            assert rejected["decision"] == "BLOCK" and "Empty trajectory" in rejected["reason"]
+            action = plan["action"]
+            assert action["trajectory"]
+            assert runtime.sandbox_check(action)["decision"] == "ALLOW"
+            assert runtime.execute(action)["status"] == "ok"
 
-        # Step 2: Plan action
-        action = runtime.plan_action("pick red cup", result)
-        assert "status" in action
-
-        # Step 3: Sandbox check
-        check = runtime.sandbox_check(action)
-        assert "decision" in check
-        assert check["decision"] in ("ALLOW", "BLOCK")
-
-        # Step 4a: Execute if allowed
-        if check["decision"] == "ALLOW":
-            exec_result = runtime.execute(action)
-            assert "status" in exec_result
-        # Step 4b: Recovery hint if blocked
-        else:
-            import asyncio
-
-            from rosclaw.how.recovery import RecoveryEngine
-
-            re = RecoveryEngine(runtime._how)
-            asyncio.run(runtime._how.seed_defaults())
-            hint = asyncio.run(re.generate_recovery_hint(check["reason"]))
-            assert hint is not None or check["reason"]
+            blocked = runtime.sandbox_check({"trajectory": [[100.0] * 6]})
+            assert blocked["decision"] == "BLOCK" and blocked["violations"]
+            assert runtime.how is not None
+            assert runtime.how.seed_defaults() > 0
+            hint = runtime.how.generate_recovery_hint(blocked["reason"])
+            assert hint and hint["hint"]
+        finally:
+            runtime.stop()
 
 
 class TestHowEndToEndRecovery:

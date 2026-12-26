@@ -7,8 +7,10 @@ Sprint 3 of DESIGN_SPRINT3_5.
 """
 
 import logging
+import math
 from dataclasses import dataclass, field
 from enum import Enum
+from numbers import Real
 from typing import Any
 
 import numpy as np
@@ -313,6 +315,15 @@ class FirewallValidator(LifecycleMixin):
         warnings = []
         layers_checked = []
 
+        if error := self._input_error(request):
+            layer = ValidationLayer.EURDF_SOFT_LIMITS
+            return ValidationResponse(
+                request_id=request.request_id,
+                is_safe=False,
+                layers_checked=[layer],
+                violations=[ViolationDetail(layer, "critical", None, error)],
+            )
+
         layer1_violations = self._check_eurdf_limits(request)
         violations.extend(layer1_violations)
         layers_checked.append(ValidationLayer.EURDF_SOFT_LIMITS)
@@ -344,6 +355,36 @@ class FirewallValidator(LifecycleMixin):
             simulation_duration_ms=sim_ms,
         )
 
+    @staticmethod
+    def _input_error(request: ValidationRequest) -> str | None:
+        def finite(value: Any) -> bool:
+            try:
+                return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+            except OverflowError:
+                return False
+
+        width = None
+        for index, waypoint in enumerate(request.trajectory):
+            if not isinstance(waypoint, (list, tuple, np.ndarray)) or (
+                isinstance(waypoint, np.ndarray) and waypoint.ndim != 1
+            ):
+                return f"Invalid joint vector at waypoint {index}"
+            if width is None:
+                width = len(waypoint)
+            if not width or len(waypoint) != width or not all(map(finite, waypoint)):
+                return f"Invalid joint coordinates at waypoint {index}"
+        if width is None:
+            return "Empty trajectory"
+        durations = request.duration_per_waypoint
+        if not isinstance(durations, (list, tuple)):
+            return "Invalid waypoint durations"
+        if durations and (
+            len(durations) != len(request.trajectory)
+            or any(not finite(t) or t < 0 for t in durations)
+        ):
+            return "Invalid waypoint durations"
+        return None
+
     def _check_eurdf_limits(self, request: ValidationRequest) -> list[ViolationDetail]:
         """Layer 1: Check trajectory against e-URDF soft limits."""
         violations = []
@@ -370,78 +411,54 @@ class FirewallValidator(LifecycleMixin):
         return violations
 
     def _check_mujoco_collision(self, request: ValidationRequest) -> list[ViolationDetail]:
-        """Layer 2: Simulate trajectory in MuJoCo using mj_step, check for collisions.
-
-        Replaces the previous static mj_forward-based check with dynamic simulation.
-        This detects collisions that occur during motion between waypoints.
-        """
-        violations = []
-        if self._mj_data is None:
-            return violations
+        """Check the initial pose and each integrated state on a private copy."""
+        import copy
 
         import mujoco
-        import numpy as np
 
-        # Save original state for restoration
-        original_qpos = self._mj_data.qpos.copy()
-        original_qvel = self._mj_data.qvel.copy()
+        def blocked(description: str) -> list[ViolationDetail]:
+            return [ViolationDetail(ValidationLayer.MUJOCO_COLLISION, "critical", None, description)]
 
-        # Reset velocity
-        self._mj_data.qvel[:] = 0.0
+        model = self._mj_model
+        if self._mj_data is None or model is None:
+            return blocked("MuJoCo collision state unavailable")
+        # This validator uses scalar joint coordinates as velocities. Free
+        # and ball joints require a different mapping from qpos to qvel.
+        if model.nq != model.nv:
+            return blocked("Unsupported MuJoCo joint coordinate layout")
+        data = copy.copy(self._mj_data)
+        data.qvel[:] = 0.0
+        allowed = self._envelope.allowed_contacts if self._envelope else ()
 
-        dt = self._mj_model.opt.timestep
-        steps_per_waypoint = max(1, int(0.02 / dt))  # ~50Hz control
+        def contacts(where: str) -> list[ViolationDetail]:
+            # mj_step computes contact geometry before advancing qpos.
+            mujoco.mj_fwdPosition(model, data)
+            for contact in data.contact:
+                if contact.dist >= 0.001:
+                    continue
+                first = model.geom(contact.geom1).name or f"geom{contact.geom1}"
+                second = model.geom(contact.geom2).name or f"geom{contact.geom2}"
+                if first not in allowed and second not in allowed:
+                    return blocked(f"Dynamic collision: {first} <-> {second} at {where}")
+            return []
 
+        if violations := contacts("initial state"):
+            return violations
+        dt = model.opt.timestep
+        steps_per_waypoint = max(1, int(0.02 / dt))
         for wp_idx, waypoint in enumerate(request.trajectory):
-            dof = min(len(waypoint), self._mj_model.nq)
-            target_qpos = np.array(waypoint[:dof])
-            current_qpos = np.array(self._mj_data.qpos[:dof])
-            velocity = (target_qpos - current_qpos) / (steps_per_waypoint * dt)
-
+            if len(waypoint) != model.nq:
+                return blocked(f"Invalid MuJoCo joint coordinates at waypoint {wp_idx}")
+            with np.errstate(over="ignore", invalid="ignore"):
+                velocity = (np.asarray(waypoint, dtype=float) - data.qpos) / (steps_per_waypoint * dt)
+            if not np.isfinite(velocity).all():
+                return blocked(f"Invalid MuJoCo joint velocity at waypoint {wp_idx}")
             for step in range(steps_per_waypoint):
-                # Apply velocity control
-                self._mj_data.qvel[:dof] = velocity
-                mujoco.mj_step(self._mj_model, self._mj_data)
-
-                # Check contacts after each physics step
-                for i in range(self._mj_data.ncon):
-                    contact = self._mj_data.contact[i]
-                    if contact.dist < 0.001:
-                        geom1_name = (
-                            mujoco.mj_id2name(self._mj_model, 6, contact.geom1)
-                            or f"geom{contact.geom1}"
-                        )
-                        geom2_name = (
-                            mujoco.mj_id2name(self._mj_model, 6, contact.geom2)
-                            or f"geom{contact.geom2}"
-                        )
-
-                        if (
-                            geom1_name in self._envelope.allowed_contacts
-                            or geom2_name in self._envelope.allowed_contacts
-                        ):
-                            continue
-
-                        violations.append(
-                            ViolationDetail(
-                                layer=ValidationLayer.MUJOCO_COLLISION,
-                                severity="critical",
-                                joint_index=None,
-                                description=f"Dynamic collision: {geom1_name} <-> {geom2_name} "
-                                f"at waypoint {wp_idx}, step {step}",
-                            )
-                        )
-                        # Restore original state
-                        self._mj_data.qpos[:] = original_qpos
-                        self._mj_data.qvel[:] = original_qvel
-                        mujoco.mj_step(self._mj_model, self._mj_data)
-                        return violations
-
-        # Restore original state
-        self._mj_data.qpos[:] = original_qpos
-        self._mj_data.qvel[:] = original_qvel
-        mujoco.mj_step(self._mj_model, self._mj_data)
-        return violations
+                data.qvel[:] = velocity
+                mujoco.mj_step(model, data)
+                if violations := contacts(f"waypoint {wp_idx}, step {step}"):
+                    return violations
+        return []
 
     def _check_semantic_safety(
         self, request: ValidationRequest

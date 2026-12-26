@@ -418,3 +418,117 @@ def test_execute_trajectory_command():
     assert len(responses) == 1
     assert responses[0]["request_id"] == "req_exec"
     validator.stop()
+
+
+@pytest.fixture
+def sliding_validator(tmp_path):
+    pytest.importorskip("mujoco")
+    scene = tmp_path / "slider.xml"
+    # One control interval is one integration step. Only the endpoint touches.
+    scene.write_text("""
+    <mujoco>
+      <option gravity="0 0 0" timestep="0.02"/>
+      <worldbody>
+        <geom name="stop" pos=".049 0 0" type="sphere" size=".01"/>
+        <body>
+          <joint type="slide" axis="1 0 0"/>
+          <geom name="carriage" type="sphere" size=".01"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """)
+    validator = FirewallValidator(_make_test_robot(), EventBus(), mujoco_model_path=str(scene))
+    validator.initialize()
+    try:
+        assert validator._mj_data is not None
+        yield validator
+    finally:
+        validator.stop()
+
+
+def test_validator_checks_final_integrated_contact_and_allowlist(sliding_validator):
+    validator = sliding_validator
+    request = ValidationRequest("end", "slider", [[0.03]])
+    response = validator.validate(request)
+    assert not response.is_safe
+    assert response.violations[0].layer is ValidationLayer.MUJOCO_COLLISION
+    assert "carriage" in response.violations[0].description
+    validator._envelope.allowed_contacts = ["stop"]
+    assert validator.validate(request).is_safe
+
+
+@pytest.mark.parametrize("start", [0.0, 0.03])
+def test_collision_check_leaves_shared_state_unchanged(sliding_validator, start):
+    import mujoco
+
+    validator = sliding_validator
+    model, data = validator._mj_model, validator._mj_data
+    data.qpos[0] = start
+    data.qvel[0] = 0.1
+    data.time = 3.0
+    mujoco.mj_forward(model, data)
+    initial_pose = data.geom_xpos.copy()
+    for _ in range(2):
+        response = validator.validate(ValidationRequest("isolation", "slider", [[0.01]]))
+        assert response.is_safe is (start == 0.0)
+        assert data.time == 3.0
+        assert data.qpos[0] == start and data.qvel[0] == 0.1
+        assert (data.geom_xpos == initial_pose).all()
+
+
+@pytest.mark.parametrize("waypoint", [[0.01, 0.01], [float("nan")], [True], []])
+def test_collision_check_rejects_unrepresentable_commands(sliding_validator, waypoint):
+    response = sliding_validator.validate(ValidationRequest("invalid", "slider", [waypoint]))
+    assert not response.is_safe
+    assert response.violations[0].severity == "critical"
+    if len(waypoint) == 2:
+        assert response.violations[0].layer is ValidationLayer.MUJOCO_COLLISION
+    else:
+        assert response.layers_checked == [ValidationLayer.EURDF_SOFT_LIMITS]
+    assert sliding_validator._mj_data.time == 0.0
+
+
+def test_validator_rejects_invalid_coordinate_before_simulation(sliding_validator):
+    request = ValidationRequest("invalid", "slider", [[0.01], ["NaN"]], [0.0, 0.02])
+    assert not sliding_validator.validate(request).is_safe
+    assert sliding_validator._mj_data.time == 0.0
+
+
+def test_validator_rejects_nonfinite_without_physics():
+    validator = FirewallValidator(_make_test_robot(), EventBus())
+    validator.initialize()
+    try:
+        response = validator.validate(ValidationRequest("invalid", "slider", [[float("nan")]]))
+        assert not response.is_safe
+        assert response.layers_checked == [ValidationLayer.EURDF_SOFT_LIMITS]
+    finally:
+        validator.stop()
+
+
+@pytest.mark.parametrize("durations", [[0.0, 0.02, 0.01], [0.0, float("nan")], [0, -0.01]])
+def test_validator_rejects_invalid_durations_without_advancing_time(sliding_validator, durations):
+    request = ValidationRequest("bad-times", "slider", [[0.0], [0.01]], durations)
+    assert not sliding_validator.validate(request).is_safe
+    assert sliding_validator._mj_data.time == 0.0
+
+
+def test_empty_trajectory_is_not_a_validated_motion(sliding_validator):
+    assert not sliding_validator.validate(ValidationRequest("empty", "slider", [])).is_safe
+
+
+def test_scalar_velocity_collision_check_rejects_free_joints(tmp_path):
+    pytest.importorskip("mujoco")
+    scene = tmp_path / "floating.xml"
+    scene.write_text("""
+    <mujoco><worldbody><body>
+      <freejoint/><geom type="sphere" size="0.01"/>
+    </body></worldbody></mujoco>
+    """)
+    validator = FirewallValidator(_make_test_robot(), EventBus(), mujoco_model_path=str(scene))
+    validator.initialize()
+    try:
+        result = validator.validate(ValidationRequest("floating", "arm", [[0, 0, 0, 1, 0, 0, 0]]))
+        assert not result.is_safe
+        assert "coordinate layout" in result.violations[0].description
+    finally:
+        validator.stop()
