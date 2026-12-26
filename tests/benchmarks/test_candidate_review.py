@@ -336,7 +336,9 @@ def test_invalid_subject_facts_stop_before_checker(case, rows):
 
 
 @pytest.mark.parametrize("phase", ["capture", "review"])
-@pytest.mark.parametrize("event", ["identical", "unrelated", "withdraw", "replace", "restore", "evict"])
+@pytest.mark.parametrize(
+    "event", ["identical", "unrelated", "withdraw", "replace", "restore", "evict"]
+)
 def test_earlier_source_changes_during_later_read(case, monkeypatch, phase, event):
     """The provider can report a change even after that key's own read finished."""
     from rosclaw.knowledge.workspace import ActiveReferenceWorkspace
@@ -373,8 +375,11 @@ def test_earlier_source_changes_during_later_read(case, monkeypatch, phase, even
 
     monkeypatch.setattr(know, "get_reference_pack", delayed)
     if phase == "capture":
+
         def check():
-            return capture(case.facade, case.context, b"draft", lambda *_: case.old, checked_at=1, expires_at=2)
+            return capture(
+                case.facade, case.context, b"draft", lambda *_: case.old, checked_at=1, expires_at=2
+            )
 
         if expected:
             with pytest.raises(ValueError, match="source_changed"):
@@ -386,7 +391,11 @@ def test_earlier_source_changes_during_later_read(case, monkeypatch, phase, even
         result = compare(case)
         assert len(calls) == 5
         if expected:
-            assert (result.reason, result.source, result.affected) == ("source_changed", "0", ("guard", "note"))
+            assert (result.reason, result.source, result.affected) == (
+                "source_changed",
+                "0",
+                ("guard", "note"),
+            )
             assert not result.improved
         else:
             assert result.reason == "partial_repair"
@@ -427,7 +436,14 @@ def test_checker_read_window_survives_workspace_rollover_and_cleans_up(case, wit
         assert len(run().sources) == 52
     assert not case.facade.workspace._reads
     # A fresh, independent comparison may use the reissued source.
-    record = capture(case.facade, case.context, b"revision", lambda *_: {"guard": "PASS"}, checked_at=1, expires_at=5)
+    record = capture(
+        case.facade,
+        case.context,
+        b"revision",
+        lambda *_: {"guard": "PASS"},
+        checked_at=1,
+        expires_at=5,
+    )
     assert len(record.sources) == 52
     assert not case.facade.workspace._reads
 
@@ -438,4 +454,97 @@ def test_checker_exception_releases_all_temporary_dependencies(case):
 
     with pytest.raises(RuntimeError, match="test error"):
         capture(case.facade, case.context, b"draft", broken, checked_at=1, expires_at=5)
+    assert not case.facade.workspace._reads
+
+
+@pytest.mark.parametrize("phase", ["capture", "review"])
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        # These were valid in this same read window. A conflicting second
+        # observation invalidates the whole version, as for a notified change.
+        ("withdraw", "source_changed"),
+        ("revision", "source_changed"),
+        ("replace_item", "source_changed"),
+        ("stale", "source_changed"),
+        ("outage", "source_unavailable"),
+        ("same", None),
+        ("other", None),
+    ],
+)
+def test_provider_changes_earlier_pack_without_workspace_notification(
+    case, monkeypatch, phase, change, reason
+):
+    """A second process can change the provider without calling this facade."""
+    know = case.facade.manager.know
+    get = know.get_reference_pack
+    reads = []
+    changed = False
+
+    def read(key):
+        nonlocal changed
+        reads.append(key)
+        if key == "2" and reads.count("2") == (2 if phase == "capture" else 5):
+            changed = True
+            original = case.packs["0"]
+            if change == "withdraw":
+                del case.packs["0"]
+            elif change == "revision":
+                case.packs["0"] = original.model_copy(update={"token_budget": 137})
+            elif change == "replace_item":
+                original.items[0].evidence_refs[0].snapshot_id = "new-source"
+            elif change == "stale":
+                case.packs["0"] = original.model_copy(update={"stale": True})
+            elif change == "same":
+                case.packs["0"] = original.model_copy(deep=True)
+            elif change == "other":
+                case.packs["other"] = original
+        if changed and key == "0" and change == "outage":
+            raise TimeoutError
+        return get(key)
+
+    monkeypatch.setattr(know, "get_reference_pack", read)
+    if phase == "capture":
+
+        def run():
+            return capture(
+                case.facade, case.context, b"draft", lambda *_: case.old, checked_at=1, expires_at=2
+            )
+
+        if reason:
+            with pytest.raises(ValueError, match="source_changed"):
+                run()
+        else:
+            assert run().checks == tuple(sorted(case.old.items()))
+    else:
+        verdict = compare(case)
+        if reason:
+            assert verdict.reason == reason
+            assert verdict.source == "0" and verdict.affected == ("guard", "note")
+            assert not verdict.improved
+        else:
+            assert verdict.reason == "partial_repair"
+    assert changed and not case.facade.workspace._reads
+
+
+@pytest.mark.parametrize("count", [1, 3, 52])
+def test_final_provider_checks_are_bounded_and_deduplicate_references(case, monkeypatch, count):
+    keys = [str(i) for i in range(count)]
+    case.packs.update(
+        (k, make_reference_pack().model_copy(update={"reference_pack_id": k}))
+        for k in keys
+        if k not in case.packs
+    )
+    case.context = replace(case.context, required={k: tuple(keys * 2) for k in case.old})
+    reads = []
+
+    def read(key):
+        reads.append(key)
+        return case.packs[key]
+
+    monkeypatch.setattr(case.facade.manager.know, "get_reference_pack", read)
+    assert compare(case).reason == "partial_repair"
+    unique = sorted(keys)
+    final = unique + unique[-2::-1]
+    assert reads == (unique + final) * 2 + final
     assert not case.facade.workspace._reads

@@ -41,8 +41,24 @@ during a later read invalidates the comparison even if the original bytes
 return before the operation finishes. The check tracks its own digests
 until the operation ends, including when the display drops an older entry.
 Unrelated reads and repeated observations of unchanged content do not count
-as changes. The provider must still report revisions and withdrawals. A
-change that no reader sees cannot be detected by this local check.
+as changes.
+
+A separate reader can update the provider without notifying this workspace.
+After the checker runs, and again when comparing the saved records, read the
+unique required IDs in sorted order and revisit earlier IDs in reverse order.
+For three IDs the final sequence is A, B, C, B, A. The second read checks
+the same frozen digest. A replacement does not become the new baseline.
+For N distinct IDs this costs at most 2N − 1 provider reads per final check,
+plus N initial reads during each capture. Shared references count once.
+Keep the host time budget in force across the complete comparison.
+
+A missing or stale source on the first review read returns `source_missing`
+or `source_stale`. A change observed within the read window returns
+`source_changed`. Provider failures return `source_unavailable` and cannot
+support an improvement. Failed captures produce no reusable record.
+The provider must still report changes. There is no atomic snapshot across
+independent readers. A transient change between reads, or a change after
+the final read of an ID, can go unseen without a workspace notification.
 
 A regression on any previously passing check disqualifies a revision even
 when more checks pass overall. Missing, timed-out or unknown outcomes yield

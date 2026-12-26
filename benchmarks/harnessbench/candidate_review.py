@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from itertools import chain
 
 from rosclaw.contracts.common import fact_digest
 from rosclaw.knowledge.contracts import ReferencePackV2
@@ -121,6 +122,19 @@ def _recheck(facade: KnowledgeFacade, key: str, version: str | None) -> str | No
         return str(exc)
 
 
+def _check_sources(
+    facade: KnowledgeFacade, keys: list[str], versions: dict[str, str]
+) -> tuple[str, str] | None:
+    # A different client may change an earlier pack as the last read completes.
+    # Revisit every earlier key once, without rereading the pivot or retrying
+    # onto a newer version. This cannot replace a provider snapshot.
+    for key in chain(keys, reversed(keys[:-1])):
+        reason = _recheck(facade, key, versions.get(key))
+        if reason:
+            return key, reason
+    return None
+
+
 def _keys(context: Context) -> list[str]:
     return sorted({key for keys in context.required.values() for key in keys})
 
@@ -157,7 +171,8 @@ def capture(
         if not all(_key(k) and _key(v) for k, v in checks.items()):
             raise ValueError("invalid check result")
         results = tuple(sorted(checks.items()))
-        if packs.keys() != dict(sources).keys():
+        expected = dict(sources)
+        if packs.keys() != expected.keys():
             raise ValueError("source_changed")
         for key, version in sources:
             pack = packs[key]
@@ -165,9 +180,10 @@ def capture(
                 not isinstance(pack, ReferencePackV2)
                 or pack.stale
                 or pack_snapshot(pack) != version
-                or _recheck(facade, key, version) is not None
             ):
                 raise ValueError("source_changed")
+        if _check_sources(facade, keys, expected):
+            raise ValueError("source_changed")
         if context.binding() != binding:
             raise ValueError("context_changed")
     if observed.changed is not None:
@@ -219,10 +235,11 @@ def review(
     failure = None
     with facade.workspace.watch_sources(keys) as observed:
         for key in keys:
-            reason = _recheck(facade, key, old.get(key))
-            if reason or old.get(key) != new.get(key):
-                failure = (key, reason or "source_changed")
+            if old.get(key) != new.get(key):
+                failure = (key, "source_changed")
                 break
+        else:
+            failure = _check_sources(facade, keys, old)
         if not current():
             return Review("outside_window")
         if context.binding() != binding:
