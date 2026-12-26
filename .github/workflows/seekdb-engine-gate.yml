@@ -17,6 +17,8 @@ on:
     paths:
       - "scripts/seekdb/**"
       - "src/rosclaw/storage/**"
+      - "src/rosclaw/embedding/**"
+      - "tests/embedding/test_minilm_padding.py"
       - "src/rosclaw/memory/seekdb_client.py"
       - "tests/integration/seekdb/**"
       - "tests/storage/**"
@@ -106,14 +108,15 @@ jobs:
         run: |
           python -m pytest -q -o addopts="" \
             tests/storage/test_seekdb_native.py::test_server_mode_native_retrieval \
+            tests/embedding/test_minilm_padding.py::test_minilm_cpu_padding_equivalence \
             tests/how/test_rule_efficacy.py::test_record_outcome_atomic_mysql \
             --junitxml="$RUNNER_TEMP/native-server.xml"
           python - <<'PY'
           import os, xml.etree.ElementTree as ET
           cases = ET.parse(os.environ["RUNNER_TEMP"] + "/native-server.xml").findall(".//testcase")
-          expected = {"test_server_mode_native_retrieval", "test_record_outcome_atomic_mysql"}
+          expected = {"test_server_mode_native_retrieval", "test_record_outcome_atomic_mysql", "test_minilm_cpu_padding_equivalence"}
           if {case.get("name") for case in cases} != expected or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("Both server checks must run")
+              raise SystemExit("All server and embedding checks must run")
           PY
 
       - name: W2R smoke + small benchmark on the real server

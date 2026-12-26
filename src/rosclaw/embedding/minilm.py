@@ -11,6 +11,29 @@ from .errors import EmbeddingUnavailableError, ModelRevisionChangedError
 from .profile import MINILM_384
 
 
+class _TrimmedSession:
+    """Skip fully masked suffixes in the pinned MiniLM graph, preserving SDK pooling."""
+
+    def __init__(self, session: Any) -> None:
+        self.session = session
+
+    def run(self, outputs: Any, inputs: dict[str, Any]) -> Any:
+        import numpy as np
+
+        # The SDK pads each example to 256 before batching. Keep every position
+        # used by any example, including interior gaps or left padding.
+        mask = inputs["attention_mask"]
+        occupied = np.flatnonzero(mask.any(axis=0))
+        if not len(occupied) or occupied[-1] == mask.shape[1] - 1:
+            return self.session.run(outputs, inputs)
+        width = int(occupied[-1]) + 1
+        cropped = {k: np.ascontiguousarray(v[:, :width]) for k, v in inputs.items()}
+        (hidden,) = self.session.run(outputs, cropped)
+        # pyseekdb uses the original mask for mean pooling and expects the
+        # original shape. Its reduction order stays unchanged.
+        return [np.pad(hidden, ((0, 0), (0, mask.shape[1] - width), (0, 0)))]
+
+
 class MiniLMProvider:
     profile = MINILM_384
 
@@ -30,6 +53,10 @@ class MiniLMProvider:
         from pyseekdb.utils.embedding_functions import OnnxEmbeddingFunction
 
         class OfflineModel(OnnxEmbeddingFunction):
+            @cached_property
+            def model(self) -> Any:
+                return _TrimmedSession(super().model)
+
             def _download_model_if_not_exists(self) -> None:
                 # The SDK checks again on every call, even after model initialization.
                 # Missing files must never trigger downloads during a read or write.
