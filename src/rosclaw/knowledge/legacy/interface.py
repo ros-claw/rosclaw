@@ -561,32 +561,31 @@ class KnowledgeInterface(LifecycleMixin):
         """
         if self.memory_interface is None:
             return None
-        # PR-MEM-5: canonical ACTIVE index via the shared facade
-        # (purpose=KNOW_REASONING — cross-body forbidden by default).
+        from rosclaw.memory.models import recovery_hint_text
+        from rosclaw.memory.retrieval import MemoryQuery, QueryTerms
+        from rosclaw.memory.runtime_retrieval import RetrievalPurpose
+
+        terms = QueryTerms(error_signature)
         facade = getattr(self.memory_interface, "retrieval_facade", None)
         if facade is not None:
+            query = MemoryQuery(
+                text=error_signature, robot_id=self.robot_id, outcome="failure",
+                safety_filter=True, limit=3,
+            )
             try:
-                from rosclaw.memory.retrieval import MemoryQuery
-                from rosclaw.memory.runtime_retrieval import RetrievalPurpose
-
-                response = facade.retrieve(
-                    MemoryQuery(
-                        text=error_signature,
-                        robot_id=self.robot_id,
-                        outcome="failure",
-                        limit=3,
-                    ),
-                    purpose=RetrievalPurpose.KNOW_REASONING,
-                )
+                response = facade.retrieve(query, purpose=RetrievalPurpose.KNOW_REASONING)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("facade symptom match failed: %s", type(exc).__name__)
                 return None
             if response is not None:
                 for candidate in response.candidates:
                     item = candidate.item
-                    if item is None:
+                    if (
+                        item is None or candidate.memory_id != item.memory_id
+                        or not query.accepts(item) or not terms.supports_intervention(item)
+                    ):
                         continue
-                    fix = item.metadata.get("recovery_hint", "")
+                    fix = recovery_hint_text(item.metadata.get("recovery_hint"))
                     return {
                         "pattern_id": f"active_{candidate.memory_id}",
                         "symptom": item.title or item.document,
@@ -622,7 +621,9 @@ class KnowledgeInterface(LifecycleMixin):
             record_id = result.get("id", "")
             symptom = result.get("error_details") or result.get("instruction", "")
             metadata = result.get("metadata", {}) or {}
-            fix = metadata.get("recovery_hint", "")
+            if not terms.supports_failure_text(symptom):
+                continue
+            fix = recovery_hint_text(metadata.get("recovery_hint"))
             anti_pattern = metadata.get("anti_pattern", "")
             tags = result.get("tags", [])
             return {

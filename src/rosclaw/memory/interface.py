@@ -19,7 +19,7 @@ import uuid
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.core.event_bus import Event, EventBus
 from rosclaw.core.lifecycle import LifecycleMixin
@@ -31,6 +31,7 @@ from rosclaw.memory.embodied_protocols import (
     Vec3Like,
     WorldObjectLike,
 )
+from rosclaw.memory.models import recovery_hint_text
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore, StructuredStore
 from rosclaw.memory.types import ArtifactRef, FailureMemory, PraxisEvent
 
@@ -42,28 +43,6 @@ SeekDBClient = StructuredStore
 InMemoryKnowledgeStore = InMemoryStructuredStore
 
 logger = logging.getLogger("rosclaw.memory.interface")
-
-_MAX_RECOVERY_HINT_CHARS: Final[int] = 4096
-
-
-def _recovery_hint_text(value: Any) -> str:
-    """Extract bounded recovery text without stringifying nested metadata."""
-    candidate = value
-    for _ in range(3):
-        if not isinstance(candidate, dict):
-            break
-        candidate = next(
-            (
-                candidate[key]
-                for key in ("hint", "action", "recovery_hint")
-                if candidate.get(key) not in (None, "")
-            ),
-            "",
-        )
-    if not isinstance(candidate, str):
-        return ""
-    return candidate[:_MAX_RECOVERY_HINT_CHARS]
-
 
 # Most requests use SeekDB directly. Import historical rankers only on a miss.
 _HAS_BM25 = find_spec("rank_bm25") is not None
@@ -601,6 +580,12 @@ class MemoryInterface(LifecycleMixin):
         # cross-body retry is forbidden on this path).  Only a candidate
         # carrying a recovery hint can serve. Never retry a refusal as
         # an unrestricted keyword search.
+        from rosclaw.memory.retrieval import MemoryQuery, QueryTerms
+
+        if limit <= 0 or not error_log.strip():
+            return None
+        terms = QueryTerms(error_log)
+        scope = MemoryQuery(robot_id=self._robot_id, outcome="failure", safety_filter=True)
         response = self._facade_query(
             error_log,
             purpose=self._facade_purpose("how_intervention"),
@@ -609,11 +594,16 @@ class MemoryInterface(LifecycleMixin):
         )
         # The HOW analogy path is high-risk: a degraded retrieval (BM25 /
         # source lexical / abstain) must not supply a recovery suggestion.
-        if response is not None and not response.fallback:
+        if response is not None and not response.degraded:
             for candidate in response.candidates:
                 item = candidate.item
-                raw_hint = item.metadata.get("recovery_hint", "") if item is not None else ""
-                hint = _recovery_hint_text(raw_hint)
+                if (
+                    item is None or candidate.memory_id != item.memory_id
+                    or not scope.accepts(item) or not terms.supports_intervention(item)
+                ):
+                    continue
+                raw_hint = item.metadata.get("recovery_hint", "")
+                hint = recovery_hint_text(raw_hint)
                 if hint:
                     return {
                         "id": candidate.memory_id,
@@ -645,6 +635,8 @@ class MemoryInterface(LifecycleMixin):
             error_text = str(exp.get("error_details") or "")
             tags_text = " ".join(exp.get("tags") or [])
             text = error_text + " " + tags_text
+            if not terms.supports_failure_text(text):
+                continue
             exp_tokens = set(self._tokenize(text))
             overlap = len(keywords & exp_tokens)
             if overlap > 0:
@@ -656,7 +648,7 @@ class MemoryInterface(LifecycleMixin):
         scored.sort(key=lambda x: x[0], reverse=True)
         best = scored[0][1]
         metadata = best.get("metadata", {})
-        recovery_hint = _recovery_hint_text(
+        recovery_hint = recovery_hint_text(
             metadata.get("recovery_hint", "") if isinstance(metadata, dict) else ""
         )
 

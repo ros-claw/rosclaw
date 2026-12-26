@@ -190,3 +190,34 @@ def test_failed_final_read_does_not_expand_into_lexical_search(monkeypatch, capl
     assert not response.candidates
     assert response.attempts[-1].reason == "candidate_recheck_failed"
     assert "private document" not in repr(response.to_dict()) + caplog.text
+
+
+def test_intervention_withdrawn_during_reranking_blocks_legacy_analogy():
+    from rosclaw.memory.interface import MemoryInterface
+
+    store, rows = _index()
+    source = InMemoryStructuredStore()
+    source.connect()
+    for row in rows:
+        source.insert("memory_items", row)
+    scored = []
+
+    class Worker:
+        def score(self, text, documents):
+            scored.extend(documents)
+            for row in rows:
+                source.update("memory_items", row["id"], {"status": "superseded"})
+            return [1.0] * len(documents)
+
+    facade = build_retrieval_facade(
+        native_store=store, source_store=source, reranker=Worker(), provider_resolver=_resolver(),
+    )
+    memory = MemoryInterface.in_memory("r1", retrieval_facade=facade)
+    memory._client.connect()
+    memory.store_experience(
+        event_id="old", event_type="failure", instruction="middle joint_not_reached",
+        outcome="failure", error_details="middle joint_not_reached",
+        metadata={"recovery_hint": "obsolete"},
+    )
+    assert memory.find_analogy("middle joint_not_reached") is None
+    assert len(scored) == len(rows)

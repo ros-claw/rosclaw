@@ -15,9 +15,31 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final
 
 SCHEMA_VERSION = "memory.v2"
+
+
+_MAX_RECOVERY_HINT_CHARS: Final[int] = 4096
+
+
+def recovery_hint_text(value: Any) -> str:
+    """Extract bounded recovery text without stringifying nested metadata."""
+    candidate = value
+    for _ in range(3):
+        if not isinstance(candidate, dict):
+            break
+        candidate = next(
+            (
+                candidate[key]
+                for key in ("hint", "action", "recovery_hint")
+                if candidate.get(key) not in (None, "")
+            ),
+            "",
+        )
+    if not isinstance(candidate, str):
+        return ""
+    return candidate[:_MAX_RECOVERY_HINT_CHARS].strip()
 
 
 class MemoryType(StrEnum):

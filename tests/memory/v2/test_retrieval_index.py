@@ -481,3 +481,16 @@ def test_multi_device_comparison_preserves_distinct_named_records(repo):
         )
     query = MemoryQuery(text="CH340 FTDI 串口超时 adapter serial timeout failure", limit=2)
     assert {r.memory_id for r in MemoryRetriever(repo).retrieve(query)} == {"first", "second"}
+
+
+def test_declared_history_excluded_only_from_filtered_search(repo):
+    for key, body in (("prior", "旧文档：motor 30mV"), ("current", "motor 20mV")):
+        repo.store(MemoryItem(
+            memory_id=key, memory_type="semantic", robot_id="arm",
+            title="motor limit", document=body, evidence_refs=["report"],
+        ))
+    retriever = MemoryRetriever(repo)
+    assert {r.memory_id for r in retriever.retrieve(MemoryQuery(text="motor"))} == {"prior", "current"}
+    query = MemoryQuery(text="motor", safety_filter=True, require_term_match=True)
+    assert [r.memory_id for r in retriever.retrieve(query)] == ["current"]
+    assert repo.get("prior").status == "active"

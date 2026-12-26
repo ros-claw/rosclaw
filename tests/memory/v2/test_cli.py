@@ -329,3 +329,37 @@ def test_explain_excludes_foreign_trace(lexical_stack, capsys):
     assert payload["found"] is False
     assert not payload.get("trace", {}).get("found")
     assert "thumb_rot" not in str(payload)
+
+
+def test_how_query_and_explain_share_effective_policy(lexical_stack, capsys):
+    args = lexical_stack
+    args.purpose = "how_intervention"
+    args.query = args.text = "thumb_rot joint_not_reached"
+    assert cmd_memory_v2_query(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["safety_filter"] == "applied before ranking"
+    assert [item["memory_id"] for item in payload["results"]] == ["eligible"]
+    args.memory_id = "eligible"
+    assert cmd_memory_v2_explain(args) == 0
+    explanation = json.loads(capsys.readouterr().out)
+    assert explanation["safety_filter"] == payload["safety_filter"]
+    assert explanation["trace"]["found"]
+
+
+def test_explain_rejects_same_body_replacement_after_ranking(lexical_stack, capsys, monkeypatch):
+    from rosclaw.memory.repository import MemoryRepository
+
+    original = MemoryRepository.trace
+
+    def replace_on_read(repo, key, **kwargs):
+        repo._client.update("memory_items", key, {"task_id": "other", "document": "unrelated"})
+        return original(repo, key, **kwargs)
+
+    monkeypatch.setattr(MemoryRepository, "trace", replace_on_read)
+    args = lexical_stack
+    args.memory_id = "eligible"
+    args.text = "thumb_rot"
+    assert cmd_memory_v2_explain(args) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["found"] is False
+    assert "unrelated" not in str(output) and "document" not in output

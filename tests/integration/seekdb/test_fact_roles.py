@@ -284,23 +284,34 @@ def test_episode_discovery_against_scoped_seekdb(roles, record_testsuite_propert
         write.disconnect()
 
 
-@pytest.mark.parametrize("change", ["control", "retask", "revise", "revoke", "detach", "replace"])
+@pytest.mark.parametrize("change", [
+    "control", "retask", "revise", "revoke", "detach", "replace",
+    "how-control", "how-detach", "how-retask",
+])
 def test_rerank_rechecks_reader_access_and_record_version(roles, change):
     """A second connection commits while the worker holds the old documents."""
     pytest.importorskip("pyseekdb")
-    from rosclaw.memory.retrieval import MemoryQuery
-    from rosclaw.memory.runtime_retrieval import MODE_ABSTAIN, build_retrieval_facade
+    from rosclaw.memory.retrieval import InterventionScope, MemoryQuery
+    from rosclaw.memory.runtime_retrieval import (
+        MODE_ABSTAIN,
+        RetrievalPurpose,
+        build_retrieval_facade,
+    )
     from rosclaw.storage.seekdb_native import SeekDBServerStore
     from rosclaw.storage.versioned_collections import VersionedCollectionManager
     from tests.embedding.test_embedding_providers import FAKE_PROFILE, FakeProvider
     from tests.memory.v2.runtime_retrieval.test_facade import _resolver
 
+    how = change.startswith("how-")
+    change = change.removeprefix("how-")
     admin, base, site, _, _, reader, url = roles
     rows = [
         {
             "id": key, "task_id": "a", "robot_id": "r1", "memory_type": "failure",
             "status": "active", "title": "middle", "document": f"middle {key}",
             "evidence_refs": json.dumps([key]),
+            **({"outcome": "failure", "joint_name": "middle", "failure_type": "joint_not_reached",
+                "body_id": "rh56_left_01"} if how else {}),
         }
         for key in ("keep", "drop")
     ]
@@ -343,9 +354,19 @@ def test_rerank_rechecks_reader_access_and_record_version(roles, change):
         manager = VersionedCollectionManager(index, FakeProvider(FAKE_PROFILE))
         manager.build("memory_items", rows, analyzer="ik")
         manager.activate("memory_items", analyzer="ik")
-        response = build_retrieval_facade(
+        facade = build_retrieval_facade(
             native_store=index, source_store=source, reranker=Worker(), provider_resolver=_resolver(),
-        ).retrieve(MemoryQuery(text="middle", task_id="a", limit=1, safety_filter=True))
+        )
+        if how:
+            response = facade.retrieve(
+                MemoryQuery(
+                    text="middle joint_not_reached", robot_id="r1", body_id="rh56_left_01",
+                    limit=1, outcome="failure", intervention_scope=InterventionScope("a", None, "middle", None),
+                ),
+                purpose=RetrievalPurpose.HOW_INTERVENTION,
+            )
+        else:
+            response = facade.retrieve(MemoryQuery(text="middle", task_id="a", limit=1, safety_filter=True))
         assert sorted(scored) == ["middle drop", "middle keep"], response.attempts
         if change == "revoke":
             assert response.retrieval_mode == MODE_ABSTAIN

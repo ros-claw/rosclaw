@@ -65,6 +65,8 @@ def ranked_candidates(
 ) -> list[RetrievalCandidate]:
     """Rank eligible records from either store, preserving unknown attributions."""
     intervention = policy.purpose is RetrievalPurpose.HOW_INTERVENTION
+    if policy.requires_failure_evidence(query.outcome):
+        items = filter(terms.supports_intervention, items)
     ranked = terms.rank(
         items, query, recovery_boost=INTERVENTION_ACTIONABILITY_BOOST if intervention else 1.0,
         # BM25 already used corpus statistics. Its shortlist is a biased sample.
@@ -193,6 +195,8 @@ class VersionedNativeRetriever:
             descriptor=descriptor, rerank=rerank,
         )
         if not candidates:
+            if items and policy.requires_failure_evidence(query.outcome):
+                notes["rejected"] = True
             return [], notes
         snapshot: dict[str, dict[str, Any]] = {}
         if self._reranker is not None and rerank:

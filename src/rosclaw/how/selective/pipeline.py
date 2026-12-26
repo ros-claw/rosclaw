@@ -28,16 +28,17 @@ Decision ladder (v4 §6.4/§7.3):
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
-from rosclaw.memory.document import extract_exact_terms
+from rosclaw.memory.models import recovery_hint_text
 from rosclaw.memory.regime import (
     ApplicabilityStore,
     EnvelopeType,
     RegimeMatcher,
 )
 from rosclaw.memory.regime.models import OperatingRegime
-from rosclaw.memory.retrieval import MemoryQuery
+from rosclaw.memory.retrieval import InterventionScope, MemoryQuery, QueryTerms
 from rosclaw.memory.runtime_retrieval import (
     MemoryRetrievalFacade,
     RetrievalPurpose,
@@ -48,6 +49,7 @@ from .decision import (
     REASON_CONFLICTING_MEMORIES,
     REASON_CONTRAINDICATED,
     REASON_NO_CANDIDATE,
+    REASON_NO_PATCH,
     REASON_NO_PATCHPROOF,
     REASON_NO_SAME_BODY_MEMORY,
     REASON_NO_SAME_JOINT_MEMORY,
@@ -97,25 +99,10 @@ class SelectiveInterventionPipeline:
         joint_name: str | None = None,
         limit: int = 5,
     ) -> SelectiveInterventionDecision:
-        exact = extract_exact_terms(failure_signature)
-        body = body_id or regime.body_id
-        hands = exact.get("hands") or []
-        if body is None and len(hands) == 1:
-            body = f"rh56_{hands[0]}_01"
-        joint = joint_name or (exact.get("joints") or [None])[0]
-
-        # 1) ACTIVE retrieval on the intervention path (cross-body forbidden).
-        response = self._facade.retrieve(
-            MemoryQuery(
-                text=failure_signature,
-                robot_id=robot_id or regime.robot_id,
-                body_id=body,
-                outcome="failure",
-                limit=limit,
-            ),
-            purpose=RetrievalPurpose.HOW_INTERVENTION,
-        )
-        retrieval_confidence = self._retrieval_confidence(response)
+        terms = QueryTerms(failure_signature)
+        body = body_id or regime.body_id or terms.hand_body
+        joint = joint_name or regime.joint_name or (terms.exact.get("joints") or [None])[0]
+        retrieval_confidence = 0.0
 
         def _verdict(
             action: InterventionAction,
@@ -156,7 +143,7 @@ class SelectiveInterventionPipeline:
                 matched_envelope_id=envelope_id,
             )
 
-        # 2) Escalate on blocking safety severity (taxonomy, if engine wired).
+        # Escalate on blocking safety severity (taxonomy, if engine wired).
         if self._engine is not None:
             escalate = self._safety_escalation(failure_signature)
             if escalate is not None:
@@ -166,7 +153,26 @@ class SelectiveInterventionPipeline:
                     explanation=f"safety taxonomy: {escalate}",
                 )
 
-        # 3) Candidate checks.
+        # Never resolve contradictory caller and operating identities by precedence.
+        if (
+            not body or body == "unknown" or not regime.robot_id
+            or (robot_id and robot_id != regime.robot_id)
+            or (regime.body_id and regime.body_id != body)
+            or (terms.hand_body and terms.hand_body != body)
+        ):
+            return _verdict(InterventionAction.ABSTAIN, [REASON_NO_SAME_BODY_MEMORY])
+        if (regime.joint_name and regime.joint_name != joint) or (
+            terms.exact.get("joints") and terms.exact["joints"] != [joint]
+        ):
+            return _verdict(InterventionAction.ABSTAIN, [REASON_NO_SAME_JOINT_MEMORY])
+
+        query = MemoryQuery(
+            text=failure_signature, robot_id=regime.robot_id, body_id=body,
+            tenant_id=regime.tenant_id, project_id=regime.project_id, site_id=regime.site_id,
+            outcome="failure", safety_filter=True, limit=limit,
+            intervention_scope=InterventionScope(regime.task_id, regime.skill_id, joint, regime.gesture_name),
+        )
+        response = self._facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION)
         candidates = response.candidates
         if not candidates:
             return _verdict(
@@ -174,13 +180,14 @@ class SelectiveInterventionPipeline:
                 [REASON_NO_CANDIDATE],
                 explanation="retrieval returned no candidates on the intervention path",
             )
-        same_body = [c for c in candidates if body is None or (c.item and c.item.body_id == body)]
+        same_body = [c for c in candidates if c.item and c.item.body_id == body]
         if not same_body:
             return _verdict(
                 InterventionAction.ABSTAIN,
                 [REASON_NO_SAME_BODY_MEMORY],
                 explanation="only cross-body memories exist; HOW never borrows (v4 §7.4)",
             )
+        same_joint = same_body
         if joint is not None:
             same_joint = [c for c in same_body if c.item is not None and c.item.joint_name == joint]
             if not same_joint:
@@ -190,19 +197,25 @@ class SelectiveInterventionPipeline:
                     explanation=f"query names joint {joint}; no {joint} memory on {body}",
                 )
 
-        # 4) Degraded retrieval (BM25-on-ACTIVE / SeekDB SQL lexical / abstain
-        #    chain) — tracked and enforced at the APPLY rung below (v4 §7.3:
-        #    the pinned embedding path is required to AUTO-APPLY; degraded
-        #    evidence may still SUGGEST with disclosure).
-        degraded_reason = response.fallback_reason if response.fallback else None
-
-        # 5) Applicability per candidate.  The failure's joint IS the
-        # current joint context for matching (the regime may not carry one).
+        eligible = [
+            c for c in same_joint
+            if (item := c.item) is not None and c.memory_id == item.memory_id
+            and query.accepts(item) and terms.supports_intervention(item)
+        ]
+        if not eligible:
+            return _verdict(
+                InterventionAction.ABSTAIN, [REASON_NO_CANDIDATE],
+                explanation="no current evidence for this failure in the operating context",
+            )
+        # Bind the match to this decision only. Callers can reuse the same observation.
         if joint is not None and regime.joint_name is None:
-            regime.joint_name = joint
-        scored: list[tuple[Any, Any, Any]] = []  # (candidate, match_result, envelopes)
-        for candidate in same_body:
-            envelopes = self._envelopes.for_memory(candidate.memory_id)
+            regime = replace(regime, joint_name=joint)
+        scored: list[tuple[Any, Any, Any]] = []
+        for candidate in eligible:
+            envelopes = [
+                e for e in self._envelopes.for_memory(candidate.memory_id)
+                if e.memory_id == candidate.memory_id
+            ]
             match = self._matcher.match(candidate.memory_id, envelopes, regime)
             scored.append((candidate, match, envelopes))
 
@@ -250,27 +263,29 @@ class SelectiveInterventionPipeline:
         applicable.sort(key=lambda item: item[1].score, reverse=True)
         (top_candidate, top_match, top_envelopes) = applicable[0]
 
-        # 6) Conflict check: top-1/top-2 close but different suggestions.
-        if len(applicable) >= 2:
-            second_match = applicable[1][1]
-            if abs(top_match.score - second_match.score) <= CONFLICT_SCORE_EPSILON:
-                hint1 = self._hint(top_candidate)
-                hint2 = self._hint(applicable[1][0])
-                if hint1 and hint2 and hint1 != hint2:
-                    return _verdict(
-                        InterventionAction.ABSTAIN,
-                        [REASON_CONFLICTING_MEMORIES],
-                        memory_id=top_candidate.memory_id,
-                        score=top_match.score,
-                        explanation=(
-                            f"top-2 within {CONFLICT_SCORE_EPSILON} but suggest different "
-                            f"actions ({hint1!r} vs {hint2!r})"
-                        ),
-                    )
-
-        # 7) Verified HOW rule match (rules outrank memory when they conflict).
+        retrieval_confidence = self._retrieval_confidence(response, top_candidate)
         rule = self._rule_match(failure_signature)
         patch = self._patch_for(top_candidate, rule)
+        if patch is None:
+            return _verdict(
+                InterventionAction.ABSTAIN, [REASON_NO_PATCH],
+                memory_id=top_candidate.memory_id, score=top_match.score,
+            )
+        # A duplicate must not hide a close competitor. Compare both hint and
+        # parameters, excluding provenance. Avoid echoing raw hints in logs.
+        for other, match, _ in applicable[1:]:
+            if top_match.score - match.score > CONFLICT_SCORE_EPSILON:
+                break
+            alternative = self._patch_for(other, rule)
+            if alternative is not None and (
+                alternative["description"] != patch["description"]
+                or alternative["parameters"] != patch["parameters"]
+            ):
+                return _verdict(
+                    InterventionAction.ABSTAIN, [REASON_CONFLICTING_MEMORIES],
+                    memory_id=top_candidate.memory_id, score=top_match.score,
+                    explanation="similarly applicable memories suggest different patches",
+                )
 
         # 8) Decision ladder.
         score = top_match.score
@@ -280,13 +295,13 @@ class SelectiveInterventionPipeline:
             None,
         )
         success_evidence = bool(matched_envelope and matched_envelope.success_count > 0)
-        evidence_confidence = max((e.confidence for e in top_envelopes), default=0.0)
+        evidence_confidence = matched_envelope.confidence if matched_envelope else 0.0
         benefit = round(score * max(evidence_confidence, 0.0), 4)
         harm = self._harm(top_envelopes)
 
         if score >= self._matcher.config.suggest_below:
             if validated and success_evidence:
-                if degraded_reason is not None:
+                if response.degraded:
                     return _verdict(
                         InterventionAction.SUGGEST,
                         [REASON_PROVIDER_DEGRADED_HIGH_RISK],
@@ -300,8 +315,8 @@ class SelectiveInterventionPipeline:
                         evidence_confidence=evidence_confidence,
                         explanation=(
                             f"validated + applicable, but retrieval is degraded "
-                            f"({response.retrieval_mode}) — auto-apply requires the "
-                            f"pinned embedding path; operator gate instead"
+                            f"({response.retrieval_mode}). Check the embedding provider "
+                            "and required reranker before applying"
                         ),
                     )
                 if self._choreography is None:
@@ -407,16 +422,9 @@ class SelectiveInterventionPipeline:
             )
         return validator.validate(parameters, self._timing_model)
 
-    def _retrieval_confidence(self, response: Any) -> float:
-        if not response.candidates:
-            return 0.0
-        base = 1.0 if not response.fallback else 0.6
-        top = response.candidates[0]
-        if top.exact_entity_match:
-            base *= 1.0
-        else:
-            base *= 0.8
-        return round(base, 4)
+    def _retrieval_confidence(self, response: Any, top: Any) -> float:
+        base = 0.6 if response.degraded else 1.0
+        return round(base if top.exact_entity_match else base * 0.8, 4)
 
     def _safety_escalation(self, failure_signature: str) -> str | None:
         try:
@@ -442,24 +450,18 @@ class SelectiveInterventionPipeline:
             logger.debug("rule match failed: %s", exc)
         return None
 
-    def _hint(self, candidate: Any) -> str:
-        item = candidate.item
-        if item is None:
-            return ""
-        return str(item.metadata.get("recovery_hint") or "")
-
     def _patch_for(self, candidate: Any, rule_id: str | None) -> dict[str, Any] | None:
         item = candidate.item
         if item is None:
             return None
-        hint = self._hint(candidate)
-        if not hint and rule_id is None:
+        hint = recovery_hint_text(item.metadata.get("recovery_hint"))
+        parameters = item.metadata.get("patch_parameters", {})
+        if not hint or not isinstance(parameters, dict):
             return None
-        parameters = item.metadata.get("patch_parameters")
         return {
             "type": "memory_recovery_hint",
             "description": hint,
-            "parameters": parameters if isinstance(parameters, dict) else {},
+            "parameters": parameters,
             "source_memory_id": candidate.memory_id,
             "supporting_rule_id": rule_id,
         }

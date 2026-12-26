@@ -1645,3 +1645,53 @@ def test_identical_content_from_concurrent_archives_has_one_owner(store, monkeyp
         assert len(first.evidence_for(item.memory_id)) == 2
     finally:
         other.disconnect()
+
+
+def test_intervention_automatically_checks_links_before_and_after_scoring(store):
+    from rosclaw.memory.retrieval import InterventionScope, MemoryQuery
+    from rosclaw.memory.runtime_retrieval import RetrievalPurpose, build_retrieval_facade
+    from tests.memory.v2.runtime_retrieval.test_facade import PHYSICAL, _failure_row, _resolver
+    from tests.memory.v2.runtime_retrieval.test_resolvers import (
+        FakeNativeStore,
+        _pointer_and_build_rows,
+    )
+
+    rows = []
+    for key in ("unlinked", "withdrawn", "other", "site", "valid"):
+        row = _failure_row(key, "rh56_left_01", "middle")
+        row.update(document=f"middle joint_not_reached {key}", task_id="lab")
+        if key == "other":
+            row.update(task_id="LAB")
+        if key == "site":
+            row.update(site_id="foreign")
+        store.insert("memory_items", row)
+        rows.append(row)
+        if key != "unlinked":
+            store.insert("memory_evidence", {"id": key, "memory_id": key, "evidence_type": "event"})
+
+    query = MemoryQuery(
+        text="middle joint_not_reached", robot_id="r1",
+        intervention_scope=InterventionScope("lab", None, "middle", None),
+    )
+    purpose = RetrievalPurpose.HOW_INTERVENTION
+    lexical = build_retrieval_facade(source_store=store).retrieve(query, purpose=purpose)
+    assert {c.memory_id for c in lexical.candidates} == {"withdrawn", "valid"}
+    scored = []
+
+    class Worker:
+        def score(self, text, documents):
+            scored.extend(documents)
+            store.delete_where("memory_evidence", {"memory_id": "withdrawn"})
+            return [float(doc.endswith("withdrawn")) for doc in documents]
+
+    native = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    response = build_retrieval_facade(
+        native_store=native, source_store=store, reranker=Worker(), provider_resolver=_resolver(),
+    ).retrieve(query, purpose=purpose)
+    assert not query.safety_filter
+    assert response.reranker_applied and not response.fallback
+    assert sorted(doc.split()[-1] for doc in scored) == ["valid", "withdrawn"]
+    assert [c.memory_id for c in response.candidates] == ["valid"]
+    assert response.attempts[-1].reason == "candidate_invalidated"

@@ -452,11 +452,20 @@ class MemoryRepository:
         item = self.get(memory_id)
         if (
             item is None or item.memory_id != memory_id
-            or (expected is not None and not item.same_scope(expected))
+            # Legacy sparse rows synthesize creation/update timestamps on decode.
+            # Compare the actual contents including task, skill and evidence IDs.
+            or (expected is not None and replace(
+                item, created_at=expected.created_at, updated_at=expected.updated_at,
+            ) != expected)
             or (query is not None and not query.accepts(item))
         ):
             return {"found": False, "memory_id": memory_id}
         evidence = self.evidence_for(memory_id)
+        if (
+            query is not None and query.safety_filter and isinstance(self._client, SeekDBSQLStore)
+            and item.memory_type in {"failure", "intervention"} and not evidence
+        ):
+            return {"found": False, "memory_id": memory_id}
         return {
             "found": True,
             "memory": item.to_record(),

@@ -1799,6 +1799,18 @@ class SeekDBSQLStore(StructuredStore):
         if query.memory_types:
             where += " AND BINARY memory_type IN (" + ",".join(["%s"] * len(query.memory_types)) + ")"
             params.extend(query.memory_types)
+        if (scope := query.intervention_scope) is not None:
+            # Preserve explicit null ownership before taking the source window.
+            for key in ("tenant_id", "project_id", "site_id"):
+                if getattr(query, key) is None:
+                    where += f" AND {key} IS NULL"
+            for key in ("task_id", "skill_id"):
+                where += f" AND ({key} IS NULL OR {key} = BINARY %s)"
+                params.append(getattr(scope, key))
+            for key in ("joint_name", "gesture_name"):
+                if value := getattr(scope, key):
+                    where += f" AND {key} = BINARY %s"
+                    params.append(value)
         if query.safety_filter:
             where += """ AND (memory_type NOT IN ('failure','intervention') OR EXISTS (
                 SELECT 1 FROM memory_evidence e WHERE e.memory_id = memory_items.id

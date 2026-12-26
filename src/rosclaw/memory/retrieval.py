@@ -29,10 +29,13 @@ import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from statistics import median_low
 from typing import Any
 
 from rosclaw.memory.document import (
+    aliases_for,
+    denies_observation,
     extract_exact_terms,
     fault_identifiers,
     historical_note,
@@ -61,6 +64,27 @@ _SCOPE_FIELDS = (
 )
 
 
+@dataclass(frozen=True)
+class InterventionScope:
+    """Constraints in addition to the ordinary robot and body filters.
+
+    A task-neutral record can still have a validated applicability envelope
+    for the current task. A record explicitly assigned elsewhere cannot.
+    """
+
+    task_id: str | None
+    skill_id: str | None
+    joint_name: str | None
+    gesture_name: str | None
+
+    def accepts(self, item: MemoryItem) -> bool:
+        return (
+            item.task_id in (None, self.task_id) and item.skill_id in (None, self.skill_id)
+            and (not self.joint_name or item.joint_name == self.joint_name)
+            and (not self.gesture_name or item.gesture_name == self.gesture_name)
+        )
+
+
 @dataclass
 class MemoryQuery:
     """Structured memory query (§6.2)."""
@@ -80,6 +104,7 @@ class MemoryQuery:
     limit: int = 10
     safety_filter: bool = False
     require_term_match: bool = False
+    intervention_scope: InterventionScope | None = None
 
     def accepts(self, item: MemoryItem) -> bool:
         """Apply the same validity and scope checks to source and index hits."""
@@ -90,6 +115,13 @@ class MemoryQuery:
         if self.memory_types and item.memory_type not in self.memory_types:
             return False
         if self.time_range and not self.time_range[0] <= item.event_time <= self.time_range[1]:
+            return False
+        if self.intervention_scope is not None and (
+            not self.intervention_scope.accepts(item)
+            or item.tenant_id != self.tenant_id
+            or item.project_id != self.project_id
+            or item.site_id != self.site_id
+        ):
             return False
         if self.safety_filter and not SafetyRetrievalPolicy().evaluate_item(item, self).allowed:
             return False
@@ -186,12 +218,71 @@ class QueryTerms:
         self.tokens = set(expand_tokens(sorted(original)))
         self._weight_terms = len(original) > 1
         self.exact = extract_exact_terms(text)
+        self.denied = denies_observation(text)
         self.units = physical_units(text)
-        self.devices = fault_identifiers(text) - set(self.exact.get("error_codes", ()))
+        self.measurements = negative_measurements(text)
+        self.identifiers = fault_identifiers(text)
+        self.devices = self.identifiers - set(self.exact.get("error_codes", ()))
         hands = self.exact.get("hands") or []
         bodies = self.exact.get("bodies") or []
         self.hand_body = f"rh56_{hands[0]}_01" if len(hands) == 1 else None
         self.wanted_body = self.hand_body or (bodies[0] if bodies else None)
+
+    def matches_literals(self, text: str) -> bool:
+        """Bind all requested device IDs, errno values and signed observations together."""
+        return (not self.identifiers or self.identifiers <= fault_identifiers(text)) and (
+            not self.measurements or self.measurements <= negative_measurements(text)
+        )
+
+    def supports_intervention(self, item: MemoryItem) -> bool:
+        """A common body or generic failure word cannot establish the same fault."""
+        if (
+            item.memory_type not in {"failure", "intervention"}
+            or item.outcome != "failure"
+            or not SafetyRetrievalPolicy().has_evidence(item)
+            or (self.hand_body and self.hand_body != item.body_id)
+            or len(self.exact.get("hands", [])) > 1
+        ):
+            return False
+        for key, actual in (
+            ("joints", item.joint_name), ("gestures", item.gesture_name),
+            ("failure_types", item.failure_type),
+        ):
+            requested = self.exact.get(key)
+            if requested and requested != [actual]:
+                return False
+        text = f"{item.title}\n{item.document}"
+        return self.supports_failure_text(text, structured=True)
+
+    def supports_failure_text(self, text: str, *, structured: bool = False) -> bool:
+        if self.denied or denies_observation(text) or historical_note(text) or not self.matches_literals(text):
+            return False
+        if not structured:
+            # Legacy events have no trustworthy typed identity. Require it
+            # in the original event when the request names an entity.
+            fields = ("hands", "joints", "gestures", "failure_types")
+            if any(key in self.exact for key in fields):
+                actual = extract_exact_terms(text)
+                for key in fields:
+                    wanted = self.exact.get(key)
+                    if wanted and (len(wanted) != 1 or actual.get(key) != wanted):
+                        return False
+        if self.exact.get("failure_types") or self.exact.get("error_codes") or self.measurements:
+            return True
+        return bool(self.symptom_tokens & token_set(text))
+
+    @cached_property
+    def symptom_tokens(self) -> set[str]:
+        """For unclassified failures, require a shared symptom beyond the target."""
+        excluded = {
+            "failure", "failed", "error", "abnormal", "失败", "故障", "异常",
+            "恢复", "recovery", "the", "and", "for", "please", "with", "的",
+            "hand", "joint", "关节", "finger", "手指", "robot",
+        }
+        for dim in ("joints", "hands", "devices", "gestures"):
+            for name in self.exact.get(dim, ()):
+                excluded.update(token_set(" ".join(aliases_for(name))))
+        return self.tokens - excluded
 
     def _overlaps(
         self, items: Iterable[MemoryItem], *, preselected: bool
@@ -248,17 +339,8 @@ class QueryTerms:
         scored = []
         require_match = query.require_term_match and bool(query.text.strip())
         # An explicit negative measurement must not match an errno of the same magnitude.
-        measurements = negative_measurements(query.text) if require_match else set()
-        if require_match and (measurements or self.exact.get("error_codes")):
-            required = fault_identifiers(query.text)
-
-            def matches(item: MemoryItem) -> bool:
-                text = f"{item.title}\n{item.document}"
-                return required <= fault_identifiers(text) and (
-                    not measurements or measurements <= negative_measurements(text)
-                )
-
-            items = filter(matches, items)
+        if require_match and (self.measurements or self.exact.get("error_codes")):
+            items = (i for i in items if self.matches_literals(f"{i.title}\n{i.document}"))
             # Exact literals already matched, even when the tokenizer split the code.
             require_match = False
         for item, overlap, length_weight in self._overlaps(items, preselected=preselected):
@@ -490,16 +572,26 @@ class SafetyRetrievalPolicy:
     def evaluate(self, result: RetrievalResult, query: MemoryQuery) -> PolicyDecision:
         return self.evaluate_item(result.memory, query)
 
+    def has_evidence(self, item: MemoryItem) -> bool:
+        return isinstance(item.evidence_refs, list) and len({
+            ref for ref in item.evidence_refs if isinstance(ref, str) and ref.strip()
+        }) >= self._min_evidence
+
     def evaluate_item(self, item: MemoryItem, query: MemoryQuery) -> PolicyDecision:
         # Validity: expired/quarantined/superseded memories never pass.
         if item.status != "active":
             return PolicyDecision(False, TIER_MEMORY, f"status={item.status}")
         if item.expires_at is not None and not float(item.expires_at) > time.time():
             return PolicyDecision(False, TIER_MEMORY, "expired")
+        # Declared old guidance remains retrievable for historical inspection.
+        if item.memory_type in {"semantic", "failure", "intervention"} and historical_note(
+            f"{item.title}\n{item.document}"
+        ):
+            return PolicyDecision(False, TIER_MEMORY, "historical guidance")
         # Evidence: HOW-impacting types need evidence.
         if (
             item.memory_type in {"intervention", "failure"}
-            and len(item.evidence_refs) < self._min_evidence
+            and not self.has_evidence(item)
         ):
             return PolicyDecision(False, TIER_MEMORY, "insufficient evidence")
         # Applicability: body-specific memory must match the caller's body.

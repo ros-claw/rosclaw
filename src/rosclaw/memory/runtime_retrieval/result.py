@@ -53,6 +53,11 @@ class PurposePolicy:
     cross_body: str
     reranker_required: bool
 
+    def requires_failure_evidence(self, outcome: str | None) -> bool:
+        return self.purpose is RetrievalPurpose.HOW_INTERVENTION or (
+            self.purpose is RetrievalPurpose.KNOW_REASONING and outcome == "failure"
+        )
+
     @property
     def cross_body_allowed(self) -> bool:
         return self.cross_body != CROSS_BODY_FORBID
@@ -155,10 +160,15 @@ class RetrievalResponse:
     reranker_required: bool = False
 
     @property
+    def degraded(self) -> bool:
+        """A required reranker can be unavailable even on a healthy hybrid index."""
+        return self.fallback or (self.reranker_required and not self.reranker_applied)
+
+    @property
     def allows_history_lookup(self) -> bool:
         """Only a clean miss can be expanded into a legacy event search."""
         return not self.candidates and self.retrieval_mode != MODE_ABSTAIN and not any(
-            attempt.reason == "candidate_invalidated"
+            attempt.reason in {"candidate_invalidated", "intervention_evidence_rejected"}
             for attempt in self.attempts
         )
 

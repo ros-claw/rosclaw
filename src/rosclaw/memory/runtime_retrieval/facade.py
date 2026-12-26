@@ -298,6 +298,9 @@ class MemoryRetrievalFacade:
                 physical_collection=None, embedding_profile_id=None, purpose=purpose,
                 fallback=False, fallback_reason=None, reranker_required=policy.reranker_required,
             )
+        if policy.requires_failure_evidence(query.outcome):
+            # SQL must check linked evidence during hydration and after reranking.
+            query = replace(query, safety_filter=True)
         terms = QueryTerms(query.text or "")
         if not policy.cross_body_allowed and not query.body_id and terms.wanted_body:
             query = replace(query, body_id=terms.wanted_body)
@@ -332,6 +335,10 @@ class MemoryRetrievalFacade:
                     (a.reason for a in attempts if a.reason),
                     REASON_ACTIVE_UNAVAILABLE,
                 )
+                if items and not candidates and policy.requires_failure_evidence(query.outcome):
+                    attempts.append(RetrievalAttempt(
+                        mode=MODE_SOURCE_LEXICAL, ok=True, reason="intervention_evidence_rejected",
+                    ))
                 return RetrievalResponse(
                     retrieval_mode=MODE_SOURCE_LEXICAL,
                     logical_collection=self._logical_name,
@@ -458,10 +465,10 @@ class MemoryRetrievalFacade:
                 ))
                 return None
 
-        attempts.append(RetrievalAttempt(
-            mode=serving_mode, ok=True,
-            reason="candidate_invalidated" if notes.get("invalidated") else None,
-        ))
+        reason = "intervention_evidence_rejected" if notes.get("rejected") else None
+        if notes.get("invalidated"):
+            reason = "candidate_invalidated"
+        attempts.append(RetrievalAttempt(mode=serving_mode, ok=True, reason=reason))
         return RetrievalResponse(
             retrieval_mode=serving_mode,
             logical_collection=self._logical_name,

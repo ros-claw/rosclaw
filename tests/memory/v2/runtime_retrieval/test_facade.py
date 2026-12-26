@@ -569,3 +569,124 @@ def test_strict_fault_checks_current_source_before_reranking() -> None:
     assert not facade.retrieve(MemoryQuery(text="CH340 -110", require_term_match=True)).candidates
     source.delete("memory_items", "serial")
     assert not facade.retrieve(MemoryQuery(text="CH340")).candidates
+
+
+def test_how_requires_current_failure_evidence_before_ranking_and_limit():
+    source = InMemoryStructuredStore()
+    source.connect()
+    rows = [_failure_row(k, "rh56_left_01", "middle") for k in ("wrong", "missing", "old", "ok")]
+    rows[0].update(failure_type="overcurrent")
+    rows[1].update(evidence_refs="[]")
+    rows[2].update(document="已被新证据取代")
+    for row in rows:
+        source.insert("memory_items", row)
+    indexed = [dict(row, failure_type="joint_not_reached", evidence_refs='["old"]',
+                    document="middle failure") for row in rows]
+    store = FakeNativeStore(
+        collections={PHYSICAL: indexed}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    for index in (None, store):
+        facade = build_retrieval_facade(
+            source_store=source, native_store=index, provider_resolver=_resolver(),
+        )
+
+        def hits(text, facade=facade):
+            result = facade.retrieve(
+                MemoryQuery(text=text, limit=1), purpose=RetrievalPurpose.HOW_INTERVENTION,
+            )
+            return [c.memory_id for c in result.candidates]
+
+        assert hits("中指关节未到位") == ["ok"]
+        assert hits("middle overcurrent") == ["wrong"]
+        for text in ("", "middle battery overheat", "kubernetes pod eviction",
+                     "middle CH340 -110", "middle and thumb joint_not_reached"):
+            assert hits(text) == [], text
+        assert facade.retrieve(MemoryQuery(text="astronomy")).candidates
+
+
+def test_how_analogy_does_not_relax_fault_identity_on_event_fallback():
+    from rosclaw.memory.interface import MemoryInterface
+
+    memory = MemoryInterface.in_memory("r1")
+    memory._client.connect()
+    memory.store_experience(
+        event_id="one", event_type="failure", instruction="serial", outcome="failure",
+        error_details="CH340 EIO -110", metadata={"recovery_hint": "check connector"},
+    )
+    assert memory.find_analogy("CH340 EIO -110")["id"] == "one"
+    for text in ("FTDI EIO -110", "CH340 ENOSPC", "CH340 -110 mA"):
+        assert memory.find_analogy(text) is None
+
+
+def test_intervention_rejects_negated_faults_without_changing_exploration():
+    rows = [_failure_row(k, "rh56_left_01", "middle") for k in ("en", "zh", "positive")]
+    rows[0].update(document="CH340 no EIO detected")
+    rows[1].update(document="CH340 未出现 EIO")
+    rows[2].update(document="CH340 EIO")
+    source = InMemoryStructuredStore()
+    source.connect()
+    for row in rows:
+        source.insert("memory_items", row)
+    facade = build_retrieval_facade(source_store=source)
+    query = MemoryQuery(text="CH340 EIO", require_term_match=True)
+    assert len(facade.retrieve(query).candidates) == 3
+    purpose = RetrievalPurpose.HOW_INTERVENTION
+    assert [c.memory_id for c in facade.retrieve(query, purpose=purpose).candidates] == ["positive"]
+    for query_text in ("not CH340 EIO", "CH340 没有 EIO", "CH340 EIO ruled out"):
+        result = facade.retrieve(MemoryQuery(text=query_text), purpose=purpose)
+        assert not result.candidates and not result.allows_history_lookup
+
+
+def test_intervention_cannot_fall_through_to_a_different_joint_on_a_clean_miss():
+    from rosclaw.memory.interface import MemoryInterface
+
+    memory = MemoryInterface.in_memory("r1")
+    memory._client.connect()
+    memory.store_experience(
+        event_id="one", event_type="failure", instruction="thumb", outcome="failure",
+        error_details="thumb joint_not_reached", metadata={"recovery_hint": "retry"},
+    )
+    assert memory.find_analogy("thumb joint_not_reached")["id"] == "one"
+    assert memory.find_analogy("middle joint_not_reached") is None
+
+
+def test_know_failure_lookup_rejects_unrelated_hint_and_keeps_bilingual_evidence():
+    from rosclaw.knowledge.legacy.interface import KnowledgeInterface
+    from rosclaw.memory.interface import MemoryInterface
+
+    source = InMemoryStructuredStore()
+    source.connect()
+    row = _failure_row("one", "rh56_left_01", "middle")
+    row.update(metadata='{"recovery_hint":{"hint":"retry","unrelated":"omit"}}')
+    source.insert("memory_items", row)
+    facade = build_retrieval_facade(source_store=source)
+    memory = MemoryInterface.in_memory("r1", retrieval_facade=facade)
+    know = KnowledgeInterface(robot_id="r1", memory_interface=memory)
+    for text in ("astronomy", "thumb joint_not_reached", "middle overcurrent", "CH340 EIO"):
+        assert know._vector_match_symptom(text) is None
+    assert know._vector_match_symptom("中指关节未到位")["fix"] == "retry"
+
+
+def test_analogy_requires_the_declared_reranker_and_current_hint():
+    from rosclaw.memory.interface import MemoryInterface
+
+    row = _failure_row("one", "rh56_left_01", "middle")
+    row["metadata"] = '{"recovery_hint":"cool"}'
+    store = FakeNativeStore(
+        collections={PHYSICAL: [row]}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+
+    class Worker:
+        def score(self, text, documents):
+            return [1.0] * len(documents)
+
+    for worker in (None, Worker()):
+        facade = build_retrieval_facade(
+            native_store=store, provider_resolver=_resolver(), reranker=worker,
+        )
+        memory = MemoryInterface.in_memory("r1", retrieval_facade=facade)
+        result = memory.find_analogy("middle joint_not_reached")
+        if worker is None:
+            assert result is None
+        else:
+            assert result["action_suggestion"] == "cool"

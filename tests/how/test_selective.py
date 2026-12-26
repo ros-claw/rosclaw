@@ -432,3 +432,142 @@ def test_success_evidence_only_from_matched_envelope() -> None:
     decision = pipeline.decide("middle joint_not_reached", _regime())
     assert decision.action is InterventionAction.SUGGEST
     assert REASON_NO_PATCHPROOF in decision.reason_codes
+
+
+def test_intervention_scores_only_the_target_joint_without_mutating_regime():
+    regime = _regime()
+    pipeline, _ = _pipeline(
+        _response([_candidate("thumb", joint="thumb"), _candidate("middle")]),
+        [_validated_envelope("thumb", joints=[]), _validated_envelope("middle")],
+        choreography=object(),
+    )
+    result = pipeline.decide("middle joint_not_reached", regime)
+    assert result.selected_memory_id == "middle"
+    assert result.action is InterventionAction.APPLY
+    assert regime.joint_name is None
+
+
+def test_intervention_cannot_borrow_a_failure_from_another_context():
+    for changes in (
+        {"tenant_id": "foreign"}, {"project_id": "foreign"}, {"site_id": "foreign"},
+        {"robot_id": "foreign"}, {"task_id": "other"}, {"skill_id": "other"},
+        {"failure_type": "overcurrent"}, {"evidence_refs": []},
+        {"status": "superseded"}, {"memory_id": "substituted"},
+    ):
+        candidate = _candidate("source")
+        for key, value in changes.items():
+            setattr(candidate.item, key, value)
+        pipeline, _ = _pipeline(
+            _response([candidate]), [_validated_envelope("source")], choreography=object()
+        )
+        result = pipeline.decide("middle joint_not_reached", _regime())
+        assert result.action is InterventionAction.ABSTAIN, changes
+        assert not result.suggested_patch and not result.selected_memory_id
+        assert result.retrieval_confidence == 0
+
+
+def test_intervention_rejects_conflicting_or_unrelated_failures():
+    for signature, changes in (
+        ("middle joint_not_reached", {"joint_name": "thumb"}),
+        ("left hand middle joint_not_reached", {}),
+        ("middle and thumb joint_not_reached", {}),
+        ("middle overcurrent", {}),
+        ("middle ENOSPC", {}),
+        ("quantum entanglement protocol", {}),
+        ("", {}),
+    ):
+        pipeline, _ = _pipeline(
+            _response([_candidate("source")]), [_validated_envelope("source")], choreography=object()
+        )
+        result = pipeline.decide(signature, _regime(**changes))
+        assert result.action is InterventionAction.ABSTAIN, signature
+        assert result.suggested_patch is None
+
+
+def test_intervention_cannot_apply_an_empty_or_malformed_patch():
+    for extra in ({"recovery_hint": ""}, {"recovery_hint": {"log": "irrelevant"}},
+                  {"patch_parameters": "invalid"}):
+        candidate = _candidate("source")
+        candidate.item.metadata.update(extra)
+        pipeline, _ = _pipeline(
+            _response([candidate]), [_validated_envelope("source")], choreography=object()
+        )
+        result = pipeline.decide("middle joint_not_reached", _regime())
+        assert result.action is InterventionAction.ABSTAIN, extra
+        assert result.suggested_patch is None
+
+
+def test_intervention_blocks_a_third_conflicting_parameter_set():
+    candidates = [_candidate(key) for key in ("a", "b", "c")]
+    candidates[-1].item.metadata["patch_parameters"] = {"inter_round_cooldown_sec": 3}
+    pipeline, _ = _pipeline(
+        _response(candidates),
+        [_validated_envelope(c.memory_id) for c in candidates],
+        choreography=object(),
+    )
+    decision = pipeline.decide("middle joint_not_reached", _regime())
+    assert decision.action is InterventionAction.ABSTAIN
+    assert REASON_CONFLICTING_MEMORIES in decision.reason_codes
+
+
+def test_degraded_response_cannot_apply_without_a_reason_or_required_reranker():
+    for fallback in (True, False):
+        response = _response([_candidate("source")])
+        response.fallback = fallback
+        response.reranker_required = not fallback
+        pipeline, _ = _pipeline(response, [_validated_envelope("source")], choreography=object())
+        result = pipeline.decide("middle joint_not_reached", _regime())
+        assert result.action is InterventionAction.SUGGEST
+        assert REASON_PROVIDER_DEGRADED_HIGH_RISK in result.reason_codes
+
+
+def test_intervention_confidence_and_patch_come_only_from_selected_evidence():
+    candidate = _candidate("source")
+    candidate.item.metadata["recovery_hint"] = {"hint": "measured cooldown", "notes": "private"}
+    candidate.exact_entity_match = False
+    pipeline, _ = _pipeline(
+        _response([_candidate("foreign", joint="thumb"), candidate]),
+        [_validated_envelope("source"),
+         _validated_envelope("source", envelope_id="other", task_ids=["foreign"], confidence=1)],
+        choreography=object(),
+    )
+    result = pipeline.decide("middle joint_not_reached", _regime())
+    assert result.suggested_patch["description"] == "measured cooldown"
+    assert result.retrieval_confidence == 0.8
+    assert result.evidence_confidence == 0.8
+
+
+def test_operating_context_is_filtered_before_reranking_and_limit():
+    from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+    from tests.memory.v2.runtime_retrieval.test_facade import PHYSICAL, _failure_row, _resolver
+    from tests.memory.v2.runtime_retrieval.test_resolvers import (
+        FakeNativeStore,
+        _pointer_and_build_rows,
+    )
+
+    rows = []
+    for key, context in [
+        ("site", {"site_id": "elsewhere"}), ("task", {"task_id": "other"}),
+        ("skill", {"skill_id": "other"}), ("valid", {"task_id": "rh56_rps"}),
+    ]:
+        row = _failure_row(key, "rh56_right_01", "middle")
+        row.update(document=f"middle joint_not_reached {key}", metadata='{"recovery_hint":"cool"}', **context)
+        rows.append(row)
+    store = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL),
+    )
+    scored = []
+
+    class Worker:
+        def score(self, text, documents):
+            scored.extend(documents)
+            return [float(not d.endswith("valid")) for d in documents]
+
+    pipeline, _ = _pipeline(_response([]), [_validated_envelope("valid")], choreography=object())
+    pipeline._facade = build_retrieval_facade(
+        native_store=store, provider_resolver=_resolver(), reranker=Worker(),
+    )
+    decision = pipeline.decide("middle joint_not_reached", _regime(), limit=1)
+    assert scored == ["middle joint_not_reached valid"]
+    assert decision.selected_memory_id == "valid"
+    assert decision.action is InterventionAction.APPLY

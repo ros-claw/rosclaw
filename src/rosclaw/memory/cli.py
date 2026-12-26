@@ -146,6 +146,7 @@ def _run_query(args: argparse.Namespace, *, target: str | None = None) -> int:
     client, repo, meta = _open_stack(args)
     try:
         facade = _build_facade(args, client, with_reranker=getattr(args, "reranker", False))
+        purpose = _facade_purpose(args)
         query = MemoryQuery(
             text=(getattr(args, "text", "") or "") if target else args.query,
             memory_types=getattr(args, "type", None) or [],
@@ -156,16 +157,20 @@ def _run_query(args: argparse.Namespace, *, target: str | None = None) -> int:
             body_id=getattr(args, "body_id", None),
             task_id=getattr(args, "task_id", None),
             limit=500 if target else args.limit,
-            safety_filter=getattr(args, "safety_filter", False),
+            safety_filter=getattr(args, "safety_filter", False) or purpose is RetrievalPurpose.HOW_INTERVENTION,
             require_term_match=getattr(args, "require_term_match", False),
         )
-        response = facade.retrieve(query, purpose=_facade_purpose(args))
+        response = facade.retrieve(query, purpose=purpose)
         if target:
             hit = next((c for c in response.candidates if c.memory_id == target), None)
             output = {"memory_id": target, "found": False, "reason": "not in result set"}
             if hit and hit.item:
-                output = hit.to_dict()
-                output["trace"] = repo.trace(target, expected=hit.item, query=query)
+                trace = repo.trace(target, expected=hit.item, query=query)
+                if trace["found"]:
+                    output = hit.to_dict()
+                    output["trace"] = trace
+                else:
+                    output["reason"] = "candidate_invalidated"
         else:
             output = response.to_dict()
         if query.require_term_match:
@@ -179,6 +184,7 @@ def _run_query(args: argparse.Namespace, *, target: str | None = None) -> int:
             "physical_collection": response.physical_collection,
             "embedding_profile_id": response.embedding_profile_id,
             "fallback": response.fallback,
+            "degraded": response.degraded,
             "fallback_reason": response.fallback_reason,
             "score_semantics": response.score_semantics,
         }
@@ -615,6 +621,7 @@ def extend_legacy_memory_parsers(
     explain_parser.add_argument("--v2-path", default=None)
     explain_parser.add_argument("--memory-id", default=None, help="Memory id (v2)")
     explain_parser.add_argument("--text", default="", help="Query text (v2)")
+    explain_parser.add_argument("--type", action="append", help="Memory type filter (v2)")
     explain_parser.add_argument("--tenant-id", default=None)
     explain_parser.add_argument("--project-id", default=None)
     explain_parser.add_argument("--site-id", default=None)

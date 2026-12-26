@@ -88,9 +88,23 @@ _PHYSICAL_UNIT = re.compile(
     r"(?<![a-zA-Z_])(°C|℃|°F|℉|mA|µA|μA|mV|V|摄氏度|毫安|毫伏)(?![\w/])", re.ASCII
 )
 _HISTORICAL_NOTE = re.compile(
-    r"(?:^|[（(。.;；:：]\s*)(?:旧文档|旧版本|已废弃|已弃用|已被[^。！？\n]{0,20}取代|superseded by\b|deprecated\b)",
+    r"(?:^|[（(。.;；:：])[ \t]*(?:旧文档|旧版本|已废弃|已弃用|已被[^。！？\n]{0,20}取代|superseded by\b|deprecated\b)",
     re.IGNORECASE | re.MULTILINE,
 )
+
+
+# These terms deny an observation. Preserve positive fault descriptions
+# such as "joint not reached" and "no frames". Do not rewrite the source.
+_DENIAL = re.compile(
+    r"(?<![a-z0-9_])(?:ruled out|no evidence of|no(?! frames?\b)|not(?! reached\b))"
+    r"(?![a-z0-9_])|并非|不是|未出现|未发生|未发现|未检测到|没有|已排除",
+    re.IGNORECASE,
+)
+
+
+def denies_observation(text: str) -> bool:
+    """Conservatively withhold intervention when a report denies a symptom."""
+    return bool(_DENIAL.search(text))
 
 
 def physical_units(text: str) -> set[str]:
