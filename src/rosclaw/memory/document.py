@@ -90,6 +90,7 @@ _UNIT_ALIAS = {
 _PHYSICAL_UNIT = re.compile(
     r"(?<![a-zA-Z_])(°C|℃|°F|℉|mA|µA|μA|mV|V|摄氏度|毫安|毫伏)(?![\w/])", re.ASCII
 )
+_HAND_INSTANCE = re.compile(r"(?<![a-z0-9_])rh56_(?:left|right)_[0-9]+(?![a-z0-9_])")
 _HISTORICAL_NOTE = re.compile(
     r"(?:^|[（(。.;；:：])[ \t]*(?:旧文档|旧版本|已废弃|已弃用|已被[^。！？\n]{0,20}取代|superseded by\b|deprecated\b)",
     re.IGNORECASE | re.MULTILINE,
@@ -186,6 +187,9 @@ def extract_exact_terms(text: str) -> dict[str, list[str]]:
         hits = {name for match in pattern.finditer(lowered) for name in names[match[0]]}
         if hits:
             found[dim] = [name for name in cfg[dim] if name in hits]
+    # A canonical instance is one identifier, never just a hand direction.
+    if bodies := _HAND_INSTANCE.findall(lowered):
+        found["bodies"] = sorted(set(bodies))
     identifiers = fault_identifiers(text)
     codes = [code for code in cfg["error_codes"] if code in identifiers]
     codes.extend(sorted(code for code in identifiers if code.startswith("-")))

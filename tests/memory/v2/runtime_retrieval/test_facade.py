@@ -574,8 +574,11 @@ def test_strict_fault_checks_current_source_before_reranking() -> None:
 def test_how_requires_current_failure_evidence_before_ranking_and_limit():
     source = InMemoryStructuredStore()
     source.connect()
-    rows = [_failure_row(k, "rh56_left_01", "middle") for k in ("wrong", "missing", "old", "ok")]
+    rows = [_failure_row(k, "rh56_left_01", "middle") for k in ("conflict", "missing", "old", "ok", "updated")]
+    # The index still describes a tracking error. Only the last source
+    # record has both an updated fault field and the corresponding report.
     rows[0].update(failure_type="overcurrent")
+    rows[-1].update(failure_type="overcurrent", document="middle overcurrent")
     rows[1].update(evidence_refs="[]")
     rows[2].update(document="已被新证据取代")
     for row in rows:
@@ -597,7 +600,7 @@ def test_how_requires_current_failure_evidence_before_ranking_and_limit():
             return [c.memory_id for c in result.candidates]
 
         assert hits("中指关节未到位") == ["ok"]
-        assert hits("middle overcurrent") == ["wrong"]
+        assert hits("middle overcurrent") == ["updated"]
         for text in ("", "middle battery overheat", "kubernetes pod eviction",
                      "middle CH340 -110", "middle and thumb joint_not_reached"):
             assert hits(text) == [], text
@@ -886,3 +889,40 @@ def test_scoped_symptom_is_rechecked_after_reranking():
     response = facade.retrieve(query, purpose=RetrievalPurpose.HOW_INTERVENTION)
     assert seen == [(query.text, [row["document"]])]
     assert not response.candidates and not response.allows_history_lookup
+
+
+def test_intervention_rejects_self_contradictory_facts_before_limit():
+    how = RetrievalPurpose.HOW_INTERVENTION
+    rows = [_failure_row(key, "rh56_left_01", "ring") for key in ("foreign", "mixed", "ok")]
+    rows[0].update(document="right ring joint_not_reached")
+    rows[1].update(document="ring joint_not_reached and overcurrent")
+    source = InMemoryStructuredStore()
+    source.connect()
+    for row in rows:
+        source.insert("memory_items", row)
+    index = FakeNativeStore(
+        collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL)
+    )
+    for native in (None, index):
+        facade = build_retrieval_facade(
+            native_store=native, source_store=source, provider_resolver=_resolver(),
+        )
+        query = MemoryQuery(text="ring joint_not_reached", robot_id="r1", limit=3)
+        assert len(facade.retrieve(query).candidates) == 3
+        for limit in (3, 1):
+            query.limit = limit
+            result = facade.retrieve(query, purpose=how)
+            assert [c.memory_id for c in result.candidates] == ["ok"]
+
+
+def test_event_fallback_cannot_ignore_an_instance_conflict():
+    from rosclaw.memory.retrieval import QueryTerms
+
+    request = QueryTerms("right middle joint_not_reached")
+    for report in (
+        "rh56_left_01 right middle joint_not_reached",
+        "rh56_right_02 right middle joint_not_reached",
+        "rh56_right_01 rh56_left_01 right middle joint_not_reached",
+    ):
+        assert not request.supports_failure_text(report)
+    assert request.supports_failure_text("rh56_right_01 right middle joint_not_reached")

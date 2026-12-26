@@ -222,6 +222,30 @@ _TRACKING_SYMPTOM = re.compile(
 )
 
 
+def _matches_body(terms: dict[str, list[str]], body: str | None) -> bool:
+    bodies = terms.get("bodies")
+    hands = terms.get("hands")
+    if bodies and bodies != [body]:
+        return False
+    if not hands:
+        return True
+    if len(hands) != 1:
+        return False
+    if bodies:
+        return bodies[0].startswith(f"rh56_{hands[0]}_")
+    return body == f"rh56_{hands[0]}_01"
+
+
+def _matches_identity(terms: dict[str, list[str]], item: MemoryItem) -> bool:
+    return _matches_body(terms, item.body_id) and all(
+        not terms.get(key) or terms[key] == [actual]
+        for key, actual in (
+            ("failure_types", item.failure_type), ("joints", item.joint_name),
+            ("gestures", item.gesture_name),
+        )
+    )
+
+
 class QueryTerms:
     """Parse each request once, including retries and lexical fallback."""
 
@@ -241,8 +265,12 @@ class QueryTerms:
         self.devices = self.identifiers - set(self.exact.get("error_codes", ()))
         hands = self.exact.get("hands") or []
         bodies = self.exact.get("bodies") or []
-        self.hand_body = f"rh56_{hands[0]}_01" if len(hands) == 1 else None
-        self.wanted_body = self.hand_body or (bodies[0] if bodies else None)
+        self.wanted_body = bodies[0] if len(bodies) == 1 else None
+        if not bodies and len(hands) == 1:
+            self.wanted_body = f"rh56_{hands[0]}_01"
+
+    def matches_body(self, body: str | None) -> bool:
+        return _matches_body(self.exact, body)
 
     def matches_literals(self, text: str) -> bool:
         """Bind all requested device IDs, errno values and signed observations together."""
@@ -259,7 +287,7 @@ class QueryTerms:
             or self.exact.get("failure_types")
             or not query.robot_id or query.robot_id == "unknown"
             or not query.body_id or query.body_id == "unknown"
-            or (self.hand_body and self.hand_body != query.body_id)
+            or not self.matches_body(query.body_id)
             or not scope
             or not scope.joint_name
             or self.exact.get("joints") != [scope.joint_name]
@@ -276,18 +304,14 @@ class QueryTerms:
             item.memory_type not in {"failure", "intervention"}
             or item.outcome != "failure"
             or not SafetyRetrievalPolicy().has_evidence(item)
-            or (self.hand_body and self.hand_body != item.body_id)
-            or len(self.exact.get("hands", [])) > 1
+            or not _matches_identity(self.exact, item)
         ):
             return False
-        for key, actual in (
-            ("joints", item.joint_name), ("gestures", item.gesture_name),
-            ("failure_types", item.failure_type),
-        ):
-            requested = self.exact.get(key)
-            if requested and requested != [actual]:
-                return False
+        # Typed fields and source descriptions must agree even on a full
+        # fault name. Validate before ranking and again at intervention.
         text = f"{item.title}\n{item.document}"
+        if not _matches_identity(extract_exact_terms(text), item):
+            return False
         if self._tracking_symptom and query and query.intervention_scope:
             # A symptom beside a different named failure is not evidence
             # that either one's remedy is appropriate for the combination.
@@ -295,19 +319,7 @@ class QueryTerms:
                 return False
             if not self.exact.get("failure_types") and not self.review_fault(query):
                 return False
-            if not self._consistent_report(text):
-                return False
-            described = extract_exact_terms(text)
-            hands = described.get("hands", [])
-            if hands and (len(hands) != 1 or item.body_id != f"rh56_{hands[0]}_01"):
-                return False
-            return all(
-                not described.get(key) or described[key] == [actual]
-                for key, actual in (
-                    ("failure_types", item.failure_type), ("joints", item.joint_name),
-                    ("gestures", item.gesture_name),
-                )
-            )
+            return self._consistent_report(text)
         return self.supports_failure_text(text, structured=True)
 
     def _consistent_report(self, text: str) -> bool:
@@ -322,13 +334,20 @@ class QueryTerms:
         if not structured:
             # Legacy events have no trustworthy typed identity. Require it
             # in the original event when the request names an entity.
-            fields = ("hands", "joints", "gestures", "failure_types")
-            if any(key in self.exact for key in fields):
-                actual = extract_exact_terms(text)
-                for key in fields:
-                    wanted = self.exact.get(key)
-                    if wanted and (len(wanted) != 1 or actual.get(key) != wanted):
-                        return False
+            fields = ("bodies", "hands", "joints", "gestures", "failure_types")
+            actual = extract_exact_terms(text)
+            if any(len(actual.get(key, ())) > 1 for key in fields):
+                return False
+            # Legacy records have no body column. An explicit instance
+            # must agree with its own hand description and the request.
+            if (bodies := actual.get("bodies")) and (
+                not _matches_body(actual, bodies[0]) or not self.matches_body(bodies[0])
+            ):
+                return False
+            for key in fields:
+                wanted = self.exact.get(key)
+                if wanted and actual.get(key) != wanted:
+                    return False
         if self.exact.get("failure_types") or self.exact.get("error_codes") or self.measurements:
             return True
         # Require corroboration for multi-term symptoms. Count original

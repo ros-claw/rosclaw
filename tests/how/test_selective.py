@@ -763,3 +763,49 @@ def test_shorthand_cannot_promote_a_contradictory_failure_or_a_false_alarm():
     for description in ("index overcurrent", "left index joint_not_reached", "右手中指不到位"):
         candidate.item.document = description
         assert pipeline.decide("index JNR", _regime()).action is InterventionAction.ABSTAIN
+
+
+def test_exact_failure_cannot_override_a_contradiction_in_the_source():
+    candidate = _candidate("source", joint="middle")
+    pipeline, _ = _pipeline(
+        _response([candidate]), [_validated_envelope("source")], choreography=object()
+    )
+    for signature in ("middle joint_not_reached", "中指未到位", "middle JNR"):
+        for description in (
+            "middle overcurrent", "left middle joint_not_reached", "右手拇指不到位",
+            "rh56_left_01 middle joint_not_reached", "RH56_RIGHT_02 middle joint_not_reached",
+            "middle joint_not_reached and overcurrent",
+        ):
+            candidate.item.document = description
+            result = pipeline.decide(signature, _regime())
+            assert result.action is InterventionAction.ABSTAIN, (signature, description)
+            assert not result.suggested_patch and not result.selected_memory_id
+
+
+def test_canonical_hand_instance_in_prompt_is_a_constraint_not_a_hint():
+    pipeline, _ = _pipeline(
+        _response([_candidate("source")]), [_validated_envelope("source")], choreography=object()
+    )
+    for prompt in (
+        "rh56_left_01 middle joint_not_reached",
+        "RH56_RIGHT_02中指未到位",
+        "rh56_right_01 rh56_left_01 middle joint_not_reached",
+        "rh56_left_01 right middle JNR",
+    ):
+        result = pipeline.decide(prompt, _regime())
+        assert result.action is InterventionAction.ABSTAIN, prompt
+        assert not result.suggested_patch and not result.selected_memory_id
+    for prompt in ("RH56_RIGHT_01中指不到位", "rh56_right_01 right middle joint_not_reached"):
+        assert pipeline.decide(prompt, _regime()).action is InterventionAction.APPLY
+
+
+def test_prompt_alone_cannot_supply_the_active_body():
+    pipeline, _ = _pipeline(
+        _response([_candidate("source")]), [_validated_envelope("source")], choreography=object()
+    )
+    for prompt in ("rh56_right_01 middle joint_not_reached", "right middle JNR"):
+        result = pipeline.decide(prompt, _regime(body_id=None))
+        assert result.action is InterventionAction.ABSTAIN
+        assert result.reason_codes == [REASON_NO_SAME_BODY_MEMORY]
+        assert not result.selected_memory_id and not result.suggested_patch
+    assert not pipeline._facade.calls

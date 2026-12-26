@@ -103,7 +103,7 @@ class SelectiveInterventionPipeline:
         limit: int = 5,
     ) -> SelectiveInterventionDecision:
         terms = QueryTerms(failure_signature)
-        body = body_id or regime.body_id or terms.hand_body
+        body = body_id or regime.body_id
         joint = joint_name or regime.joint_name or (terms.exact.get("joints") or [None])[0]
         retrieval_confidence = 0.0
 
@@ -158,10 +158,10 @@ class SelectiveInterventionPipeline:
 
         # Never resolve contradictory caller and operating identities by precedence.
         if (
-            not body or body == "unknown" or not regime.robot_id
+            not body or body == "unknown" or not regime.robot_id or regime.robot_id == "unknown"
             or (robot_id and robot_id != regime.robot_id)
             or (regime.body_id and regime.body_id != body)
-            or (terms.hand_body and terms.hand_body != body)
+            or not terms.matches_body(body)
         ):
             return _verdict(InterventionAction.ABSTAIN, [REASON_NO_SAME_BODY_MEMORY])
         if (regime.joint_name and regime.joint_name != joint) or (

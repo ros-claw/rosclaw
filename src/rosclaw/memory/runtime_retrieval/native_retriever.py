@@ -176,9 +176,9 @@ class VersionedNativeRetriever:
                 f"recovery_hint x{INTERVENTION_ACTIONABILITY_BOOST}"
             )
 
-        constrained = terms.hand_body is not None and "body_id" not in filters
+        constrained = terms.wanted_body is not None and "body_id" not in filters
         if constrained:
-            filters["body_id"] = terms.hand_body
+            filters["body_id"] = terms.wanted_body
 
         # Retry only changes metadata constraints, never the query embedding.
         vector = provider.encode_queries([text])[0] if provider is not None else None

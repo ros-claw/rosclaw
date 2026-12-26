@@ -257,3 +257,30 @@ def test_scoped_shorthand_survives_real_bm25_without_upgrading_fault_identity(ac
     assert response.candidates[0].failure_type_match is None
     for text in ("right middle JNR", "左手中指JNR已排除", "左手中指JNR EBUSY"):
         assert not lookup(text).candidates
+
+
+def test_real_bm25_cannot_use_a_conflicting_instance_or_description(active_collection):
+    client, _ = active_collection
+    manager = VersionedCollectionManager(client, FakeProvider(FAKE_PROFILE))
+    base = dict(_records()[0], evidence_refs='["evt"]')
+    rows = [
+        dict(base, id="wrong-fault", document="middle overcurrent"),
+        dict(base, id="wrong-instance", document="rh56_left_02 middle joint_not_reached"),
+        dict(base, id="wrong-side", document="右手中指未到位"),
+        base,
+    ]
+    manager.build("memory_items", rows, analyzer="ik")
+    manager.activate("memory_items", analyzer="ik")
+    facade = build_retrieval_facade(native_store=client)
+
+    def lookup(text):
+        response = facade.retrieve(
+            MemoryQuery(text=text, robot_id="r1", body_id="rh56_left_01", outcome="failure"),
+            purpose=RetrievalPurpose.HOW_INTERVENTION,
+        )
+        assert response.retrieval_mode == MODE_ACTIVE_BM25
+        return [c.memory_id for c in response.candidates]
+
+    assert lookup("rh56_left_01 middle joint_not_reached") == [base["id"]]
+    for text in ("RH56_LEFT_02中指未到位", "rh56_right_01 middle joint_not_reached"):
+        assert not lookup(text)
