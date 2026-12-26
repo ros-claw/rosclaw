@@ -1493,6 +1493,7 @@ class RuntimeClient:
         proposal_id = ""
         generation = None
         admitted = False
+        original_ref = None
         owns_session = creation_id is None
         supervisor = None
         session_closed = False
@@ -1536,7 +1537,11 @@ class RuntimeClient:
             )
             if supervised:
                 supervisor = self._action_supervisors[action.action_id]
+
+            from rosclaw.operator.protocol import form_review_digest
+
             decision_params = {
+                "review_digest": form_review_digest(action, card["display"]),
                 "expected_daemon_instance_id": generation,
                 "request_id": proposal_id,
                 "action_intent_hash": expected_hash,
@@ -1576,7 +1581,6 @@ class RuntimeClient:
                 raise RuntimeError("rosclaw-operatord did not approve the exact MCP action")
             admitted = True
             admitted_action = decision.get("action")
-            original_ref = None
             if isinstance(daemon_client, DaemonClient):
                 if not isinstance(admitted_action, dict) or admitted_action.get("action_id") != action.action_id:
                     raise ValueError("Missing confirmed ticket")
@@ -1604,6 +1608,8 @@ class RuntimeClient:
                     details={
                         "action_id": action.action_id,
                         "request_id": proposal_id,
+                        "daemon_instance_id": generation,
+                        **({"action_ref": original_ref} if original_ref is not None else {}),
                         "dispatch_state": "UNKNOWN",
                     },
                 ) from exc
@@ -1686,13 +1692,20 @@ class RuntimeClient:
             return client.get_action_status(action.action_id, expected_action_ref=original_ref)
 
         def checked(ticket: dict[str, Any]) -> dict[str, Any]:
-            if (
+            if strict:
+                try:
+                    check_action_ticket(ticket, action)
+                except DaemonRequestError as exc:
+                    raise ValueError("Confirmed ticket contradicts the submitted action") from exc
+            elif (
                 ticket.get("action_id") != action.action_id
-                or (original_ref is not None and ticket.get("action_ref") != original_ref)
-                or ticket.get("action_intent_hash", None if strict else expected_hash) != expected_hash
-                or ticket.get("session_id", None if strict else action.session_id) != action.session_id
-                or ticket.get("execution_mode", None if strict else action.execution_mode.value)
-                != action.execution_mode.value
+                or ticket.get("session_id", action.session_id) != action.session_id
+                or ticket.get("execution_mode", action.execution_mode.value) != action.execution_mode.value
+            ):
+                raise ValueError("Confirmed ticket does not match the original action")
+            if (
+                original_ref is not None and ticket.get("action_ref") != original_ref
+                or ticket.get("action_intent_hash", expected_hash) != expected_hash
             ):
                 raise ValueError("Confirmed ticket does not match the original action")
             return ticket
@@ -1796,7 +1809,10 @@ class RuntimeClient:
         raise MCPError(
             "OPERATOR_DECISION_UNKNOWN",
             "The broker response was lost. Query the original proposal and action IDs.",
-            details={"request_id": proposal_id, "action_id": action.action_id},
+            details={
+                "request_id": proposal_id, "action_id": action.action_id,
+                "daemon_instance_id": generation,
+            },
         )
 
     async def defer_operator_action(

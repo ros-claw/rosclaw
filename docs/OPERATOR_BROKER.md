@@ -121,10 +121,22 @@ The new RPCs are `operator.proposal.cancel_bound` and
 `approvals.confirm_mcp_form_bound`. Legacy withdrawal and form confirmation
 are rejected. Clients must never fall back to an ID-only mutation.
 
+The same-account form now shows the action ID and pins the original display
+and envelope before handing control to the host. The internal confirmation
+RPC requires a `review_digest` over the display and the envelope with caller
+approval claims removed. The MCP adapter supplies this field. The operator
+service rechecks it against the daemon challenge before signing. An older
+host that omits the digest cannot confirm a form with the updated service.
+The digest grants no authority. Independent terminal review still obtains
+the command directly from the daemon.
+
 If a response is lost, the review command queries the same proposal once
 and checks the signed decision. A late receipt describes an earlier decision.
 It grants no new authority. For `OPERATOR_DECISION_UNKNOWN` check the
-original proposal and action IDs. Never resubmit movement to find out.
+original proposal and action IDs. Use the saved `daemon_instance_id` as
+`expected_daemon_instance_id` and the original `action_ref`, when available,
+as `expected_action_ref`. A contradictory scheduler ticket can leave the
+outcome unknown even after approval. Never resubmit movement to find out.
 A daemon restart invalidates pending decisions. Use `get_approval_status`
 with the original request ID, including after a restart or eviction from
 the pending queue. The daemon reads its authenticated control ledger.

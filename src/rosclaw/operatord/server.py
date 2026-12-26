@@ -11,17 +11,14 @@ import stat
 from pathlib import Path
 from typing import Any
 
-from rosclaw.contracts.operator.decision import (
-    ACCEPT,
-    DecisionChallengeV1,
-    key_fingerprint,
-    verify_decision,
-)
-from rosclaw.daemon.client import request_stop
+from rosclaw.contracts.common import fact_json
+from rosclaw.contracts.operator.decision import ACCEPT, verify_decision
+from rosclaw.daemon.client import check_action_ticket, request_stop
 from rosclaw.daemon.protocol import valid_action_ref, valid_daemon_instance_id
+from rosclaw.operator.protocol import form_review_digest
 from rosclaw.operator.transport import MAX_REQUEST_BYTES, peer_credentials
 from rosclaw.operatord.enrollment import OperatorIdentity, load_identity
-from rosclaw.operatord.review import sign_decision
+from rosclaw.operatord.review import checked_challenge, sign_decision
 from rosclaw.utils.files import parse_json_object, private_directory
 
 
@@ -101,32 +98,31 @@ class OperatorDaemon:
                 return {"ok": False, "error": "action_intent_hash_mismatch"}
             if str(proposal.get("execution_mode", "")) != "REAL":
                 return {"ok": False, "error": "MCP form confirmation requires REAL mode"}
-            challenge_raw = await asyncio.to_thread(self._daemon.get_operator_challenge, request_id)
-            challenge = DecisionChallengeV1.from_dict(dict(challenge_raw["challenge"]))
-        except (DaemonClientError, ValueError, KeyError) as exc:
-            return {"ok": False, "error": f"daemon challenge unavailable: {exc}"}
-        if challenge.daemon_instance_id != generation:
-            return {"ok": False, "error": "daemon_instance_id_mismatch"}
-        if challenge.proposal_id != request_id:
-            return {"ok": False, "error": "proposal_id_mismatch"}
-        if challenge.canonical_args_hash != expected_intent:
-            return {"ok": False, "error": "canonical_args_hash_mismatch"}
-
-        try:
             if (
-                challenge.execution_mode != "REAL"
-                or challenge.payload() != challenge_raw["challenge"]
+                status["permit_exposed"] is not False
+                or proposal.get("bound_review", False) is not False
+                or proposal["origin"]["uid"] != os.geteuid()
+                or proposal["client_reference"] != {}
                 or getattr(self._daemon, "expected_daemon_uid", None) not in {None, os.geteuid()}
             ):
                 raise ValueError("separate operator review required")
+            response = await asyncio.to_thread(self._daemon.get_operator_challenge, request_id)
             daemon = await asyncio.to_thread(self._daemon.daemon_identity)
+            challenge, envelope = checked_challenge(response, daemon, request_id)
             public = daemon["public_key_pem"]
-            if daemon["daemon_instance_id"] != challenge.daemon_instance_id or daemon[
-                "daemon_key_id"
-            ] != key_fingerprint(public):
-                raise ValueError("daemon identity mismatch")
+            if (
+                fact_json(proposal) != fact_json(response["proposal"])
+                or challenge.daemon_instance_id != generation
+                or challenge.canonical_args_hash != expected_intent
+                or envelope.session_id != envelope.action_id
+                or params.get("review_digest") != form_review_digest(envelope, proposal["display"])
+            ):
+                raise ValueError("mismatched form approval")
             proof = sign_decision(self._identity, challenge, ACCEPT, "mcp-form-elicitation")
-        except (DaemonClientError, ValueError, TypeError, KeyError, AttributeError):
+        except (
+            DaemonClientError, ValueError, TypeError, KeyError, AttributeError,
+            ArithmeticError, RecursionError,
+        ):
             return {"ok": False, "error": "daemon challenge cannot be verified"}
         reason = str(params.get("reason") or "operator accepted exact MCP form")
         requested_principal = str(params.get("requested_principal") or principal)
@@ -153,16 +149,10 @@ class OperatorDaemon:
                 submission["decision_receipt"], proof, requested_principal, public
             )
             action = submission["action"]
-            if (
-                not proposal.get("action_id")
-                or action["action_id"] != proposal["action_id"]
-                or not valid_action_ref(action.get("action_ref"))
-                or action["action_intent_hash"] != expected_intent
-                or action["execution_mode"] != "REAL"
-                or action["capability_id"] != challenge.capability_id
-            ):
-                raise ValueError
-        except (ValueError, TypeError, KeyError, AttributeError):
+            check_action_ticket(action, envelope)
+            if not valid_action_ref(action.get("action_ref")):
+                raise ValueError("Missing submission reference")
+        except (DaemonClientError, ValueError, TypeError, KeyError, AttributeError):
             return {
                 "ok": False,
                 "error_code": "OPERATOR_DECISION_UNKNOWN",

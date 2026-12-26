@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from rosclaw.contracts.common import fact_json
 from rosclaw.contracts.operator.decision import (
     ACCEPT,
     DECLINE,
@@ -20,8 +21,7 @@ from rosclaw.contracts.operator.decision import (
 )
 from rosclaw.daemon.client import DaemonClient, DaemonClientError
 from rosclaw.kernel import ActionEnvelope, AuthorizationContext
-from rosclaw.kernel.contracts import action_intent_hash
-from rosclaw.operator.protocol import proposal_challenge
+from rosclaw.operator.protocol import check_proposal, proposal_challenge
 from rosclaw.operatord import human
 from rosclaw.operatord.enrollment import OperatorIdentity
 
@@ -35,25 +35,24 @@ class Card:
     expires: datetime
 
 
-def _card(client: DaemonClient, request_id: str, uid: int) -> Card:
-    daemon_uid = client.expected_daemon_uid
-    if daemon_uid is None or uid == daemon_uid:
-        raise ValueError("Pin ROSCLAW_DAEMON_UID to the separate daemon service account")
-    daemon = client.daemon_identity()
-    public = daemon["public_key_pem"]
-    public_key_from_pem(public)
-    response = client.get_operator_challenge(request_id)
+def checked_challenge(
+    response: dict[str, Any], daemon: dict[str, Any], request_id: str
+) -> tuple[DecisionChallengeV1, ActionEnvelope]:
+    """Verify the pending daemon record and exact action before either review channel signs."""
     proposal = response["proposal"]
     challenge = DecisionChallengeV1.from_dict(response["challenge"])
     envelope = ActionEnvelope.from_dict(response["action"])
-    data = envelope.to_dict()
+    public = daemon["public_key_pem"]
+    public_key_from_pem(public)
     origin = proposal["origin"]["uid"]
     issued = datetime.fromisoformat(challenge.issued_at)
     expires = datetime.fromisoformat(challenge.expires_at)
+    check_proposal(
+        proposal, envelope, uid=origin, display=proposal["display"],
+        reference=proposal["client_reference"],
+    )
     if (
-        type(origin) is not int
-        or origin < 0
-        or origin in {daemon_uid, uid}
+        origin < 0
         or proposal["request_id"] != request_id
         or proposal["state"] not in {"CREATED", "PRESENTED"}
         or proposal["decision_receipt"] is not None
@@ -62,28 +61,28 @@ def _card(client: DaemonClient, request_id: str, uid: int) -> Card:
         or challenge != proposal_challenge(proposal, challenge.challenge_nonce)
         or challenge.execution_mode not in ("SHADOW", "REAL")
         or daemon["daemon_key_id"] != key_fingerprint(public)
-        or not daemon["daemon_instance_id"]
         or challenge.daemon_instance_id != daemon["daemon_instance_id"]
         or not issued <= datetime.now(UTC) < expires
-        or envelope.deadline_at is None
-        or expires > envelope.deadline_at
         or envelope.authorization != AuthorizationContext()
-        or action_intent_hash(envelope) != challenge.canonical_args_hash
-        or data != response["action"]
-        or any(
-            data[k] != proposal[k]
-            for k in (
-                "action_id",
-                "body_id",
-                "body_snapshot_hash",
-                "capability_id",
-                "execution_mode",
-                "risk_class",
-                "deadline_at",
-            )
-        )
+        or fact_json(envelope.to_dict()) != fact_json(response["action"])
     ):
         raise ValueError("Mismatched or expired operator challenge")
+    return challenge, envelope
+
+
+def _card(client: DaemonClient, request_id: str, uid: int) -> Card:
+    daemon_uid = client.expected_daemon_uid
+    if daemon_uid is None or uid == daemon_uid:
+        raise ValueError("Pin ROSCLAW_DAEMON_UID to the separate daemon service account")
+    daemon = client.daemon_identity()
+    response = client.get_operator_challenge(request_id)
+    challenge, envelope = checked_challenge(response, daemon, request_id)
+    public = daemon["public_key_pem"]
+    origin = response["proposal"]["origin"]["uid"]
+    if origin in {daemon_uid, uid}:
+        raise ValueError("Independent operator required")
+    expires = datetime.fromisoformat(challenge.expires_at)
+    data = envelope.to_dict()
     # Never present caller-written display strings as a description of the command.
     del data["authorization"]
     body = json.dumps(
@@ -169,6 +168,7 @@ _REVIEW_FAILURES = (
     TypeError,
     KeyError,
     OSError,
+    ArithmeticError,
     AttributeError,
     RecursionError,
 )

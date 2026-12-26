@@ -23,6 +23,7 @@ class FakeBackend:
             "state": "QUEUED",
             "action_id": "action-1",
             "permit_id": "must-not-leak",
+            "nested": {"review_digest": "must-not-leak"},
             "operator_confirmation": {"permit_injected": True},
         }
 
@@ -118,6 +119,7 @@ async def test_accept_dispatches_and_redacts_internal_control_plane_fields() -> 
     assert result["state"] == "QUEUED"
     assert result["interaction"]["decision"] == "CONFIRMED"
     assert "permit" not in str(result).lower()
+    assert "must-not-leak" not in str(result)
     assert "sha256:private" not in str(result)
     assert backend.confirmed == 1
     assert context.progress == [0.1, 0.5, 1.0]
@@ -310,3 +312,25 @@ async def test_elicitation_uses_the_digest_from_before_the_form_was_shown():
         ChangedDuringForm(), prepared_action=object(), approval_request=approval
     )
     assert received == ["sha256:private"]
+
+
+@pytest.mark.parametrize("change", ["none", "other", "malformed"])
+def test_unknown_confirmation_keeps_only_valid_pins_from_the_same_action(change):
+    from rosclaw.interaction.results import unknown_outcome
+
+    details = {
+        "request_id": "proposal-1",
+        "action_id": "action-2" if change == "other" else "action-1",
+        "action_ref": "ref_" + "a" * 32,
+        "daemon_instance_id": "daemon_" + "b" * 32,
+        "review_digest": "private",
+    }
+    if change == "malformed":
+        details.update(action_ref="private", daemon_instance_id="private")
+    result = unknown_outcome("action-1", details=details)
+    assert "private" not in str(result)
+    for key in ("action_ref", "daemon_instance_id"):
+        if change == "none":
+            assert result[key] == details[key]
+        else:
+            assert key not in result

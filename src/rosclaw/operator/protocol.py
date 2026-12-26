@@ -15,7 +15,7 @@ from rosclaw.contracts.operator.decision import (
     compute_display_hash,
     verify_decision,
 )
-from rosclaw.kernel import ActionEnvelope
+from rosclaw.kernel import ActionEnvelope, AuthorizationContext
 from rosclaw.kernel.contracts import action_intent_hash
 
 if TYPE_CHECKING:
@@ -203,6 +203,15 @@ def check_proposal(
         or not proposal["daemon_instance_id"]
     ):
         raise ValueError("Mismatched operator proposal")
+
+
+def form_review_digest(action: ActionEnvelope, display: dict[str, Any]) -> str:
+    """Bind the exact host submission, mirroring daemon removal of approval claims."""
+    from rosclaw.contracts.common import fact_digest
+
+    data = action.to_dict()
+    data["authorization"] = AuthorizationContext().to_dict()
+    return fact_digest({"action": data, "display": display})
 
 
 def proposal_challenge(proposal: dict[str, Any], nonce: str) -> DecisionChallengeV1:

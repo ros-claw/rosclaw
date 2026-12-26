@@ -194,6 +194,7 @@ def test_terminal_review_decision_and_reconciliation(pending, monkeypatch, capsy
         "nonce",
         "revoked",
         "unknown_authority",
+        "swapped_action_id",
     ],
 )
 def test_review_fails_before_signing_any_unbound_or_stale_action(pending, case, monkeypatch):
@@ -225,6 +226,8 @@ def test_review_fails_before_signing_any_unbound_or_stale_action(pending, case, 
             payload["challenge"]["challenge_nonce"] = "B" * 43
         elif case == "same_user":
             payload["proposal"]["origin"]["uid"] = identity.uid
+        elif case == "swapped_action_id":
+            payload["proposal"]["action_id"] = payload["action"]["action_id"] = "other"
         elif case == "unknown_authority":
             payload["action"]["authorization"]["approved"] = True
         elif case == "nonce":

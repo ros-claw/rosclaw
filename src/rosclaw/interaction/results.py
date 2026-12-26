@@ -25,6 +25,7 @@ _PRIVATE_RESULT_KEYS = {
     "decision_receipt",
     "operator_confirmation",
     "operator_principal",
+    "review_digest",
     "session_created_by_request",
     "session_id",
 }
@@ -88,6 +89,8 @@ def unknown_outcome(
     code: str = "OUTCOME_UNKNOWN",
 ) -> dict[str, Any]:
     """Keep the original lookup keys. Never echo raw broker errors or nested payloads."""
+    from rosclaw.daemon.protocol import valid_action_ref, valid_daemon_instance_id
+
     result = {
         "ok": False,
         "action_id": action_id,
@@ -97,7 +100,8 @@ def unknown_outcome(
         "error_code": code if re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code) else "OUTCOME_UNKNOWN",
         "message": (
             "Submission is uncertain. Read get_action_status for the original action_id "
-            "and get_approval_status if a request_id is present. Do not resubmit."
+            "and get_approval_status if a request_id is present. Use the original action_ref "
+            "and daemon_instance_id when available. Do not resubmit."
         ),
         "usable_for_real_execution": False,
     }
@@ -105,6 +109,10 @@ def unknown_outcome(
         request_id = details.get("request_id")
         if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
             result["request_id"] = request_id
+            if valid_daemon_instance_id(details.get("daemon_instance_id")):
+                result["daemon_instance_id"] = details["daemon_instance_id"]
+        if valid_action_ref(details.get("action_ref")):
+            result["action_ref"] = details["action_ref"]
     return result
 
 

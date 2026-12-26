@@ -35,7 +35,10 @@ def boundary(tmp_path, monkeypatch):
     gateway = ActionGateway()
     gateway.register_executor(_ACTION["capability_id"], ExecutionMode.SHADOW, execute)
     runtime = SimpleNamespace(
-        submit_action=gateway.submit, action_gateway=gateway, stop=lambda: None
+        submit_action=gateway.submit,
+        action_gateway=gateway,
+        request_emergency_stop=lambda *args, **kwargs: {"physical_evidence": False},
+        stop=lambda: None,
     )
     service = DaemonControlPlane(runtime=runtime)
     socket_path = tmp_path / "d.sock"
@@ -288,4 +291,44 @@ async def test_host_exit_drains_owned_sessions_without_flooding_daemon(boundary,
         assert sorted(dispatched) == sorted(owned)
     finally:
         gate.set()
+        await facade.aclose()
+
+
+@pytest.mark.parametrize("fault", ["lease", "evidence", "body", "capability", "deadline", "state"])
+async def test_inconsistent_terminal_ticket_cannot_describe_the_accepted_action(
+    boundary, monkeypatch, fault
+):
+    facade, client, _, dispatched = boundary
+    wait = client.wait_for_action
+    original = []
+
+    def altered(*args, **kwargs):
+        ticket = wait(*args, **kwargs)
+        original.append(ticket["action_ref"])
+        if fault == "lease":
+            ticket["action_lease"]["ttl_ms"] += 1
+        elif fault == "evidence":
+            ticket["required_evidence"] = "REQUESTED"
+        elif fault == "deadline":
+            ticket["deadline_at"] = "2099-01-01T00:00:00Z"
+        elif fault == "state":
+            ticket["scheduler_state"] = "RUNNING"
+        else:
+            # Even a consistent ticket and receipt must match the submitted envelope.
+            key = fault + "_id"
+            ticket[key] = ticket["receipt"][key] = "another"
+        return ticket
+
+    monkeypatch.setattr(client, "wait_for_action", altered)
+    try:
+        with pytest.raises(MCPError) as error:
+            await facade.request_action(**_ACTION, action_id="accepted-once")
+        assert error.value.code == "OUTCOME_UNKNOWN"
+        assert error.value.details["action_id"] == "accepted-once"
+        assert [error.value.details["action_ref"]] == original
+        ticket = client.get_action_status("accepted-once", expected_action_ref=original[0])
+        assert ticket["state"] == "FINISHED"
+        assert ticket["receipt"]["final_state"] == "COMPLETED"
+        assert dispatched == ["accepted-once"]
+    finally:
         await facade.aclose()

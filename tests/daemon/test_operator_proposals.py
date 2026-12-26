@@ -506,6 +506,7 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
         "lost_decision_frame",
         "terminal",
         "terminal_wrong_session",
+        "terminal_inconsistent_budget",
     ],
 )
 async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
@@ -564,7 +565,7 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
             monkeypatch.setattr(broker_client, "decide_operator_proposal", decide_and_drop_reply)
 
         async def approve(params):
-            if confirmation_path == "lost_ack":
+            if confirmation_path in {"lost_ack", "terminal_inconsistent_budget"}:
                 return await operator_call(broker_socket, "approvals.confirm_mcp_form_bound", params)
             result = await asyncio.to_thread(
                 decide_via_proof,
@@ -621,6 +622,33 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
             deadline_at=datetime.now(UTC) + timedelta(seconds=45),
         )
         try:
+            if confirmation_path == "terminal_inconsistent_budget":
+                from rosclaw.mcp.schemas.common import MCPError
+
+                wait = client.wait_for_action
+                refs = []
+
+                def inconsistent(*args, **kwargs):
+                    result = wait(*args, **kwargs)
+                    refs.append(result["action_ref"])
+                    result["action_lease"]["ttl_ms"] += 1
+                    return result
+
+                monkeypatch.setattr(client, "wait_for_action", inconsistent)
+                with pytest.raises(MCPError) as error:
+                    await facade.confirm_operator_action(
+                        prepared, principal_id="operator-1",
+                        confirmation={"accepted": True, **prepared.approval_request},
+                    )
+                assert error.value.code == "OUTCOME_UNKNOWN"
+                assert error.value.details["action_id"] == prepared.action.action_id
+                assert error.value.details["daemon_instance_id"] == prepared.form_generation
+                assert [error.value.details["action_ref"]] == refs
+                actual = client.get_action_status(prepared.action.action_id, expected_action_ref=refs[0])
+                assert actual["state"] == "FINISHED"
+                assert dispatches == [prepared.action.action_id]
+                assert len(ledger.events(event_type="ACTION_SUBMITTED")) == 1
+                return
             if confirmation_path == "deferred":
                 proposal = await facade.defer_operator_action(prepared)
                 await approve({"request_id": proposal["proposal"]["request_id"]})
