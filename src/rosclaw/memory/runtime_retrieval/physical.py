@@ -675,22 +675,30 @@ def retrieve_physical(
         report["status"] = "PARTIAL" if omissions else "FOUND"
     else:
         report["status"] = "ABSTAIN"
-    if query.include_powercontext and "powercontext" in omissions and report["hits"]:
-        # A link failure must not evict a fact that already fit. Only the routing
-        # summaries are redundant with the hit's experts and explicit omissions.
-        for field in ("selected_experts", "expert_status"):
-            if _size(report) <= query.max_bytes:
-                break
-            del report[field]
-    if _size(report) > query.max_bytes:
-        return {
-            "schema_version": report["schema_version"],
-            "scope_id": trusted_scope_id,
-            "body_id": query.body_id,
-            "status": "CONTEXT_BUDGET_INSUFFICIENT",
-            "authorization_granted": False,
-        }
-    return report
+    return fit_physical_report(report, query.max_bytes)
+
+
+def fit_physical_report(report: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Preserve evidence and explicit omissions before redundant routing summaries."""
+    if _size(report) <= limit:
+        return report
+    compact = report.copy()
+    for field in ("selected_experts", "expert_status"):
+        compact.pop(field, None)
+        if _size(compact) <= limit:
+            return compact
+    failure = {
+        "schema_version": report["schema_version"],
+        "status": "CONTEXT_BUDGET_INSUFFICIENT",
+        "authorization_granted": False,
+        "usable_for_real_execution": False,
+    }
+    # Two valid multi-byte identifiers can exceed the entire budget.
+    if "scope_id" in report and "body_id" in report:
+        scoped = {**failure, "scope_id": report["scope_id"], "body_id": report["body_id"]}
+        if _size(scoped) <= limit:
+            return scoped
+    return failure
 
 
 def _link_artifact(

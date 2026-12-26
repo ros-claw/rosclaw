@@ -731,3 +731,61 @@ def test_powercontext_plugins_are_available_without_loading_the_server(monkeypat
     assert path.is_absolute()
     assert (path / "rosclaw-physical-source" / "plugin.py").is_file()
     assert (path / "rosclaw-physical-memory" / "plugin.py").is_file()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+async def test_mcp_exact_budget_includes_execution_flags(monkeypatch, linked):
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    store = Store()
+
+    def read(request):
+        return build_retrieval_facade().retrieve_physical(
+            request, store=store, trusted_scope_id="lab",
+            artifact_lookup=lambda *_: {"results": [artifact(store)]},
+        )
+
+    monkeypatch.setattr("rosclaw.memory.physical_cli.query_configured_physical_memory", read)
+    request = query(include_powercontext=linked)
+    direct = read(request)
+    # Reuse the original SQL or linked payload budget, before the MCP flag.
+    payload = {k: v for k, v in direct.items() if k != "usable_for_real_execution"}
+    cap = len(json.dumps(payload, ensure_ascii=False).encode())
+    result = await _query_physical_memory({**request.model_dump(mode="json"), "max_bytes": cap})
+    assert result["hits"] == direct["hits"]
+    assert result["usable_for_real_execution"] is result["authorization_granted"] is False
+    assert len(json.dumps(result, ensure_ascii=False).encode()) <= cap
+
+
+def test_budget_error_fits_even_when_identifiers_alone_are_too_large():
+    request = query(body_id="🌐" * 160, max_bytes=1024)
+    report = build_retrieval_facade().retrieve_physical(request, trusted_scope_id="🌎" * 160)
+    assert report["status"] == "CONTEXT_BUDGET_INSUFFICIENT"
+    assert report["authorization_granted"] is False
+    assert len(json.dumps(report, ensure_ascii=False).encode()) <= request.max_bytes
+
+
+@pytest.mark.parametrize("status", ["FOUND", "ARTIFACT_WITHDRAWN", "SOURCE_UNAVAILABLE"])
+async def test_mcp_source_citations_only_for_verified_links(monkeypatch, status):
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    store = Store()
+    report = retrieve(store, lambda *_: {"results": [artifact(store)]})
+    if status != "FOUND":
+        report["hits"][0].pop("powercontext")
+        report["hits"][0]["experts"].remove("powercontext")
+        report["status"] = "PARTIAL"
+        report["expert_status"]["powercontext"] = status
+        report["omissions"]["powercontext"] = status
+    monkeypatch.setattr(
+        "rosclaw.memory.physical_cli.query_configured_physical_memory", lambda _: report
+    )
+    result = await _query_physical_memory(query().model_dump(mode="json"))
+    assert result["hits"] == report["hits"] and result["omissions"] == report["omissions"]
+    if status == "FOUND":
+        assert "powercontext.source_id" in result["guidance"]
+        assert "artifact_id" in result["guidance"] and "revision" in result["guidance"]
+    else:
+        assert "omissions.powercontext" in result["guidance"]
+        assert "source_id" not in result["guidance"]
+        assert ("withdrawn" in result["guidance"]) == (status == "ARTIFACT_WITHDRAWN")

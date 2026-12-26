@@ -290,6 +290,7 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     and event_id before sampling pixels. See the robot skill for examples.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory
+    from rosclaw.memory.runtime_retrieval.physical import fit_physical_report
 
     try:
         request = PhysicalMemoryQuery.model_validate(query)
@@ -359,6 +360,23 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             "answers. Do not broaden filters or switch to sensor data for documents. "
             "This result does not establish that an event never happened."
         )
+    elif request.include_powercontext and result.get("hits"):
+        reason = result["omissions"].get("powercontext")
+        if reason:
+            guidance = (
+                "Report omissions.powercontext and cite the historical SQL evidence separately. "
+                + (
+                    "The artifact was withdrawn. Do not use it to support a recommendation."
+                    if reason == "ARTIFACT_WITHDRAWN"
+                    else "The link is unverified. Do not infer withdrawal or cite a Source."
+                )
+            )
+        elif any("powercontext" in hit for hit in result["hits"]):
+            guidance = (
+                "For the linked hit only, cite powercontext.source_id for the original Source "
+                "and artifact_id with revision for the artifact. Keep these separate from "
+                "value.action_id and evidence.evidence_id."
+            )
     elif (
         result["status"] == "FOUND"
         and request.episode_search is not None
@@ -374,7 +392,7 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
         enriched = {**response, "guidance": guidance}
         if len(json.dumps(enriched, ensure_ascii=False).encode()) <= request.max_bytes:
             return enriched
-    return response
+    return fit_physical_report(response, request.max_bytes)
 
 
 def _recording_search_hint(query: dict[str, Any]) -> str:
