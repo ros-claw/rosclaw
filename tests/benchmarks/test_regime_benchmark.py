@@ -315,3 +315,20 @@ def test_cli_rejects_incorrect_suggestion_even_if_historical_gate_passes(tmp_pat
     assert runner.main() == 1
     report = json.loads((tmp_path / "metrics.json").read_text())["all"]
     assert report["original_gate_passed"] and report["suggest_misses"] == [bad["query_id"]]
+
+
+def test_source_gesture_survives_projection_without_becoming_an_observed_gesture():
+    from run_regime_benchmark import _rows_for_native
+
+    memories, _ = corpus()
+    memory = next(m for m in memories if m["memory_id"] == "mem_left_middle_jnr")
+    assert " OK " in memory["document"]
+    (projected,) = _rows_for_native([memory])
+    assert projected["gesture_name"] == "ok"
+    cases = [q for q in _all_queries() if q["query_id"] in {"q_cold_left_middle", "hq_rh56_034"}]
+    assert len(cases) == 2
+    for decision in run_queries(cases):
+        assert decision["selected_memory_id"] == memory["memory_id"]
+        assert decision["decision"] == "ABSTAIN"
+    conflict = {**cases[0], "text": "左手 rock 中指不到位"}
+    assert run_queries([conflict])[0]["selected_memory_id"] is None

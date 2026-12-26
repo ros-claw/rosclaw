@@ -69,6 +69,7 @@ def _memory(
     document: str,
     hint: str,
     category: str,
+    gesture: str | None = None,
 ) -> dict[str, Any]:
     return {
         "memory_id": memory_id,
@@ -77,6 +78,7 @@ def _memory(
         "session_id": session,
         "body_id": body,
         "joint_name": joint,
+        "gesture_name": gesture,
         "failure_type": failure_type,
         "title": title,
         "document": document,
@@ -182,6 +184,7 @@ def corpus() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
             body="rh56_left_01",
             joint="middle",
             failure_type="joint_not_reached",
+            gesture="ok",
             title="左手 middle 未到位",
             document="左手 middle joint_not_reached，左手 OK 几何接触异常",
             hint="检查左手接触几何",

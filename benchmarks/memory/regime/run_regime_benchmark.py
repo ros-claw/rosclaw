@@ -74,7 +74,7 @@ def _rows_for_native(memories: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "body_id": record["body_id"],
                 "joint_name": record["joint_name"],
                 "failure_type": record["failure_type"],
-                "gesture_name": None,
+                "gesture_name": record.get("gesture_name"),
                 "title": record["title"],
                 "document": record["document"],
                 "status": "active",
