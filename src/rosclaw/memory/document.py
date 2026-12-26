@@ -96,7 +96,7 @@ _HISTORICAL_NOTE = re.compile(
 # These terms deny an observation. Preserve positive fault descriptions
 # such as "joint not reached" and "no frames". Do not rewrite the source.
 _DENIAL = re.compile(
-    r"(?<![a-z0-9_])(?:ruled out|no evidence of|no(?! frames?\b)|not(?! reached\b))"
+    r"(?<![a-z0-9_])(?:ruled out|absent|no(?! frames?\b)|not(?! reached\b))"
     r"(?![a-z0-9_])|并非|不是|未出现|未发生|未发现|未检测到|没有|已排除",
     re.IGNORECASE,
 )

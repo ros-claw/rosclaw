@@ -52,7 +52,7 @@ class MemoryConsolidator:
         result.scanned = len(items)
 
         now = time.time()
-        by_hash: dict[tuple[str | None, str | None, str | None, str], list[MemoryItem]] = {}
+        by_hash: dict[tuple[str | None, ...], list[MemoryItem]] = {}
         for item in items:
             # 1. TTL expiry (pinned memories are exempt).
             if item.expires_at and item.expires_at <= now and not item.pinned:
@@ -62,8 +62,7 @@ class MemoryConsolidator:
                 continue
             if item.pinned:
                 result.pinned_kept += 1
-            scope = (item.tenant_id, item.project_id, item.site_id, item.content_hash)
-            by_hash.setdefault(scope, []).append(item)
+            by_hash.setdefault(item.dedup_key(), []).append(item)
 
         # 2. Supersession within exact content-hash groups.
         for group in by_hash.values():

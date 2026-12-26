@@ -358,5 +358,46 @@ def test_migration_cannot_reactivate_retired_content_with_another_source(repo):
     other = InMemoryKnowledgeStore()
     other.connect()
     other.insert("experience_graph", dict(row, id="next"))
-    assert repo.migrate_experience_graph(source=other)["skipped"] == 1
+    other.insert("experience_graph", dict(row, id="another", outcome="partial"))
+    assert repo.migrate_experience_graph(source=other)["skipped"] == 2
     assert not repo.query()
+
+
+@pytest.mark.parametrize("field", [
+    "task_id", "skill_id", "policy_id", "outcome", "gesture_name", "joint_name", "failure_type",
+])
+def test_equal_text_cannot_join_distinct_operating_contexts(repo, field):
+    from rosclaw.memory.consolidate import MemoryConsolidator
+    from rosclaw.memory.gate import MemoryWriteGate
+
+    gate = MemoryWriteGate(repo)
+    left = _item("failure", **{field: "A"})
+    right = _item("failure", **{field: "B"}, evidence_refs=["evt_002"])
+    repo.store(left)
+    assert gate.evaluate(right).decision == "STORE"
+    assert repo.store(right) == right.memory_id
+    assert repo.find_duplicate(right).memory_id == right.memory_id
+    assert gate.evaluate(_item("failure", **{field: "B"}, evidence_refs=["evt_002"])).decision == "IGNORE"
+    assert gate.evaluate(_item("failure", **{field: "C"}, document="other")).decision == "STORE"
+    with pytest.raises(ValueError, match="scope"):
+        repo.merge_into(left.memory_id, right)
+    with pytest.raises(ValueError, match="scope"):
+        repo.update_fields(left.memory_id, {field: "B"})
+    with pytest.raises(ValueError, match="scope"):
+        repo.supersede(left.memory_id, right)
+    assert MemoryConsolidator(repo).consolidate().superseded == 0
+    assert repo.get(left.memory_id).evidence_refs == ["evt_001"]
+    assert repo.get(right.memory_id).evidence_refs == ["evt_002"]
+
+
+def test_migration_separates_success_and_partial_outcomes_with_matching_text(repo):
+    for key in ("success", "partial"):
+        repo._client.insert("experience_graph", {
+            "id": key, "outcome": key, "robot_id": "r", "instruction": "check", "timestamp": 1,
+        })
+    result = repo.migrate_experience_graph()
+    assert result["migrated"] == 2 and not result["skipped"]
+    assert repo.migrate_experience_graph()["deduplicated"] == 2
+    assert {i.outcome: i.evidence_refs for i in repo.query()} == {
+        "success": ["success"], "partial": ["partial"],
+    }

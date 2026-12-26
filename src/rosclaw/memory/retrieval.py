@@ -214,7 +214,7 @@ class QueryTerms:
     """Parse each request once, including retries and lexical fallback."""
 
     def __init__(self, text: str):
-        original = set(tokenize(text))
+        original = self.original = set(tokenize(text))
         self.tokens = set(expand_tokens(sorted(original)))
         self._weight_terms = len(original) > 1
         self.exact = extract_exact_terms(text)
@@ -269,7 +269,11 @@ class QueryTerms:
                         return False
         if self.exact.get("failure_types") or self.exact.get("error_codes") or self.measurements:
             return True
-        return bool(self.symptom_tokens & token_set(text))
+        # Require corroboration for multi-term symptoms. Count original
+        # terms, never a term plus its own bilingual expansion.
+        words = token_set(text)
+        shared = sum(not words.isdisjoint(expand_tokens([term])) for term in self.symptom_tokens)
+        return bool(self.symptom_tokens) and shared >= min(2, len(self.symptom_tokens))
 
     @cached_property
     def symptom_tokens(self) -> set[str]:
@@ -278,11 +282,12 @@ class QueryTerms:
             "failure", "failed", "error", "abnormal", "失败", "故障", "异常",
             "恢复", "recovery", "the", "and", "for", "please", "with", "的",
             "hand", "joint", "关节", "finger", "手指", "robot",
+            "after", "before", "when", "during", "from", "while", "was", "has", "had",
         }
         for dim in ("joints", "hands", "devices", "gestures"):
             for name in self.exact.get(dim, ()):
                 excluded.update(token_set(" ".join(aliases_for(name))))
-        return self.tokens - excluded
+        return self.original - excluded
 
     def _overlaps(
         self, items: Iterable[MemoryItem], *, preselected: bool

@@ -200,17 +200,7 @@ class MemoryWriteGate:
         if self._repo is None or not candidate.title.strip():
             return None
         try:
-            siblings = self._repo.query(
-                {
-                    "robot_id": candidate.robot_id,
-                    "memory_type": candidate.memory_type,
-                    "body_id": candidate.body_id,
-                    "tenant_id": candidate.tenant_id,
-                    "project_id": candidate.project_id,
-                    "site_id": candidate.site_id,
-                },
-                limit=200,
-            )
+            siblings = self._repo.query(candidate.scope_filters(), limit=200)
         except Exception:  # noqa: BLE001
             return None
         candidate_tokens = _token_set(candidate.title)

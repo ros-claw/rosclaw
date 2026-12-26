@@ -1695,3 +1695,24 @@ def test_intervention_automatically_checks_links_before_and_after_scoring(store)
     assert sorted(doc.split()[-1] for doc in scored) == ["valid", "withdrawn"]
     assert [c.memory_id for c in response.candidates] == ["valid"]
     assert response.attempts[-1].reason == "candidate_invalidated"
+
+
+def test_equal_text_task_fault_identity_before_sql_limit(store):
+    from rosclaw.memory.consolidate import MemoryConsolidator
+    from rosclaw.memory.gate import MemoryWriteGate
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+
+    repo = MemoryRepository(store)
+    gate = MemoryWriteGate(repo)
+    for key, task, fault in (("one", "lab", "A"), ("two", "LAB", "A"),
+                             ("three", "LAB", "a"), ("four", None, "A")):
+        row = MemoryItem(
+            memory_id=key, memory_type="failure", robot_id="r1", title="timeout",
+            document="same", evidence_refs=[key], task_id=task, failure_type=fault,
+        )
+        assert gate.evaluate(row).decision == "STORE"
+        assert repo.store(row) == key
+        assert repo.find_duplicate(row).memory_id == key
+    assert repo.count() == 4
+    assert MemoryConsolidator(repo).consolidate().superseded == 0

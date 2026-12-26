@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from rosclaw.memory.gate import MemoryDecision
 from rosclaw.memory.models import (
+    MEMORY_SCOPE,
     GateDecision,
     MemoryEvidence,
     MemoryItem,
@@ -294,15 +295,7 @@ class MemoryRepository:
 
     def update_fields(self, memory_id: str, updates: dict[str, Any]) -> bool:
         """Update one memory and keep the optional retrieval projection current."""
-        if {
-            "id",
-            "robot_id",
-            "tenant_id",
-            "project_id",
-            "site_id",
-            "body_id",
-            "memory_type",
-        } & updates.keys():
+        if {"id", *MEMORY_SCOPE} & updates.keys():
             raise ValueError("cannot reassign memory scope")
         payload = {**updates, "updated_at": time.time()}
         updated = bool(self._client.update(ITEMS_TABLE, memory_id, payload))
@@ -374,17 +367,15 @@ class MemoryRepository:
         """Find an item by current or pre-tenant hash within the same scope."""
         hashes = (item.content_hash, item.compute_legacy_content_hash())
         for content_hash in dict.fromkeys(hashes):
-            existing = self.find_by_content_hash(
-                content_hash,
-                robot_id=item.robot_id,
-                body_id=item.body_id,
-                tenant_id=item.tenant_id,
-                project_id=item.project_id,
-                site_id=item.site_id,
-                status=item.status,
+            rows = self._client.query(
+                ITEMS_TABLE,
+                {**item.scope_filters(), "content_hash": content_hash, "status": item.status},
+                limit=1,
             )
-            if existing is not None and existing.same_scope(item):
-                return existing
+            if rows:
+                existing = MemoryItem.from_record(rows[0])
+                if existing.same_scope(item) and existing.compute_content_hash() == item.compute_content_hash():
+                    return existing
         return None
 
     def query(
@@ -493,7 +484,7 @@ class MemoryRepository:
         rows = reader.query("experience_graph", limit=limit)
         stats = {"scanned": len(rows), "migrated": 0, "deduplicated": 0, "suppressed": 0, "skipped": 0}
         # Collapse repeated instructions, never the source events behind them.
-        groups: dict[str, list[MemoryItem]] = {}
+        groups: dict[tuple[str | None, ...], list[MemoryItem]] = {}
         for row in rows:
             try:
                 if not isinstance(row.get("id"), str) or not row["id"]:
@@ -521,7 +512,7 @@ class MemoryRepository:
                     tags=["migrated", "experience_graph"],
                     metadata={"legacy_id": row.get("id"), "event_type": row.get("event_type")},
                 )
-                group = groups.setdefault(item.content_hash, [])
+                group = groups.setdefault(item.dedup_key(), [])
                 if group:
                     self._check_scope(group[0], item)
                 group.append(item)
@@ -563,10 +554,11 @@ class MemoryRepository:
             if existing is None:
                 # Keep the content-level veto even for older, content-only IDs.
                 # A fresh source must never inherit a stale handle after forget.
-                if self.query(
-                    {"content_hash": item.content_hash, "robot_id": item.robot_id},
-                    include_inactive=True, limit=1,
-                ):
+                if any(
+                    self.count({"robot_id": item.robot_id, "content_hash": digest, "status": status.value})
+                    for digest in (item.content_hash, item.compute_legacy_content_hash())
+                    for status in MemoryStatus if status != MemoryStatus.ACTIVE
+                ) or self.query({**item.scope_filters(), "content_hash": item.content_hash}, limit=1):
                     raise ValueError("retired or conflicting migration destination")
                 anchor = experience_source_key(item.robot_id, min(item.evidence_refs))
                 identity = hashlib.sha256((item.content_hash + anchor).encode()).hexdigest()

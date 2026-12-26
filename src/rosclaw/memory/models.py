@@ -19,6 +19,13 @@ from typing import Any, Final
 
 SCHEMA_VERSION = "memory.v2"
 
+# The persisted digest describes the document. These columns describe which
+# observations can share it. Keep old digests readable without rewriting facts.
+MEMORY_SCOPE = (
+    "tenant_id", "project_id", "site_id", "robot_id", "body_id", "memory_type",
+    "task_id", "skill_id", "policy_id", "failure_type", "joint_name", "gesture_name", "outcome",
+)
+
 
 _MAX_RECOVERY_HINT_CHARS: Final[int] = 4096
 
@@ -159,10 +166,14 @@ class MemoryItem:
     status: str = MemoryStatus.ACTIVE.value
     pinned: bool = False
 
+    def scope_filters(self) -> dict[str, str | None]:
+        return {key: getattr(self, key) for key in MEMORY_SCOPE}
+
     def same_scope(self, other: MemoryItem) -> bool:
-        return all(getattr(self, key) == getattr(other, key) for key in (
-            "tenant_id", "project_id", "site_id", "robot_id", "body_id", "memory_type",
-        ))
+        return all(getattr(self, key) == getattr(other, key) for key in MEMORY_SCOPE)
+
+    def dedup_key(self) -> tuple[str | None, ...]:
+        return (*self.scope_filters().values(), self.content_hash)
 
     def compute_content_hash(self) -> str:
         """Tenant-scoped semantic identity for idempotent distillation."""

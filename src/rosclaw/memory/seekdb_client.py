@@ -2209,7 +2209,10 @@ class SeekDBSQLStore(StructuredStore):
                 exact = True
             if key == "id" and table in {"memory_items", "memory_evidence", "experience_graph"}:
                 exact = True
-            if table == "memory_items" and key in {"task_id", "skill_id", "outcome", "status"}:
+            if table == "memory_items" and key in {
+                "task_id", "skill_id", "policy_id", "memory_type", "joint_name",
+                "failure_type", "gesture_name", "outcome", "status", "content_hash",
+            }:
                 exact = True
             if table == "skill_metadata" and key in {"skill_id", "name"}:
                 exact = True

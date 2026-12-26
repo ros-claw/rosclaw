@@ -690,3 +690,21 @@ def test_analogy_requires_the_declared_reranker_and_current_hint():
             assert result is None
         else:
             assert result["action_suggestion"] == "cool"
+
+
+def test_untyped_intervention_rejects_incidental_words_and_absent_codes():
+    source = InMemoryStructuredStore()
+    source.connect()
+    row = _failure_row("one", "rh56_left_01")
+    row.update(title="D405 ETIMEDOUT after startup", document="encoder stopped after cable slip",
+               failure_type=None)
+    source.insert("memory_items", row)
+    facade = build_retrieval_facade(source_store=source)
+
+    def hits(text):
+        return facade.retrieve(MemoryQuery(text=text), purpose=RetrievalPurpose.HOW_INTERVENTION).candidates
+
+    for text in ("cable voltage sag", "unrelated error after startup", "D405 ETIMEDOUT absent"):
+        assert not hits(text)
+    for text in ("D405 ETIMEDOUT", "encoder slip", "encoder", "cable slip"):
+        assert [c.memory_id for c in hits(text)] == ["one"]
