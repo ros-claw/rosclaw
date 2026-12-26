@@ -107,7 +107,8 @@ class _Usage:
     advice: dict[str, str] = field(default_factory=dict)
     episode: str = ""
     adopted: frozenset[str] = frozenset()
-    pending: dict[str, KnowledgeUsageFeedbackV1] = field(default_factory=dict)
+    # None until settlement. An empty outbox still needs a final dependency read.
+    pending: dict[str, KnowledgeUsageFeedbackV1] | None = None
     busy: bool = False
 
 
@@ -378,7 +379,7 @@ class KnowledgeUsageTracker:
             return False
         with self._lock:
             use = self._get(ref)
-            if not use or use.episode != episode or use.pending or use.busy:
+            if not use or use.episode != episode or use.pending is not None or use.busy:
                 return False
             use.busy = True
         proofs = {}
@@ -398,6 +399,8 @@ class KnowledgeUsageTracker:
         with self._lock:
             if self._get(ref) is not use:
                 return False
+            if self._send:
+                use.pending = {}
             for unit in sorted(use.adopted):
                 proof = proofs.get(unit)
                 verdict = "useful" if proof else "unknown"
@@ -405,7 +408,7 @@ class KnowledgeUsageTracker:
                     use, unit, "outcome_success" if success else "outcome_failure", receipt
                 )
                 self._record(use, unit, verdict, receipt)
-                if self._send:
+                if use.pending is not None:
                     use.pending[unit] = build_usage_feedback(
                         reference_pack_id=use.pack,
                         knowledge_unit_id=unit,
@@ -428,23 +431,24 @@ class KnowledgeUsageTracker:
                         origin="verifier" if proof else "agent",
                         reason=f"evidence_sha256={proof}" if proof else "contribution unverified",
                     )
-            if not use.pending:
+            if use.pending is None:
                 del self._open[ref.key]
                 return True
         return self._deliver(use)
 
     def retry(self, ref: UsageRef) -> bool:
-        """Explicit retry only, with the exact original payload after an ambiguous ACK."""
+        """Resume the unacknowledged suffix or only recheck a completed write."""
         if not self._current(ref):
             return False
         with self._lock:
             use = self._get(ref)
-            if not use or use.busy or not use.pending:
+            if not use or use.busy or use.pending is None:
                 return False
             use.busy = True
         return self._deliver(use)
 
     def _deliver(self, use: _Usage) -> bool:
+        assert use.pending is not None
         for unit, feedback in list(use.pending.items()):
             # The previous send may have blocked while any source was withdrawn.
             if not self._current(use.ref):
@@ -471,9 +475,12 @@ class KnowledgeUsageTracker:
             with self._lock:
                 self.stats["created" if created else "duplicate"] += 1
                 del use.pending[unit]
+        # The final ACK only confirms the write. A required source may have
+        # disappeared in flight. Never replay an acknowledged unit on timeout.
+        current = self._current(use.ref)
         with self._lock:
             use.busy = False
-            if use.pending or self._get(use.ref) is not use:
+            if not current or self._get(use.ref) is not use:
                 return False
             del self._open[use.ref.key]
             return True

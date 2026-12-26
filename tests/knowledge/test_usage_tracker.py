@@ -564,3 +564,54 @@ def test_adoption_never_consumes_input_for_cancelled_attempt(reference_pack):
         yield "unit_1"
 
     assert not s.tracker.adopt(ref, episode="ep", units=selected())
+
+
+@pytest.mark.parametrize("units", [["unit_1"], ["unit_1", "unit_2"]])
+def test_withdrawn_support_during_last_ack_cannot_confirm_feedback(
+    reference_pack, monkeypatch, units
+):
+    s = setup_usage(reference_pack, send_feedback=True)
+    support = reference_pack.model_copy(deep=True, update={"reference_pack_id": "support"})
+    packs, ref = bundle(s, monkeypatch, support)
+    assert s.tracker.adopt(ref, episode="ep", units=units)
+    send = s.facade._submit_feedback
+
+    def withdraw_after_write(feedback):
+        result = send(feedback)
+        if feedback.knowledge_unit_id == units[-1]:
+            del packs["support"]
+        return result
+
+    monkeypatch.setattr(s.facade, "_submit_feedback", withdraw_after_write)
+    assert not finish(s, ref)
+    assert s.tracker.stats["invalidated"] == 1
+    assert s.tracker.tracked_count == 0
+    assert not s.tracker.retry(ref)
+    assert [f.knowledge_unit_id for f in s.know.feedback] == units
+
+
+def test_final_confirmation_retry_does_not_resend_or_replace_the_receipt(
+    reference_pack, monkeypatch
+):
+    s = setup_usage(reference_pack, send_feedback=True)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+    read = s.know.get_reference_pack
+
+    def timeout_after_write(key):
+        if s.know.feedback:
+            raise TimeoutError
+        return read(key)
+
+    monkeypatch.setattr(s.know, "get_reference_pack", timeout_after_write)
+    assert not finish(s, ref)
+    assert not s.tracker.retry(ref)
+    assert s.tracker.tracked_count == 1
+    monkeypatch.setattr(s.know, "get_reference_pack", read)
+    assert not s.tracker.settle(ref, episode="ep", receipt="other", success=False)
+    assert s.tracker.retry(ref)
+    assert not s.tracker.retry(ref)
+    assert s.tracker.tracked_count == 0
+    assert s.tracker.stats["outcome_success"] == 1
+    assert s.tracker.stats["outcome_failure"] == 0
+    assert [f.receipt_ref for f in s.know.feedback] == ["receipt-ep"]

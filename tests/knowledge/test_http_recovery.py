@@ -594,7 +594,7 @@ def test_inflight_response_cannot_reopen_after_conflict(service, monkeypatch, en
     assert finish(s, present(s, "fresh"))
 
 
-@pytest.mark.parametrize("phase", ["adopt", "settle", "send", "suffix", "retry"])
+@pytest.mark.parametrize("phase", ["adopt", "settle", "send", "suffix", "retry", "confirm"])
 @pytest.mark.parametrize("fault", [404, 503, "row", "same"])
 def test_support_changes_while_reading_primary(service, monkeypatch, phase, fault):
     """The provider changes an earlier dependency without notifying the facade."""
@@ -628,10 +628,9 @@ def test_support_changes_while_reading_primary(service, monkeypatch, phase, faul
     def read(key):
         result = get(key)
         reads.append(key)
-        # Settle and each feedback POST independently recheck the dependency set.
-        if key == "pack_1" and reads.count(key) == {"send": 2, "suffix": 3, "retry": 2}.get(
-            phase, 1
-        ):
+        # Settle, each feedback POST and final confirmation recheck dependencies.
+        trigger = {"send": 2, "suffix": 3, "retry": 2, "confirm": 4}.get(phase, 1)
+        if key == "pack_1" and reads.count(key) == trigger:
             if fault == "row":
                 revised = support.model_copy(deep=True)
                 revised.items[0].evidence_refs[0].start_line += 1
@@ -655,13 +654,14 @@ def test_support_changes_while_reading_primary(service, monkeypatch, phase, faul
     if fault != "same":
         if phase == "settle":
             assert s.tracker.stats["outcome_success"] == 0
-        assert len(s.sent) == len(s.saved) == int(phase in ("suffix", "retry"))
+        expected = {"suffix": 1, "retry": 1, "confirm": 2}.get(phase, 0)
+        assert len(s.sent) == len(s.saved) == expected
         reason = {404: "dependency_missing", 503: "read_failed", "row": "dependency_changed"}
         assert s.issues == [(ref, "exception", reason[fault])]
         s.reads.clear()
         s.packs["exception"] = support
         if fault == 503:
-            if phase in ("suffix", "send", "retry"):
+            if phase in ("suffix", "send", "retry", "confirm"):
                 assert s.tracker.retry(ref)
             else:
                 assert run()
