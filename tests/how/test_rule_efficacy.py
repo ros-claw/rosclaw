@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-import socket
+import os
+import uuid
 
 import pytest
 
@@ -81,17 +82,16 @@ def test_record_outcome_atomic_inmemory() -> None:
     assert row["success_count"] == 1
 
 
-def _seekdb_server_reachable() -> bool:
-    try:
-        with socket.create_connection(("127.0.0.1", 2881), timeout=1.0):
-            return True
-    except OSError:
-        return False
-
-
-@pytest.mark.skipif(not _seekdb_server_reachable(), reason="SeekDB server not reachable")
 def test_record_outcome_atomic_mysql() -> None:
-    client = SeekDBMySQLClient("mysql://root@127.0.0.1:2881/rosclaw_rule_efficacy_test", initialize_schema=True)
+    port = os.getenv("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
+    if not port:
+        pytest.skip("requires a disposable SeekDB server")
+    import pymysql
+
+    database = f"rule_efficacy_{uuid.uuid4().hex}"
+    client = SeekDBMySQLClient(
+        f"seekdb://root@127.0.0.1:{int(port)}/{database}", initialize_schema=True,
+    )
     client.connect()
     try:
         client.insert("heuristic_rules", RecoveryRule("mysql_r1", "sig", {}).to_record())
@@ -100,8 +100,12 @@ def test_record_outcome_atomic_mysql() -> None:
         assert row["success_count"] == 1
         assert row["evidence_count"] == 1
     finally:
-        client.delete("heuristic_rules", "mysql_r1")
         client.disconnect()
+        with (
+            pymysql.connect(host="127.0.0.1", port=int(port), user="root") as connection,
+            connection.cursor() as cursor,
+        ):
+            cursor.execute(f"DROP DATABASE IF EXISTS `{database}`")
 
 
 def test_patch_proof_lifecycle() -> None:

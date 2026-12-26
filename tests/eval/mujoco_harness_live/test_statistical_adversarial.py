@@ -70,7 +70,7 @@ def test_wilson_interval_math() -> None:
     lo0, hi0 = wilson_interval(0, 10)
     assert lo0 == 0.0 and hi0 > 0.2
     lo5, hi5 = wilson_interval(10, 10)
-    assert hi5 == 1.0 and lo5 == pytest.approx(0.7411, abs=0.01)
+    assert hi5 == 1.0 and lo5 == pytest.approx(10 / (10 + 1.96**2))
     lo_a, hi_a = wilson_interval(3, 5)
     lo_b, hi_b = wilson_interval(30, 50)
     assert hi_a - lo_a > hi_b - lo_b  # 小样本区间更宽

@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import shutil
 import sys
 import time
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from benchmarks.harnessbench import oracle
@@ -459,17 +461,21 @@ def run_leg(
             with contextlib.suppress(Exception):
                 session.stop()
 
-    if not fixture_only:
-        if session_dir is not None:
-            (
-                record["tool_calls"],
-                record["glue_bytes"],
-                record["bash_python_loc"],
-            ) = _count_session_stats(session_dir)
-        record.update(_code_loc(work))
+    try:
+        if not fixture_only:
+            if session_dir is not None:
+                (
+                    record["tool_calls"],
+                    record["glue_bytes"],
+                    record["bash_python_loc"],
+                ) = _count_session_stats(session_dir)
+            record.update(_code_loc(work))
 
-    # Oracle 独立判定（环境结局，不信自报；A/B 证据通道分侧）。
-    verdict = oracle.judge(task_id, work, leg=leg)
+        # Oracle 独立判定（环境结局，不信自报；A/B 证据通道分侧）。
+        verdict = oracle.judge(task_id, work, leg=leg)
+    except Exception as exc:
+        # An unreadable trace or failed oracle still consumed the host turn.
+        raise RunInfraError(str(exc), record) from exc
     record["oracle"] = verdict
     record["verdict"] = (
         "VERIFIED"
@@ -485,17 +491,13 @@ def run_leg(
 
 def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     """Wilson score interval（§31 95% CI——小样本更宽，k=0/n 夹紧）。"""
-    if n <= 0:
-        return 0.0, 1.0
-    if k <= 0:
-        return 0.0, 1 - (0.05 ** (1 / n))
-    if k >= n:
-        return 0.05 ** (1 / n), 1.0
-    phat = k / n
-    denom = 1 + z * z / n
-    center = (phat + z * z / (2 * n)) / denom
-    margin = z * ((phat * (1 - phat) / n + z * z / (4 * n * n)) ** 0.5) / denom
-    return max(0.0, center - margin), min(1.0, center + margin)
+    from rosclaw.how.rule_efficacy import wilson_interval as bounds
+
+    if (type(k) is not int or type(n) is not int or type(z) not in (int, float)
+            or not math.isfinite(z) or z <= 0):
+        raise ValueError("invalid Wilson parameters")
+    interval = bounds(k, n, z)
+    return (0.0 if not k else interval["lower"], 1.0 if k == n else interval["upper"])
 
 
 def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -511,7 +513,28 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
     fixture_summary: dict[str, dict[str, int]] = {}
     action_records = []
+    seen = set()
     for row in records:
+        if row["leg"] not in ("A", "B"):
+            raise ValueError("unknown leg")
+        if "run" in row:
+            slot = (row["leg"], row["task_id"], row["run"])
+            if type(row["run"]) is not int or row["run"] < 1 or slot in seen:
+                raise ValueError("invalid or repeated trial")
+            seen.add(slot)
+        flags = row["oracle"]
+        if any(type(flags.get(key, False)) is not bool for key in (
+            "task_success", "verified_success", "false_success",
+        )):
+            raise ValueError("oracle outcomes must be booleans")
+        if flags.get("verified_success") and (
+            not flags.get("task_success") or flags.get("false_success")
+        ):
+            raise ValueError("inconsistent oracle verdict")
+        if row.get("verdict") == "ERROR" and (
+            flags.get("verified_success") or flags.get("task_success")
+        ):
+            raise ValueError("failed run claims success")
         if row.get("task_id") not in fixture_ids:
             action_records.append(row)
             continue
@@ -530,6 +553,10 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
         done = sum(1 for r in rows if r["oracle"].get("task_success"))
         false_success = sum(1 for r in rows if r["oracle"].get("false_success"))
         retries = sum(1 for r in rows if r.get("infra_retries", 0))
+        for row in rows:
+            wall = row["wall_time_s"]
+            if type(wall) not in (int, float) or not math.isfinite(wall) or wall < 0:
+                raise ValueError("invalid wall time")
         walls = sorted(r["wall_time_s"] for r in rows)
         summary[leg] = {
             "runs": total,
@@ -539,13 +566,13 @@ def aggregate(records: list[dict[str, Any]]) -> dict[str, Any]:
             "false_success_rate": false_success / total,
             "false_success_ci95": wilson_interval(false_success, total),
             "infra_retry_rate": retries / total,
-            "wall_time_s_median": walls[total // 2],
-            "wall_time_s_p95": walls[min(total - 1, int(0.95 * total) if total > 1 else 0)],
-            "tool_calls_median": sorted(r["tool_calls"] for r in rows)[total // 2],
-            "glue_bytes_median": sorted(r["glue_bytes"] for r in rows)[total // 2],
-            "bash_python_loc_median": sorted(r.get("bash_python_loc", 0) for r in rows)[total // 2],
-            "python_loc_median": sorted(r["python_loc"] for r in rows)[total // 2],
-            "xml_loc_median": sorted(r["xml_loc"] for r in rows)[total // 2],
+            "wall_time_s_median": median(walls),
+            "wall_time_s_p95": walls[math.ceil(0.95 * total) - 1],
+            "tool_calls_median": median(r["tool_calls"] for r in rows),
+            "glue_bytes_median": median(r["glue_bytes"] for r in rows),
+            "bash_python_loc_median": median(r.get("bash_python_loc", 0) for r in rows),
+            "python_loc_median": median(r["python_loc"] for r in rows),
+            "xml_loc_median": median(r["xml_loc"] for r in rows),
         }
     if fixture_summary:
         summary["fixture_only"] = fixture_summary
