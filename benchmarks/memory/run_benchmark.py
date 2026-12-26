@@ -36,7 +36,7 @@ from evaluate import (  # noqa: E402  # noqa: E402
 from rosclaw.memory.models import MemoryItem  # noqa: E402
 from rosclaw.memory.repository import MemoryRepository  # noqa: E402
 from rosclaw.memory.retrieval import MemoryQuery  # noqa: E402
-from rosclaw.memory.runtime_retrieval import build_retrieval_facade  # noqa: E402
+from rosclaw.memory.runtime_retrieval import RetrievalPurpose, build_retrieval_facade  # noqa: E402
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore  # noqa: E402
 from rosclaw.storage.seekdb_native import SeekDBEmbeddedRetrievalStore  # noqa: E402
 from rosclaw.storage.versioned_collections import rebuild_memory_index  # noqa: E402
@@ -81,6 +81,7 @@ def _run_queries(
     *,
     require_hybrid: bool,
     require_term_match: bool = False,
+    safety_filter: bool = False,
 ) -> list[dict]:
     per_query: list[dict] = []
     for query in queries:
@@ -92,6 +93,7 @@ def _run_queries(
             task_id=query.get("task_id"),
             limit=10,
             require_term_match=require_term_match,
+            safety_filter=safety_filter,
         )
         start = time.perf_counter()
         response = retriever.retrieve(memory_query)
@@ -134,7 +136,7 @@ def _run_queries(
     return per_query
 
 
-def _evidence_suite(retriever, *, hybrid: bool, strict: bool) -> dict:
+def _evidence_suite(retriever, *, hybrid: bool, strict: bool, filtered: bool = False) -> dict:
     # Fixed, authored conjunctions. Never pass target IDs or evidence counts to retrieval.
     cases = [
         ("drift", "左右手连续运行温升 thermal drift 60 分钟", "body", [7, 8]),
@@ -159,11 +161,13 @@ def _evidence_suite(retriever, *, hybrid: bool, strict: bool) -> dict:
     ]
     labels = {key: {f"bench_{n:04d}": 2 for n in required} for key, _, _, required in cases}
     rows = _run_queries(
-        retriever, queries, labels, require_hybrid=hybrid, require_term_match=strict
+        retriever, queries, labels, require_hybrid=hybrid, require_term_match=strict,
+        safety_filter=filtered,
     )
     scores = [r["evidence"] for r in rows]
     ranks = [s["first_valid_rank"] for s in scores if s["first_valid_rank"] is not None]
     total = sum(s["returned"] for s in scores)
+    supported = sum(len(labels[r["query_id"]]) - len(r["evidence"]["missing"]) for r in rows)
     return {
         "queries": len(rows),
         "any_valid@5": len(ranks) / len(rows),
@@ -171,6 +175,7 @@ def _evidence_suite(retriever, *, hybrid: bool, strict: bool) -> dict:
         "coverage@5": sum(s["coverage"] for s in scores) / len(rows),
         "empty_count": sum(s["returned"] == 0 for s in scores),
         "returned@5": total,
+        "required_share@5": supported / total if total else None,
         "wrong_object_rate@5": sum(s["wrong_object_count"] for s in scores) / total
         if total
         else None,
@@ -213,6 +218,47 @@ def _revision_checks(retriever, queries, labels, *, hybrid: bool) -> dict:
         "old_returned": exposed,
         "current_missing": missing,
         "rankings": {r["query_id"]: r["ranked_ids"] for r in rows},
+    }
+
+
+def _intervention_checks(retriever, queries, *, hybrid: bool) -> dict:
+    """Reject unrelated and contradictory symptoms while retaining literal matches."""
+    cases = {
+        "ch340": ("CH340 EIO -110", ["bench_0005"]),
+        "ftdi": ("FTDI EIO", ["bench_0006"]),
+        "other-device": ("FTDI EIO -110", []),
+        "other-code": ("CH340 ENOSPC", []),
+        "negative-measurement": ("CH340 -110 mA", []),
+        "denied-en": ("CH340 EIO ruled out", []),
+        "denied-zh": ("CH340 未出现 EIO", []),
+        "generic": ("CH340 failure", []),
+    }
+    distractors = {q["query_id"]: (q["text"], []) for q in queries
+                   if q["query_id"] in {"q080", "q081", "q082", "q083", "q084"}}
+    if len(distractors) != 5:
+        raise ValueError("missing intervention controls")
+    cases.update(distractors)
+    rows = {}
+    for key, (text, expected) in cases.items():
+        result = retriever.retrieve(
+            MemoryQuery(text=text, robot_id="rh56_rps_robot", outcome="failure"),
+            purpose=RetrievalPurpose.HOW_INTERVENTION,
+        )
+        _check_mode(result, hybrid)
+        ids = [c.memory_id for c in result.candidates]
+        rows[key] = {
+            "expected": expected, "actual": ids, "exact": ids == expected,
+            "blocked_history": not result.allows_history_lookup,
+            "reasons": [a.reason for a in result.attempts if a.reason],
+        }
+    negatives = [r for r in rows.values() if not r["expected"]]
+    return {
+        "positive_exact": sum(r["exact"] for r in rows.values() if r["expected"]),
+        "positive_count": len(rows) - len(negatives),
+        "negative_empty": sum(r["exact"] for r in negatives),
+        "negative_count": len(negatives),
+        "negative_refused": sum(r["exact"] and r["blocked_history"] for r in negatives),
+        "cases": rows,
     }
 
 
@@ -275,6 +321,12 @@ def main() -> int:
                 facade = build_retrieval_facade(native_store=index, source_store=source)
                 results[f"{mode}_fault_pairs"] = _fault_pairs(
                     facade, require_hybrid=index is not None
+                )
+                results[mode + "_intervention"] = _intervention_checks(
+                    facade, queries, hybrid=index is not None
+                )
+                results[mode + "_filtered_evidence"] = _evidence_suite(
+                    facade, hybrid=index is not None, strict=True, filtered=True,
                 )
                 for strict in (False, True):
                     name = f"{mode}_term_match" if strict else mode

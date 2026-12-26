@@ -85,7 +85,13 @@ and must never configure a controller.
 
 For semantic memories, explicit temperature or electrical units provide a
 ranking hint. Explicit historical notes receive less weight. Text cannot
-change lifecycle state. A source must mark a record superseded to exclude it.
+change lifecycle state. Only source retirement removes the record from ordinary search.
+The additional `*_filtered_evidence` arm combines strict lookup with
+`safety_filter=True`. Explicit retirement notices are withheld from this
+view even before the source status changes. `required_share@5` divides
+distinct required hits per query by all returned slots, summed across
+queries. The fixture carries inline references. SQL link integrity is
+tested separately against a disposable server.
 Strict lookup also distinguishes a bare negative errno from a negative
 measurement with a recognized unit. It normalizes aliases such as ℃ and °C
 while preserving magnitude spelling and unit case. No physical conversions
@@ -107,3 +113,22 @@ to match them. A duplicate ID, unmatched query, unknown memory, invalid grade
 or positive query with no reachable evidence stops evaluation. Metadata
 compatibility alone cannot establish relevance. Review the actual evidence
 before attributing a lost hit to a retrieval regression.
+
+
+## Failure-specific retrieval
+
+The `*_intervention` arms use HOW retrieval without enabling the optional
+term filter. Two positive controls and eleven negative controls include
+the original five unrelated prompts, device and code substitutions, a
+measurement, a generic failure and explicit English and Chinese denials.
+Inspect each ranking and reason. `negative_empty` counts no returned
+candidate. `negative_refused` also requires that legacy lookup is blocked.
+A clean miss and a rejected candidate are distinct. An unavailable backend
+fails the benchmark. These cases exercise retrieval, not execution.
+
+Matching uses the configured identifiers and failure taxonomy. The denial
+and historical markers are conservative text checks. They can withhold mixed
+reports and miss unfamiliar phrasing. For example, a record saying "no
+frames" may describe a real fault. A match alone cannot prove causality.
+HOW requires reranking before automatic patch selection. An unavailable
+required reranker leaves candidates inspectable and blocks automatic use.

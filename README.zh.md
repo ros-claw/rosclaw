@@ -547,7 +547,11 @@ rosclaw memory query --v2 "接触失败" --robot-id rh56
 
 在 `memory query --v2` 和 `memory explain --v2` 上加 `--safety-filter`，
 可要求失败和干预记忆提供证据引用。使用 SeekDB SQL 时还必须有关联证据行。
-解释命中项时请沿用查询文本和范围，结果集之外的 ID 返回 `found: false`，不附带详情。
+此选项还会排除明确标记为旧版或已弃用的语义、故障与干预记录。普通检索仍可查阅这些资料。
+按故障取证可用 `memory query --v2 "CH340 EIO" --purpose how_intervention --robot-id rh56`。
+此用途自动启用安全筛选，核对设备、故障码和已指定的关节。返回空列表时请检查
+`attempts` 和 `retrieval.degraded`，证据被拒后不会转查旧事件来生成建议。
+解释命中项时请沿用查询文本、用途和范围，结果集之外的 ID 返回 `found: false`，不附带详情。
 词法回退在 SQL 筛选后对最近最多 1,000 条候选排序。检索结果不授予执行权限。
 
 用 `memory index status` 查看当前索引。若同步期间原始记忆发生变化，等写入稳定后重跑

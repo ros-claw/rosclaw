@@ -710,8 +710,17 @@ open the referenced recordings or validate their contents.
 
 Use `--safety-filter` on `memory query --v2` and `memory explain --v2` to
 require evidence references for failures and interventions. With SeekDB SQL
-the record also needs a linked evidence row. Repeat the same query text
-and scope when explaining a hit. An ID outside the result set returns
+the record also needs a linked evidence row. The filter excludes explicit
+historical notices on semantic, failure and intervention records. Ordinary
+search still includes these documents until the source retires them.
+
+For a fault lookup, try
+`memory query --v2 "CH340 EIO" --purpose how_intervention --robot-id rh56`.
+This purpose enables the safety filter and checks the requested device,
+fault codes and named joints before ranking. Check `attempts` and
+`retrieval.degraded` on empty results. A rejected match cannot supply a
+recovery suggestion via legacy history. Repeat the same query text,
+purpose and scope when explaining a hit. An ID outside the result set returns
 `found: false` without a trace. Lexical fallback ranks up to 1,000 recent
 candidates after SQL filtering. Retrieval never grants permission to act.
 
