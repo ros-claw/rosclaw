@@ -118,6 +118,8 @@ def unknown_outcome(
 
 def deferred_result(record: dict[str, Any], action_id: str) -> dict[str, Any]:
     """Present a new proposal or reconcile its existing state without reauthorizing."""
+    from rosclaw.daemon.protocol import valid_action_ref
+
     proposal = record.get("proposal")
     ticket = record.get("action")
     if (
@@ -130,13 +132,29 @@ def deferred_result(record: dict[str, Any], action_id: str) -> dict[str, Any]:
     ):
         return unknown_outcome(action_id)
     state = proposal.get("state")
+    submitted = state in ("SUBMITTED", "TERMINAL")
+    ref = proposal.get("action_ref")
+    if (
+        record.get("command_dispatched", submitted) is not submitted
+        or (submitted and (proposal.get("action_id") != action_id or ticket is None and ref is None))
+        or ("action_ref" in proposal and (not submitted or not valid_action_ref(ref)))
+        or (ticket is not None and (not submitted or ticket.get("action_ref") != ref))
+    ):
+        return unknown_outcome(
+            action_id,
+            details={
+                "action_id": proposal.get("action_id"),
+                "request_id": proposal["request_id"],
+                "daemon_instance_id": proposal.get("daemon_instance_id"),
+            },
+        )
     result = {
         **public_action_result(record),
         "action_id": action_id,
         "request_id": proposal["request_id"],
         "usable_for_real_execution": False,
     }
-    if state in ("SUBMITTED", "TERMINAL"):
+    if submitted:
         return {
             **result,
             "ok": True,
@@ -147,25 +165,24 @@ def deferred_result(record: dict[str, Any], action_id: str) -> dict[str, Any]:
                 "for execution and verification."
             ),
         }
-    if ticket is None and record.get("command_dispatched") is not True:
-        if state in ("CREATED", "PRESENTED"):
-            return {
-                **result,
-                "ok": False,
-                "decision": "APPROVAL_PENDING",
-                "error_code": "APPROVAL_PENDING",
-                "command_dispatched": False,
-                "message": "The exact action is pending in the trusted Operator Broker.",
-            }
-        if state in ("CANCELLED", "DECLINED", "EXPIRED"):
-            return {
-                **result,
-                "ok": False,
-                "decision": state,
-                "error_code": f"APPROVAL_{state}",
-                "command_dispatched": False,
-                "message": "The proposal closed before submission.",
-            }
+    if state in ("CREATED", "PRESENTED"):
+        return {
+            **result,
+            "ok": False,
+            "decision": "APPROVAL_PENDING",
+            "error_code": "APPROVAL_PENDING",
+            "command_dispatched": False,
+            "message": "The exact action is pending in the trusted Operator Broker.",
+        }
+    if state in ("CANCELLED", "DECLINED", "EXPIRED"):
+        return {
+            **result,
+            "ok": False,
+            "decision": state,
+            "error_code": f"APPROVAL_{state}",
+            "command_dispatched": False,
+            "message": "The proposal closed before submission.",
+        }
     # Invalidation can follow a submission failure after admission. Never infer no motion.
     return {**result, **unknown_outcome(action_id)}
 

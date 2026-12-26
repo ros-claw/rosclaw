@@ -182,7 +182,9 @@ def _proposal_generation(expected: str | None) -> str:
     return expected
 
 
-def _check_proposal_link(result: dict[str, Any], request_id: str, generation: str) -> dict[str, Any]:
+def _check_proposal_link(
+    result: dict[str, Any], request_id: str, generation: str | None
+) -> dict[str, Any]:
     proposal = result.get("proposal")
     if (
         not isinstance(proposal, dict)
@@ -190,11 +192,34 @@ def _check_proposal_link(result: dict[str, Any], request_id: str, generation: st
         or result.get("permit_exposed") is not False
     ):
         raise DaemonRequestError("INVALID_RESPONSE", "Unrelated approval response")
-    if proposal.get("daemon_instance_id") != generation:
+    if generation is not None and proposal.get("daemon_instance_id") != generation:
         raise DaemonRequestError(
             "PROPOSAL_DAEMON_GENERATION_MISMATCH", "Different approval generation"
         )
     return proposal
+
+
+def _check_public_proposal(proposal: dict[str, Any]) -> None:
+    """Check the public record before exposing a proposal or nested action to a host."""
+    from rosclaw.operator.protocol import (
+        OPERATOR_PROPOSAL_SCHEMA_VERSION,
+        check_proposal_key,
+        check_public_decision,
+    )
+
+    state = check_proposal_key(proposal, allow_historical=True)
+    if (
+        proposal["schema_version"] != OPERATOR_PROPOSAL_SCHEMA_VERSION
+        or not valid_daemon_instance_id(proposal["daemon_instance_id"])
+        or "challenge_nonce" in proposal
+        or "permit" in proposal
+        or (
+            "action_ref" in proposal
+            and (state not in {"SUBMITTED", "TERMINAL"} or not valid_action_ref(proposal["action_ref"]))
+        )
+    ):
+        raise ValueError("Inconsistent public proposal")
+    check_public_decision(proposal, state)
 
 
 def _validate_pin(expected: str | None) -> None:
@@ -1162,13 +1187,11 @@ class DaemonClient:
                     "INVALID_ARGUMENT", "Bound reviews require a generation and creation ID"
                 )
             params["expected_daemon_instance_id"] = expected_daemon_instance_id
-        if session_creation_id is None:
-            return self.call("operator.proposal.create", params)
-        params["session_creation_id"] = session_creation_id
 
         def checked(method: str) -> dict[str, Any]:
             result = self._call_owned(method, params)
             try:
+                _check_public_proposal(result["proposal"])
                 check_proposal(
                     result["proposal"],
                     frozen,
@@ -1180,6 +1203,17 @@ class DaemonClient:
                 )
                 state = result["proposal"]["state"]
                 pending = state in {"CREATED", "PRESENTED"}
+                submitted = state in {"SUBMITTED", "TERMINAL"}
+                if "action" in result:
+                    ticket = result["action"]
+                    if not submitted:
+                        raise ValueError("Unexpected proposal ticket")
+                    check_action_ticket(ticket, frozen)
+                    if (
+                        result["proposal"].get("action_ref") != ticket.get("action_ref")
+                        or state == "TERMINAL" and ticket["state"] not in {"FINISHED", "CANCELLED"}
+                    ):
+                        raise ValueError("Mismatched proposal ticket")
                 if (
                     result["decision"] != ("APPROVAL_PENDING" if pending else state)
                     or (
@@ -1189,9 +1223,10 @@ class DaemonClient:
                             or result["proposal"].get("bound_review") is not True
                         )
                     )
-                    or result["command_dispatched"] is not (state in {"SUBMITTED", "TERMINAL"})
+                    or result["command_dispatched"] is not submitted
                     or result["permit_exposed"] is not False
-                    or (pending and result["proposal"]["decision_receipt"] is not None)
+                    or "permit" in result
+                    or (session_creation_id is None and result["session_created_by_request"])
                 ):
                     raise ValueError("Inconsistent proposal state")
             except (
@@ -1205,6 +1240,9 @@ class DaemonClient:
                 raise DaemonRequestError("INVALID_RESPONSE", "Unrelated operator proposal") from exc
             return result
 
+        if session_creation_id is None:
+            return checked("operator.proposal.create")
+        params["session_creation_id"] = session_creation_id
         try:
             return checked(
                 "operator.proposal.create_bound"
@@ -1223,6 +1261,10 @@ class DaemonClient:
                     details={
                         "action_id": frozen.action_id,
                         "request_id": proposal_id(frozen.action_id),
+                        **(
+                            {"daemon_instance_id": expected_daemon_instance_id}
+                            if valid_daemon_instance_id(expected_daemon_instance_id) else {}
+                        ),
                         "dispatch_state": "UNKNOWN",
                     },
                 ) from query_error
@@ -1234,8 +1276,13 @@ class DaemonClient:
         if expected_daemon_instance_id is not None:
             _proposal_generation(expected_daemon_instance_id)
         result = self.call("operator.proposal.status", {"request_id": request_id})
-        if expected_daemon_instance_id is not None:
-            _check_proposal_link(result, request_id, expected_daemon_instance_id)
+        proposal = _check_proposal_link(result, request_id, expected_daemon_instance_id)
+        try:
+            if result.keys() - {"proposal", "permit_exposed", "daemon_peer"}:
+                raise ValueError("Unexpected proposal status fields")
+            _check_public_proposal(proposal)
+        except (TypeError, ValueError, KeyError, AttributeError, ArithmeticError, RecursionError) as exc:
+            raise DaemonRequestError("INVALID_RESPONSE", "Inconsistent approval status") from exc
         return result
 
     def cancel_operator_proposal(

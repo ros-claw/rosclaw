@@ -146,6 +146,28 @@ class OperatorProposal:
         return result
 
 
+def check_proposal_key(proposal: dict[str, Any], *, allow_historical: bool) -> ProposalState:
+    """Keep pre-index lookup keys readable only for closed records."""
+    import re
+
+    from rosclaw.operator.store import proposal_id
+
+    action_id = proposal["action_id"]
+    if not isinstance(action_id, str) or not action_id.strip():
+        raise ValueError("Missing proposal action ID")
+    state = ProposalState(proposal["state"])
+    # UUID proposals predate indexed admission. Only a terminal, unowned
+    # record can use a legacy lookup key. It can never restart supervision.
+    request_id = proposal["request_id"]
+    if request_id != proposal_id(action_id) and not (
+        allow_historical
+        and state in _TERMINAL_PROPOSAL_STATES
+        and re.fullmatch(r"proposal_[0-9a-f]{32}", request_id)
+    ):
+        raise ValueError("Unrelated proposal ID")
+    return state
+
+
 def check_proposal(
     proposal: dict[str, Any],
     action: ActionEnvelope,
@@ -157,11 +179,9 @@ def check_proposal(
     allow_historical: bool = False,
 ) -> None:
     """Match a public approval status to its exact submitted parameters."""
-    import re
-
     from rosclaw.contracts.common import fact_json
-    from rosclaw.operator.store import proposal_id
 
+    check_proposal_key(proposal, allow_historical=allow_historical)
     expected = {
         "schema_version": OPERATOR_PROPOSAL_SCHEMA_VERSION,
         "action_id": action.action_id,
@@ -174,16 +194,6 @@ def check_proposal(
         "deadline_at": action.to_dict()["deadline_at"],
         "client_reference": reference,
     }
-    state = ProposalState(proposal["state"])
-    # UUID proposals predate indexed admission. Only a terminal, unowned
-    # record can use a legacy lookup key. It can never restart supervision.
-    request_id = proposal["request_id"]
-    if request_id != proposal_id(action.action_id) and not (
-        allow_historical
-        and state in _TERMINAL_PROPOSAL_STATES
-        and re.fullmatch(r"proposal_[0-9a-f]{32}", request_id)
-    ):
-        raise ValueError("Unrelated proposal ID")
     created = datetime.fromisoformat(proposal["created_at"])
     expires = datetime.fromisoformat(proposal["expires_at"])
     if (
@@ -242,18 +252,42 @@ def proposal_challenge(proposal: dict[str, Any], nonce: str) -> DecisionChalleng
     )
 
 
-def signed_proposal_decision(
-    proposal: dict[str, Any], data: dict[str, Any], decision: str, principal: str, public_key: str
-) -> DecisionReceiptV1:
-    """Validate the daemon's signed historical statement against the original card."""
+def _decision_proof(
+    proposal: dict[str, Any], data: dict[str, Any], decision: str
+) -> OperatorDecisionProofV1:
     challenge = proposal_challenge(proposal, data["challenge_nonce"])
-    proof = OperatorDecisionProofV1(
+    return OperatorDecisionProofV1(
         enrollment_id=data["operator_enrollment_id"],
         challenge=challenge,
         decision=decision,
         decided_at=data["decided_at"],
         human_confirmation_method=data["human_confirmation_method"],
     )
+
+
+def check_public_decision(proposal: dict[str, Any], state: ProposalState) -> None:
+    """Check internal consistency only. Lease transfer still needs signature verification."""
+    data = proposal["decision_receipt"]
+    if data is None:
+        # A crash can separate durable admission from receipt issuance.
+        return
+    if state not in {ProposalState.SUBMITTED, ProposalState.TERMINAL, ProposalState.DECLINED}:
+        raise ValueError("Unexpected decision receipt")
+    decision = "DECLINE" if state is ProposalState.DECLINED else "ACCEPT"
+    proof = _decision_proof(proposal, data, decision)
+    expected = DecisionReceiptV1.for_proof(proof, proposal["operator_principal"], data["daemon_key_id"])
+    if not isinstance(data["signature_b64"], str) or not data["signature_b64"] or data != {
+        **expected.to_dict(include_signature=False), "signature_b64": data["signature_b64"]
+    }:
+        raise ValueError("Mismatched proposal decision")
+
+
+def signed_proposal_decision(
+    proposal: dict[str, Any], data: dict[str, Any], decision: str, principal: str, public_key: str
+) -> DecisionReceiptV1:
+    """Validate the daemon's signed historical statement against the original card."""
+    proof = _decision_proof(proposal, data, decision)
+    challenge = proof.challenge
     receipt = verify_decision(data, proof, principal, public_key)
     created = datetime.fromisoformat(challenge.issued_at)
     decided = datetime.fromisoformat(receipt.decided_at)

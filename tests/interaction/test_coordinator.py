@@ -334,3 +334,43 @@ def test_unknown_confirmation_keeps_only_valid_pins_from_the_same_action(change)
             assert result[key] == details[key]
         else:
             assert key not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["TERMINAL", "SUBMITTED"])
+@pytest.mark.parametrize(
+    "fault", ["unlinked", "wrong_ref", "bad_ref", "not_dispatched", "numeric", "no_id", "ref_only"]
+)
+async def test_deferred_sparse_history_preserves_only_reliable_lookup_facts(state, fault):
+    generation = "daemon_" + "d" * 32
+    ref = "ref_" + "b" * 32
+
+    class Replay(PendingBackend):
+        async def defer_operator_action(self, prepared, **kwargs):
+            result = await super().defer_operator_action(prepared, **kwargs)
+            proposal = result["proposal"]
+            proposal.update(state=state, daemon_instance_id=generation)
+            if fault != "no_id":
+                proposal["action_id"] = "action-1"
+            if fault != "unlinked":
+                proposal["action_ref"] = "bad" if fault == "bad_ref" else ref
+            if fault == "wrong_ref":
+                result["action"] = {"action_id": "action-1", "action_ref": "ref_" + "a" * 32}
+            result["command_dispatched"] = {"not_dispatched": False, "numeric": 1}.get(fault, True)
+            return result
+
+    result = await InteractionCoordinator(InteractionClient(Replay())).complete_prepared(
+        FakeContext(form=False), prepared_action=object(), approval_request=_approval()
+    )
+    assert result["action_id"] == "action-1"
+    assert not result["usable_for_real_execution"]
+    if fault == "ref_only":
+        assert result["command_dispatched"] is True
+        assert result["proposal"]["action_ref"] == ref
+    else:
+        assert result["decision"] == "OUTCOME_UNKNOWN"
+        assert result["command_dispatched"] is None
+        assert "action" not in result and "action_ref" not in result and "proposal" not in result
+        if fault != "no_id":
+            assert result["request_id"] == "proposal-1"
+            assert result["daemon_instance_id"] == generation

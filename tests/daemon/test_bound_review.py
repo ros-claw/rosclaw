@@ -283,3 +283,123 @@ def test_budget_applies_after_worker_starts_even_with_renewal(review_fixture):
     assert ticket["final_state"] == "TIMED_OUT"
     assert ticket["error_code"] == "ACTION_DEADLINE_EXPIRED"
     assert ticket["receipt"]["usable_for_real_execution"] is False
+
+
+@pytest.mark.parametrize("pin", [False, True])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "request",
+        "action",
+        "generation",
+        "challenge",
+        "unexpected_ticket",
+        "wrong_state",
+        "pending_ref",
+        "pending_decision",
+        "exposed",
+        "legacy_live",
+    ],
+)
+def test_status_matches_the_requested_record_even_without_generation(
+    review_fixture, monkeypatch, pin, fault
+):
+    client, control, _, action, generation = review_fixture
+    rid = _create(client, action, generation)["proposal"]["request_id"]
+    read = client.call
+    calls = []
+    key = "proposal_" + "a" * 32 if fault == "legacy_live" else rid
+
+    def swap(method, params):
+        calls.append((method, params))
+        reply = read(method, {"request_id": rid})
+        reply["proposal"].update({
+            "request": {"request_id": "another"},
+            "action": {"action_id": "another"},
+            "generation": {"daemon_instance_id": "other"},
+            "challenge": {"challenge_nonce": "secret"},
+            "wrong_state": {"state": "another"},
+            "pending_ref": {"action_ref": "ref_" + "a" * 32},
+            "pending_decision": {"decision_receipt": {"decision": "ACCEPT"}},
+            "legacy_live": {"request_id": key},
+        }.get(fault, {}))
+        if fault == "unexpected_ticket":
+            reply["action"] = {"action_id": action.action_id}
+        if fault == "exposed":
+            reply["permit_exposed"] = 0
+        return reply
+
+    monkeypatch.setattr(client, "call", swap)
+    with pytest.raises(DaemonRequestError) as error:
+        client.get_operator_proposal(key, expected_daemon_instance_id=generation if pin else None)
+    assert error.value.code in {"INVALID_RESPONSE", "PROPOSAL_DAEMON_GENERATION_MISMATCH"}
+    assert calls == [("operator.proposal.status", {"request_id": key})]
+    assert not control.ledger.events(event_type="ACTION_SUBMITTED")
+
+
+@pytest.mark.parametrize(
+    "fault", ["ref", "missing_ticket_ref", "missing_proposal_ref", "intent", "budget", "decision", "state"]
+)
+def test_duplicate_approval_never_returns_an_unrelated_scheduler_ticket(
+    review_fixture, monkeypatch, fault
+):
+    client, control, identity, action, generation = review_fixture
+    rid = _create(client, action, generation)["proposal"]["request_id"]
+    decide_via_proof(client, rid, identity)
+    status = client.wait_for_action(action.action_id, timeout_sec=3)
+    expected = _create(client, action, generation, attempt="other")
+    assert expected["proposal"]["state"] == "TERMINAL"
+    assert expected["action"]["action_ref"] == status["action_ref"]
+    read = client.call
+    calls = []
+
+    def swap(method, params):
+        calls.append(method)
+        reply = read(method, params)
+        ticket = reply["action"]
+        if fault == "ref":
+            ticket["action_ref"] = "ref_" + "b" * 32
+        elif fault == "missing_ticket_ref":
+            ticket.pop("action_ref")
+        elif fault == "missing_proposal_ref":
+            reply["proposal"].pop("action_ref")
+        elif fault == "intent":
+            ticket["action_intent_hash"] = "0" * 64
+        elif fault == "budget":
+            ticket["action_lease"]["ttl_ms"] += 1
+        elif fault == "decision":
+            reply["proposal"]["decision_receipt"]["proposal_id"] = "another"
+        else:
+            ticket.update(state="RUNNING", scheduler_state="RUNNING", final_state=None, receipt=None)
+        return reply
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "call", swap)
+        with pytest.raises(DaemonRequestError) as error:
+            _create(client, action, generation, attempt="other")
+    assert error.value.code == "OPERATOR_DECISION_UNKNOWN"
+    assert error.value.details["request_id"] == rid
+    assert error.value.details["action_id"] == action.action_id
+    assert error.value.details["daemon_instance_id"] == generation
+    assert calls == [METHOD, "operator.proposal.reconcile"]
+    assert len(control.ledger.events(event_type="ACTION_SUBMITTED")) == 1
+    assert client.get_operator_proposal(rid)["proposal"]["action_ref"] == status["action_ref"]
+
+
+def test_unowned_creation_cannot_inject_a_ticket_before_approval(review_fixture, monkeypatch):
+    client, control, _, action, _ = review_fixture
+    read = client.call
+    calls = []
+
+    def swap(method, params):
+        calls.append(method)
+        reply = read(method, params)
+        reply["action"] = {"action_id": action.action_id}
+        return reply
+
+    monkeypatch.setattr(client, "call", swap)
+    with pytest.raises(DaemonRequestError) as error:
+        client.create_operator_proposal(action, display={"title": "Preview"})
+    assert error.value.code == "INVALID_RESPONSE"
+    assert calls == ["operator.proposal.create"]
+    assert not control.ledger.events(event_type="ACTION_SUBMITTED")

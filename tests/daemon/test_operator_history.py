@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from rosclaw.daemon.client import DaemonClient
 from rosclaw.daemon.ledger import DaemonLedger
 from rosclaw.daemon.protocol import PeerCredentials
 from rosclaw.daemon.service import ControlPlaneError, DaemonControlPlane
@@ -253,6 +254,13 @@ def test_crash_after_queue_commit_never_recreates_a_permission(tmp_path, monkeyp
         record = second.get_operator_proposal(rid, OWNER)["proposal"]
         assert record["state"] == "TERMINAL"
         assert record["decision_receipt"] is None
+        reader = DaemonClient()
+        monkeypatch.setattr(
+            reader, "call", lambda method, params: second.get_operator_proposal(**params, peer=OWNER)
+        )
+        assert reader.get_operator_proposal(
+            rid, expected_daemon_instance_id=record["daemon_instance_id"]
+        )["proposal"] == record
         assert _create(second, action)["command_dispatched"] is True
         assert second.list_pending_operator_proposals(OWNER)["count"] == 0
         assert len(second.ledger.events(event_type="PERMIT_REGISTERED")) == 1
@@ -460,7 +468,11 @@ def test_legacy_uuid_is_queryable_without_issuing_another_challenge(tmp_path, mo
         stub.setattr("rosclaw.operator.store.proposal_id", lambda _: legacy)
         assert _create(first, action)["proposal"]["request_id"] == legacy
     with _daemon(tmp_path) as second:
-        assert second.get_operator_proposal(legacy, OWNER)["proposal"]["state"] == "INVALIDATED"
+        reader = DaemonClient()
+        monkeypatch.setattr(
+            reader, "call", lambda method, params: second.get_operator_proposal(**params, peer=OWNER)
+        )
+        assert reader.get_operator_proposal(legacy)["proposal"]["state"] == "INVALIDATED"
         replay = _create(second, action)
         assert replay["proposal"]["request_id"] == legacy
         assert not replay["command_dispatched"]

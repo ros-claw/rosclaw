@@ -1632,7 +1632,10 @@ class RuntimeClient:
                 )
             if isinstance(exc, MCPError):
                 raise
-            self._raise_daemon_error("confirm_operator_action", exc, action_id=action.action_id)
+            self._raise_daemon_error(
+                "confirm_operator_action", exc, action_id=action.action_id,
+                generation=prepared.form_generation,
+            )
 
         armed_by_confirmation = False
         with contextlib.suppress(Exception):
@@ -1904,7 +1907,9 @@ class RuntimeClient:
                 cleanup = False
             return {**self._approval_result(result), "permit_injected": False}
         except (DaemonClientError, OSError, ValueError, TypeError, KeyError) as exc:
-            self._raise_daemon_error("defer_operator_action", exc, action_id=action.action_id)
+            self._raise_daemon_error(
+                "defer_operator_action", exc, action_id=action.action_id, generation=generation
+            )
         finally:
             if cleanup:
                 await self._close_request_session(
@@ -2311,6 +2316,7 @@ class RuntimeClient:
         *,
         suffix: str = "",
         action_id: str | None = None,
+        generation: str | None = None,
     ) -> NoReturn:
         code = str(getattr(exc, "code", "ROSCLAWD_UNAVAILABLE"))
         if operation in {"get_approval_status", "cancel_approval"} and code in {
@@ -2370,6 +2376,7 @@ class RuntimeClient:
                 details={
                     "action_id": action_id,
                     "request_id": proposal_id(action_id),
+                    **({"daemon_instance_id": generation} if valid_daemon_instance_id(generation) else {}),
                     "dispatch_state": "UNKNOWN",
                 },
             ) from exc

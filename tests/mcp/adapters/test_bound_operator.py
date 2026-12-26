@@ -418,6 +418,7 @@ async def test_mcp_deferred_approval_exposes_only_safe_lookup_keys_after_lost_re
     assert "sensitive" not in str(exc.value)
     data = unknown_outcome(aid, details=exc.value.details, code=exc.value.code)
     assert data["request_id"] == proposal_id(aid)
+    assert data["daemon_instance_id"] == h.generation
     assert data["error_code"] == "OPERATOR_DECISION_UNKNOWN"
     assert "sensitive" not in str(data) and "sensitive" not in caplog.text
     assert not h.calls
@@ -439,6 +440,7 @@ async def test_approval_id_survives_host_closing_during_submission(host, monkeyp
     assert exc.value.code == "OPERATOR_DECISION_UNKNOWN"
     assert exc.value.details["action_id"] == p.action.action_id
     assert exc.value.details["request_id"] == proposal_id(p.action.action_id)
+    assert exc.value.details["daemon_instance_id"] == h.generation
     assert not h.calls
 
 

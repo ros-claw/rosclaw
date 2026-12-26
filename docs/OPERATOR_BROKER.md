@@ -144,6 +144,15 @@ Historical records retain their original daemon generation and cannot be
 challenged again. A request ID is a lookup key. The one-time challenge
 uses a separate random nonce.
 
+Even without a saved generation, the client checks the requested ID,
+the indexed action ID and the public decision fields. A legacy UUID can
+identify a closed record only. This consistency check grants no authority.
+A replayed admission with a scheduler ticket must match the original
+action, budget and submission reference. If the record claims submission
+but carries neither a matching ticket nor a reference, MCP reports
+`OUTCOME_UNKNOWN`. Query the original IDs. Only the execution receipt
+describes the outcome.
+
 An interruption can leave a durable action without a signed decision
 receipt. Check `get_action_status` and the execution receipt by the
 original action ID. A terminal action can have failed, been cancelled or
