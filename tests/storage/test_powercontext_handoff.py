@@ -29,14 +29,16 @@ def follower(tmp_path, monkeypatch):
     monkeypatch.setattr(pc_receipt_delivery, "open_powercontext", lambda *_: nullcontext(Mock()))
     monkeypatch.setattr(OutboxWorker, "start", lambda worker: starts.append(worker.owner_id))
 
-    def drain(outbox, *, stage, writer, target, **kwargs):
+    def drain(outbox, *, stage, writer, target, dsn, **kwargs):
         stage()
+        if dsn is None:
+            return 0
         OutboxWorker(outbox, writer(store), target=target, batch_size=1).flush()
         return int(outbox.stats()["total"] > 0)
 
     monkeypatch.setattr(receipt_facts, "drain_facts", drain)
 
-    def follow(key=None, *, scope="pc-a"):
+    def follow(key=None, *, scope="pc-a", stage_only=False):
         if key:
             with (
                 DaemonLedger(tmp_path / "private-ledger" / "db") as ledger,
@@ -58,7 +60,9 @@ def follower(tmp_path, monkeypatch):
             str(path),
             "--follow",
         ]
-        if scope:
+        if stage_only:
+            args += ["--stage-only"]
+        elif scope:
             args += ["--powercontext-socket", str(socket), "--powercontext-scope", scope]
         return _dispatch(args)
 
@@ -217,3 +221,98 @@ def test_reject_old_unpaired_queue_before_first_delivery(follower, capsys):
     assert follow() == 1
     assert "fresh" in capsys.readouterr().err
     assert not starts and store.write_receipt_fact.call_count == 1
+
+
+def offline_import(sql, tmp_path, scope="site-a"):
+    database = tmp_path / "independent-history" / "db"
+    with DaemonLedger(database) as ledger:
+        append_receipt(ledger, "unrelated")
+    return _dispatch(
+        [
+            "db",
+            "receipt-facts",
+            "--ledger",
+            str(database),
+            "--scope",
+            scope,
+            "--stage-only",
+            "--outbox",
+            str(sql),
+        ]
+    )
+
+
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_unrelated_ledger_cannot_become_a_source_on_first_pair(
+    follower, tmp_path, capsys, quarantined
+):
+    follow, sql, pc, _, starts, store = follower
+    assert offline_import(sql, tmp_path) == 0
+    with closing(OutboxStore(str(sql))) as queue:
+        [job] = queue.pending()
+        if quarantined:
+            queue.mark_failed(job.id, "unavailable", max_retries=1)
+    assert follow("one") == 1
+    assert "fresh" in capsys.readouterr().err
+    assert not pc.exists() and not starts and not store.write_receipt_fact.called
+    with closing(OutboxStore(str(sql))) as queue:
+        assert queue.stats()["dead_letters" if quarantined else "pending"] == 1
+    assert not sql.with_suffix(".receipt-cursor").exists()
+
+
+@pytest.mark.parametrize("scope", ["site-a", "different"])
+def test_offline_ledger_cannot_inject_into_a_live_pair(follower, tmp_path, capsys, scope):
+    follow, sql, pc, _, starts, store = follower
+    assert follow("live") == 0
+    assert offline_import(sql, tmp_path, scope) == 1
+    assert "PowerContext" in capsys.readouterr().err
+    assert follow("two") == 0
+    assert len(starts) == store.write_receipt_fact.call_count == 2
+    with closing(OutboxStore(str(pc))) as secondary:
+        assert {row.entity_id for row in secondary.records()} == {"live", "two"}
+
+
+@pytest.mark.parametrize("loss", ["replace", "rollback", "busy", "intact"])
+def test_offline_feed_requires_the_original_queue_pair(follower, monkeypatch, capsys, loss):
+    follow, sql, pc, _, starts, store = follower
+    assert follow("one") == 0
+    old = pc.read_bytes()
+    assert follow("two") == 0
+    cursor = sql.with_suffix(".receipt-cursor")
+    before = cursor.read_bytes()
+    with ExitStack() as resources:
+        if loss == "replace":
+            pc.rename(pc.with_suffix(".old"))
+            pc.write_bytes(pc.with_suffix(".old").read_bytes())
+        elif loss == "rollback":
+            pc.write_bytes(old)
+        elif loss == "busy":
+            lock_delivery(pc, resources)
+        with monkeypatch.context() as patch:
+            patch.delenv("ROSCLAW_POWERCONTEXT_TOKEN")
+            patch.delenv("ROSCLAW_SEEKDB_URL")
+            result = follow("three", stage_only=True)
+    assert len(starts) == store.write_receipt_fact.call_count == 2
+    if loss == "intact":
+        assert result == 0 and cursor.read_bytes() != before
+        with closing(OutboxStore(str(sql))) as primary:
+            assert [row.entity_id for row in primary.pending()] == ["three"]
+        assert follow() == 0
+        with closing(OutboxStore(str(pc))) as secondary:
+            assert {row.entity_id for row in secondary.records()} == {"one", "two", "three"}
+        return
+    assert result == 1 and cursor.read_bytes() == before
+    assert "failed" in capsys.readouterr().err
+    with closing(OutboxStore(str(sql))) as primary:
+        assert not primary.pending()
+
+
+def test_uninitialized_pair_requires_online_scope_before_offline_staging(follower, capsys):
+    follow, sql, _, _, starts, store = follower
+    assert follow() == 0
+    assert follow("one", stage_only=True) == 1
+    assert "PowerContext" in capsys.readouterr().err
+    assert not sql.with_suffix(".receipt-cursor").exists()
+    assert len(starts) == 1 and not store.write_receipt_fact.called
+    assert follow() == 0
+    assert store.write_receipt_fact.call_count == 1

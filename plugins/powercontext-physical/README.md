@@ -193,10 +193,11 @@ rosclaw db receipt-facts --follow \
   --powercontext-socket "$PC_SOCKET" --powercontext-scope "$ROSCLAW_PC_SCOPE"
 ```
 
-Use a new private outbox when enabling PowerContext for a feed that was
-already drained. Its checkpoint starts at the beginning of the available
-feed. SeekDB reconciles duplicates using their immutable identity. The
-outbox retains the configured scope and socket binding across restarts.
+Enable PowerContext with a fresh private receipt outbox. Keep offline ledger
+imports and SQL-only queues separate, including pending and quarantined
+records. Replay from the beginning of the retained feed. SeekDB reconciles
+duplicates using their immutable identity. The outbox retains the configured
+scope and socket binding across restarts.
 The PowerContext worker queues only exact locators from committed SQL facts.
 It checks for an existing Source before retrying a lost acknowledgement and
 records the position only after verifying the captured Source and its projection.
@@ -226,6 +227,15 @@ then in the SQL queue before SQL delivery is acknowledged. The follower
 reconciles a single interrupted handoff on restart. A missing, replaced,
 rolled-back or remapped Source queue can hide undelivered receipts and
 blocks delivery. The handoff also binds both local file identities.
+
+If the follower is stopped and at least one page is checkpointed, you can
+stage subsequent pages offline using the same feed, UID, scope and outbox
+with `--stage-only`. Omit the PowerContext options. Offline staging locks
+and checks both queues, requires no network credentials and starts no
+delivery worker. It does not assert that SeekDB or PowerContext received
+any data. Resume the full command above to deliver the backlog. A new pair
+without a saved feed position needs its original follower configuration
+for the first page.
 
 For a pre-handoff queue pair or a restore to new files, keep the old queues
 for reconciliation. Check the retained feed covers the entire required

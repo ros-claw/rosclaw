@@ -302,10 +302,34 @@ def add_receipt_facts_parser(subparsers: Any) -> None:
     parser.set_defaults(func=cmd_receipt_facts)
 
 
+def _open_handoff(
+    outbox: OutboxStore,
+    resources: ExitStack,
+    *,
+    socket: Path | None = None,
+    scope: str = "",
+    local_scope: str = "",
+) -> ReceiptHandoff:
+    """Take both delivery locks and verify the same pair even while staging offline."""
+    target = private_queue(_powercontext_queue(outbox.path), create=socket is not None)
+    lock_delivery(target, resources)
+    fresh = not target.exists()
+    if socket is not None:
+        from rosclaw.storage.pc_receipt_delivery import bind_powercontext
+
+        bind_powercontext(target, socket, scope, local_scope)
+    queue = OutboxStore(str(target))
+    resources.callback(queue.close)
+    queue.connect()
+    handoff = ReceiptHandoff(outbox, queue, fresh=fresh)
+    queue.bind_delivery(PC_TARGET, destination_binding(target).read_text(encoding="ascii"))
+    return handoff
+
+
 def _start_powercontext(
     args: argparse.Namespace, outbox: OutboxStore, resources: ExitStack
 ) -> ReceiptHandoff:
-    from rosclaw.storage.pc_receipt_delivery import bind_powercontext, open_powercontext
+    from rosclaw.storage.pc_receipt_delivery import open_powercontext
 
     token = os.getenv("ROSCLAW_POWERCONTEXT_TOKEN", "")
     if (
@@ -317,19 +341,12 @@ def _start_powercontext(
     ):
         raise ValueError("Set ROSCLAW_POWERCONTEXT_TOKEN to an authorized service credential")
     socket = args.powercontext_socket.expanduser().absolute()
-    target = private_queue(_powercontext_queue(outbox.path), create=True)
-    lock_delivery(target, resources)
-    fresh = not target.exists()
     delivery = resources.enter_context(open_powercontext(socket, args.powercontext_scope, token))
-    bind_powercontext(target, socket, args.powercontext_scope, args.scope)
-    queue = OutboxStore(str(target))
-    resources.callback(queue.close)
-    queue.connect()
-    binding = destination_binding(target).read_text(encoding="ascii")
-    handoff = ReceiptHandoff(outbox, queue, fresh=fresh)
-    queue.bind_delivery(PC_TARGET, binding)
+    handoff = _open_handoff(
+        outbox, resources, socket=socket, scope=args.powercontext_scope, local_scope=args.scope
+    )
     worker = OutboxWorker(
-        queue,
+        handoff.queue,
         deliver=delivery.deliver,
         target=PC_TARGET,
         batch_size=1,
@@ -419,18 +436,28 @@ def _use_receipt_outbox(
         not pc_path.stat().st_size or not destination_binding(outbox_path).is_file()
     ):
         raise ValueError("PowerContext delivery state is incomplete")
-    if not pc_enabled and not args.stage_only and pc_binding.exists():
-        raise ValueError("This receipt outbox requires its configured PowerContext delivery")
+    if pc_binding.exists() and not pc_enabled and not (args.stage_only and args.feed is not None):
+        raise ValueError("This receipt outbox requires its configured PowerContext feed")
     outbox = OutboxStore(str(outbox_path))
     resources.callback(outbox.close)
     cursor = FactCursor(outbox, TARGET, checkpoint)
     if not pc_binding.exists():
         if outbox.checkpoint(PC_TARGET) is not None:
             raise ValueError("PowerContext handoff is incomplete. Replay into a fresh queue")
-        if pc_enabled and (cursor.saved is not None or outbox.stats()["delivered"]):
-            raise ValueError(
-                "Enable PowerContext with a fresh outbox and replay the available feed"
-            )
+        if pc_enabled:
+            stats = outbox.stats()
+            if cursor.saved is not None or any(
+                stats[k] for k in ("total", "delivered", "dead_letters")
+            ):
+                raise ValueError(
+                    "Enable PowerContext with a fresh outbox and replay the available feed"
+                )
+    elif not pc_enabled:
+        # The socket and both scopes are bound by a one-way digest. Without a
+        # saved feed position offline staging cannot verify the local scope.
+        if cursor.saved is None:
+            raise ValueError("Initialize the feed with its configured PowerContext follower first")
+        _open_handoff(outbox, resources)
     dsn = cursor.destination(args.stage_only)
 
     def stage() -> dict[str, Any]:

@@ -296,6 +296,11 @@ rosclaw db receipt-facts --feed ./receipt-feed --feed-owner-uid "$DAEMON_UID" \
   --scope site-a --outbox ./receipt-queue/outbox.sqlite --follow
 ```
 
+For [PowerContext delivery](plugins/powercontext-physical/README.md#follow-the-daemon-receipt-feed),
+start from a fresh private queue pair and retain the feed for replay.
+Use a separate queue for offline ledger imports. Once paired, only the
+same live feed can stage additional pages into the receipt queue.
+
 The feed contains projections of terminal receipts. Its sequence numbers
 also cover other ledger events. Verify row counts and content separately
 from the [delivery watermark](#follow-sealed-recordings).
