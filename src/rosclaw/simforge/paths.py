@@ -1,5 +1,8 @@
 """Paths for SimForge commands in a wheel or a checked-out source tree."""
 
+import hashlib
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -20,3 +23,23 @@ def external_output(path: str | Path) -> Path:
     ):
         raise SystemExit("SimForge output must be outside the source checkout and Git worktrees")
     return resolved
+
+
+def write_new(path: Path, payload: bytes, *, public: bool = False) -> str:
+    """Publish a complete private input or public verification key without replacement."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".simforge-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write while creating a SimForge file")
+                view = view[written:]
+            if public:
+                os.fchmod(stream.fileno(), 0o644)
+            os.fsync(fd)
+        os.link(name, path)
+    finally:
+        os.unlink(name)
+    return "sha256:" + hashlib.sha256(payload).hexdigest()

@@ -2,18 +2,10 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import math
-import multiprocessing
-import os
-import stat
 from pathlib import Path
 from typing import Any
-
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from rosclaw.simforge.contact_push_learning import ContactPushCandidate
 from rosclaw.simforge.evaluation import (
@@ -23,8 +15,14 @@ from rosclaw.simforge.evaluation import (
     PairedEpisode,
     _attest_evaluation_bundle,
 )
-from rosclaw.simforge.holdout import SignedHoldoutResult
+from rosclaw.simforge.holdout import (
+    SignedHoldoutResult,
+    _HoldoutInputs,
+    _score_holdout,
+    create_holdout_signing_key,
+)
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.paths import write_new
 from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_TASK_ID,
     ContactPushEpisodeEvidence,
@@ -54,6 +52,8 @@ def evaluate_contact_push_candidate(
         Partition.COUNTEREXAMPLE_REGRESSION,
     }:
         raise ValueError("ContactPush evaluation requires an evaluation partition")
+    if type(bootstrap_seed) is not int:
+        raise ValueError("bootstrap_seed must be an integer")
     if not scenarios or any(scenario.partition is not partition for scenario in scenarios):
         raise ValueError("ContactPush scenario/evaluation partition mismatch")
     if any(
@@ -168,8 +168,7 @@ def create_contact_push_private_holdout(
         },
         sort_keys=True,
     ).encode()
-    _write_private(path, payload)
-    return "sha256:" + hashlib.sha256(payload).hexdigest()
+    return write_new(path, payload)
 
 
 class HiddenContactPushEvaluator:
@@ -182,132 +181,56 @@ class HiddenContactPushEvaluator:
         signing_key_path: Path,
         source_checkout: Path,
         expected_bundle_hash: str,
+        expected_public_key: str,
         timeout_sec: float = 3600.0,
     ) -> None:
-        self.private_bundle_path = private_bundle_path.resolve()
-        self.signing_key_path = signing_key_path.resolve()
-        self.source_checkout = source_checkout.resolve()
-        self.timeout_sec = timeout_sec
-        self.expected_bundle_hash = expected_bundle_hash
-        for path in (self.private_bundle_path, self.signing_key_path):
-            _assert_private_external_file(path, self.source_checkout)
-        if not math.isfinite(timeout_sec) or not 0 < timeout_sec <= 86_400:
-            raise ValueError("hidden ContactPush timeout must be in (0, 86400]")
+        self._inputs = _HoldoutInputs.register(
+            private_bundle_path,
+            signing_key_path,
+            source_checkout,
+            expected_bundle_hash,
+            expected_public_key,
+            timeout_sec,
+        )
 
     def evaluate(self, candidate: ContactPushCandidate) -> SignedHoldoutResult:
-        context = multiprocessing.get_context("spawn")
-        receiver, sender = context.Pipe(duplex=False)
-        process = context.Process(
-            target=_contact_push_holdout_worker,
-            args=(
-                str(self.private_bundle_path),
-                str(self.signing_key_path),
-                self.expected_bundle_hash,
-                str(self.source_checkout),
-                candidate.to_dict(),
-                sender,
-            ),
-            daemon=True,
+        if not isinstance(candidate, ContactPushCandidate):
+            raise ValueError("hidden ContactPush requires a ContactPushCandidate")
+        return _score_holdout(
+            self._inputs, _score_contact, candidate.to_dict(), candidate.candidate_hash
         )
-        process.start()
-        sender.close()
-        if not receiver.poll(self.timeout_sec):
-            process.kill()
-            process.join(timeout=5)
-            raise TimeoutError("hidden ContactPush worker timed out")
-        try:
-            response = receiver.recv()
-        except EOFError as exc:
-            process.join(timeout=5)
-            raise RuntimeError("hidden ContactPush worker closed without a result") from exc
-        process.join(timeout=5)
-        if process.is_alive():
-            process.kill()
-            process.join(timeout=5)
-            raise RuntimeError("hidden ContactPush worker did not terminate")
-        if process.exitcode != 0 or not response.get("ok"):
-            raise RuntimeError(response.get("error", "hidden ContactPush worker failed"))
-        result = SignedHoldoutResult.from_dict(response["result"])
-        if result.candidate_hash != candidate.candidate_hash:
-            raise RuntimeError("hidden ContactPush returned a mismatched candidate")
-        return result
 
 
 def create_contact_push_signing_key(path: Path) -> str:
-    key = Ed25519PrivateKey.generate()
-    raw = key.private_bytes(
-        serialization.Encoding.Raw,
-        serialization.PrivateFormat.Raw,
-        serialization.NoEncryption(),
-    )
-    _write_private(path, raw)
-    public = key.public_key().public_bytes(
-        serialization.Encoding.Raw,
-        serialization.PublicFormat.Raw,
-    )
-    return base64.b64encode(public).decode()
+    return create_holdout_signing_key(path)
 
 
-def _contact_push_holdout_worker(
-    private_bundle_path: str,
-    signing_key_path: str,
-    expected_bundle_hash: str,
-    source_checkout: str,
+def _score_contact(
+    private: dict[str, Any],
     candidate_value: dict[str, Any],
-    sender: Any,
-) -> None:
-    try:
-        payload = Path(private_bundle_path).read_bytes()
-        if "sha256:" + hashlib.sha256(payload).hexdigest() != expected_bundle_hash:
-            raise ValueError("ContactPush private Holdout bundle changed")
-        private = json.loads(payload)
-        if (
-            private.get("task_id") != CONTACT_PUSH_TASK_ID
-            or private.get("source_checkout") != source_checkout
-        ):
-            raise ValueError("ContactPush private Holdout task or checkout mismatch")
-        if private.get("schema_version") != "rosclaw.contact_push_private_holdout.v1":
-            raise ValueError("invalid ContactPush private Holdout schema")
-        candidate = ContactPushCandidate.from_dict(candidate_value)
-        if candidate.dataset_snapshot_hash != private.get("dataset_snapshot_hash"):
-            raise ValueError("candidate is not bound to the private Holdout dataset")
-        scenarios = tuple(
-            ContactPushScenario.from_private_dict(value) for value in private["scenarios"]
-        )
-        bundle, _evidence = evaluate_contact_push_candidate(
-            scenarios=scenarios,
-            candidate=candidate,
-            partition=Partition.HOLDOUT,
-            artifact_root=Path(private["artifact_root"]),
-            source_checkout=Path(private["source_checkout"]),
-            bootstrap_seed=int(private["bootstrap_seed"]),
-        )
-        private_key = Ed25519PrivateKey.from_private_bytes(Path(signing_key_path).read_bytes())
-        public = private_key.public_key().public_bytes(
-            serialization.Encoding.Raw,
-            serialization.PublicFormat.Raw,
-        )
-        unsigned = SignedHoldoutResult(
-            task_id=bundle.task_id,
-            candidate_hash=bundle.candidate_hash,
-            paired_episodes=bundle.paired_episodes,
-            metrics=bundle.metrics,
-            evidence_attestation=bundle.attestation,
-            pair_set_commitment=bundle.pair_set_commitment,
-            seed_ledger_manifest_hash=str(private["seed_ledger_manifest_hash"]),
-            human_involvement=bundle.human_involvement,
-            public_key=base64.b64encode(public).decode(),
-            signature="",
-            schema_version="rosclaw.simforge.holdout_result.v2",
-            environment_hash=contact_push_environment_hash(),
-        )
-        signature = base64.b64encode(private_key.sign(unsigned.signed_payload())).decode()
-        result = SignedHoldoutResult(**{**unsigned.__dict__, "signature": signature})
-        sender.send({"ok": True, "result": result.to_dict()})
-    except Exception as exc:  # noqa: BLE001 - process boundary must fail closed
-        sender.send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-    finally:
-        sender.close()
+    candidate_hash: str,
+) -> tuple[EvaluationBundle, str]:
+    if private.get("task_id") != CONTACT_PUSH_TASK_ID:
+        raise ValueError("ContactPush private Holdout task mismatch")
+    if private.get("schema_version") != "rosclaw.contact_push_private_holdout.v1":
+        raise ValueError("invalid ContactPush private Holdout schema")
+    candidate = ContactPushCandidate.from_dict(candidate_value)
+    if candidate.candidate_hash != candidate_hash:
+        raise ValueError("ContactPush candidate identity mismatch")
+    if candidate.dataset_snapshot_hash != private.get("dataset_snapshot_hash"):
+        raise ValueError("candidate is not bound to the private Holdout dataset")
+    scenarios = tuple(
+        ContactPushScenario.from_private_dict(value) for value in private["scenarios"]
+    )
+    bundle, _evidence = evaluate_contact_push_candidate(
+        scenarios=scenarios,
+        candidate=candidate,
+        partition=Partition.HOLDOUT,
+        artifact_root=Path(private["artifact_root"]),
+        source_checkout=Path(private["source_checkout"]),
+        bootstrap_seed=private["bootstrap_seed"],
+    )
+    return bundle, contact_push_environment_hash()
 
 
 def _episode_outcome(result: ContactPushResult) -> EpisodeOutcome:
@@ -337,25 +260,6 @@ def _result_finite(result: ContactPushResult) -> bool:
             result.robustness,
         )
     )
-
-
-def _assert_private_external_file(path: Path, source_checkout: Path) -> None:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    if path == source_checkout or source_checkout in path.parents:
-        raise ValueError("private Holdout files must stay outside source checkout")
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise PermissionError(f"private Holdout file must be mode 0600: {path}")
-
-
-def _write_private(path: Path, payload: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(descriptor, payload)
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 __all__ = [

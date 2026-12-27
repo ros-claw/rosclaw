@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import multiprocessing
 import os
 import stat
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,7 @@ from rosclaw.simforge.evaluation import (
     threshold_outcome,
 )
 from rosclaw.simforge.models import HumanInvolvement, Partition
+from rosclaw.simforge.paths import write_new
 
 _MAX_HOLDOUT_BUNDLE_BYTES = 32 * 1024 * 1024
 
@@ -112,7 +115,9 @@ class SignedHoldoutResult:
         return True
 
     def to_evaluation_bundle(self, *, expected_public_key: str) -> EvaluationBundle:
-        if not self.verify(expected_public_key=expected_public_key):
+        if not isinstance(expected_public_key, str) or not self.verify(
+            expected_public_key=expected_public_key
+        ):
             raise ValueError("holdout aggregate signature verification failed")
         bundle = EvaluationBundle(
             task_id=self.task_id,
@@ -148,6 +153,13 @@ class SignedHoldoutResult:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> SignedHoldoutResult:
+        if not isinstance(value, dict):
+            raise ValueError("holdout aggregate must be an object")
+        names = {field.name for field in fields(cls)}
+        if value.get("schema_version") == "rosclaw.simforge.holdout_result.v1":
+            names.remove("environment_hash")
+        if value.keys() != names or not isinstance(value["metrics"], dict):
+            raise ValueError("holdout aggregate fields differ from the signed schema")
         metrics = dict(value["metrics"])
         metrics["success_delta_ci95"] = tuple(metrics["success_delta_ci95"])
         return cls(
@@ -166,6 +178,106 @@ class SignedHoldoutResult:
         )
 
 
+class _InputChangedError(Exception):
+    """Signal a registration mismatch without exposing private identifiers."""
+
+
+@dataclass(frozen=True)
+class _PrivateInput:
+    path: Path
+    version: tuple[int, ...]
+    maximum: int
+
+    @staticmethod
+    def _version(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            info.st_mode,
+            info.st_uid,
+            info.st_nlink,
+        )
+
+    @classmethod
+    def register(cls, path: Path, checkout: Path, maximum: int) -> _PrivateInput:
+        # The coordinator may inspect metadata but never parses private cases or keys.
+        path = path.parent.resolve() / path.name
+        if path.is_relative_to(checkout):
+            raise ValueError("holdout private files must be outside the source checkout")
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("holdout private file must be a single regular file")
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) not in (0o400, 0o600):
+            raise PermissionError("holdout private file must be owned and mode 0400 or 0600")
+        if not 1 <= info.st_size <= maximum:
+            raise ValueError("private holdout file has an invalid size")
+        return cls(path, cls._version(info), maximum)
+
+    def check(self) -> None:
+        try:
+            if (
+                self.path.resolve(strict=True) != self.path
+                or self._version(self.path.lstat()) != self.version
+            ):
+                raise _InputChangedError
+        except (OSError, RuntimeError) as exc:
+            raise _InputChangedError from exc
+
+    def read(self) -> bytes:
+        self.check()
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as handle:
+                if self._version(os.fstat(fd)) != self.version:
+                    raise _InputChangedError
+                raw = handle.read(self.maximum + 1)
+                current = os.fstat(fd)
+                if self._version(current) != self.version or len(raw) != current.st_size:
+                    raise _InputChangedError
+        except OSError as exc:
+            raise _InputChangedError from exc
+        self.check()
+        return raw
+
+
+@dataclass(frozen=True)
+class _HoldoutInputs:
+    bundle: _PrivateInput
+    key: _PrivateInput
+    checkout: Path
+    expected_hash: str
+    public_key: str
+    timeout: float
+
+    @classmethod
+    def register(
+        cls, bundle: Path, key: Path, checkout: Path, digest: str, public_key: str, timeout: float
+    ) -> _HoldoutInputs:
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not 0 < timeout <= 86_400
+        ):
+            raise ValueError("holdout timeout must be in (0, 86400]")
+        if not _is_sha256(digest):
+            raise ValueError("invalid private holdout digest")
+        if (
+            not isinstance(public_key, str)
+            or len(public_key) != 44
+            or len(base64.b64decode(public_key, validate=True)) != 32
+        ):
+            raise ValueError("invalid holdout public key")
+        root = checkout.resolve()
+        private = _PrivateInput.register(bundle, root, _MAX_HOLDOUT_BUNDLE_BYTES)
+        signing = _PrivateInput.register(key, root, 32)
+        if signing.path == private.path or signing.path.stat().st_size != 32:
+            raise ValueError("holdout requires a separate 32-byte signing key")
+        return cls(private, signing, root, digest, public_key, timeout)
+
+
 class HiddenHoldoutService:
     """Read private cases only in a spawned worker and return one signed aggregate."""
 
@@ -176,93 +288,86 @@ class HiddenHoldoutService:
         signing_key_path: Path,
         source_checkout: Path,
         timeout_sec: float = 300.0,
+        expected_bundle_hash: str,
+        expected_public_key: str,
     ) -> None:
-        self.private_bundle_path = private_bundle_path.resolve()
-        self.signing_key_path = signing_key_path.resolve()
-        self.source_checkout = source_checkout.resolve()
-        self.timeout_sec = timeout_sec
-        for path in (self.private_bundle_path, self.signing_key_path):
-            _assert_private_external_file(path, self.source_checkout)
-        if (
-            isinstance(timeout_sec, bool)
-            or not isinstance(timeout_sec, (int, float))
-            or not math.isfinite(float(timeout_sec))
-            or timeout_sec <= 0
-            or timeout_sec > 86_400
-        ):
-            raise ValueError("holdout timeout must be in (0, 86400]")
+        self._inputs = _HoldoutInputs.register(
+            private_bundle_path,
+            signing_key_path,
+            source_checkout,
+            expected_bundle_hash,
+            expected_public_key,
+            timeout_sec,
+        )
 
     def evaluate(self, candidate: CandidatePatch) -> SignedHoldoutResult:
         if not isinstance(candidate, CandidatePatch):
             raise ValueError("hidden holdout candidate must be CandidatePatch")
-        context = multiprocessing.get_context("spawn")
-        receiver, sender = context.Pipe(duplex=False)
-        process = context.Process(
-            target=_holdout_worker,
-            args=(
-                str(self.private_bundle_path),
-                str(self.signing_key_path),
-                candidate.to_dict(),
-                candidate.candidate_hash,
-                sender,
-            ),
-            daemon=True,
+        return _score_holdout(
+            self._inputs, _score_builtin, candidate.to_dict(), candidate.candidate_hash
         )
-        try:
-            process.start()
-        except Exception:
-            receiver.close()
-            sender.close()
-            raise
+
+
+_Scorer = Callable[[dict[str, Any], dict[str, Any], str], tuple[EvaluationBundle, str | None]]
+_MAX_RESPONSE_BYTES = 64 * 1024
+
+
+def _score_holdout(
+    inputs: _HoldoutInputs, scorer: _Scorer, candidate: dict[str, Any], candidate_hash: str
+) -> SignedHoldoutResult:
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_holdout_worker,
+        args=(inputs, scorer, candidate, candidate_hash, sender),
+        daemon=True,
+    )
+    try:
+        process.start()
         sender.close()
+        if not receiver.poll(inputs.timeout):
+            raise TimeoutError("hidden holdout worker timed out")
         try:
-            if not receiver.poll(self.timeout_sec):
-                raise TimeoutError("hidden holdout worker timed out")
-            try:
-                response = receiver.recv()
-            except EOFError as exc:
-                raise RuntimeError("hidden holdout worker closed without a result") from exc
+            raw = receiver.recv_bytes(_MAX_RESPONSE_BYTES)
+        except (EOFError, OSError):
+            raise RuntimeError("hidden holdout worker returned no valid result") from None
+        process.join(timeout=5)
+        if process.is_alive() or process.exitcode != 0:
+            raise RuntimeError("hidden holdout worker failed")
+    finally:
+        sender.close()
+        receiver.close()
+        if process.is_alive():
+            process.kill()
             process.join(timeout=5)
-            if process.is_alive():
-                raise RuntimeError("hidden holdout worker did not terminate after returning")
-            if not isinstance(response, dict):
-                raise RuntimeError("hidden holdout worker returned an invalid response")
-            if process.exitcode != 0 or response.get("ok") is not True:
-                raise RuntimeError(response.get("error", "hidden holdout worker failed"))
-            result = SignedHoldoutResult.from_dict(response["result"])
-            if result.candidate_hash != candidate.candidate_hash:
-                raise RuntimeError("hidden holdout worker returned a mismatched candidate")
-            return result
-        finally:
-            receiver.close()
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=5)
+        process.close()
+    # No exception text, filenames, tracebacks, or pickled response objects cross the pipe.
+    if raw == b"changed":
+        raise RuntimeError("private holdout bundle changed or signing input changed")
+    if raw == b"failed":
+        raise RuntimeError("hidden holdout evaluation failed")
+    try:
+        result = SignedHoldoutResult.from_dict(json.loads(raw))
+    except (KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        raise RuntimeError("invalid hidden holdout aggregate") from None
+    if result.candidate_hash != candidate_hash or not result.verify(
+        expected_public_key=inputs.public_key
+    ):
+        raise RuntimeError("invalid hidden holdout signature or candidate")
+    return result
 
 
 def create_holdout_signing_key(path: Path) -> str:
     """Create a non-overwriting mode-0600 Ed25519 key."""
-
     key = Ed25519PrivateKey.generate()
-    raw_private = key.private_bytes(
-        serialization.Encoding.Raw,
-        serialization.PrivateFormat.Raw,
-        serialization.NoEncryption(),
+    write_new(
+        path,
+        key.private_bytes(
+            serialization.Encoding.Raw,
+            serialization.PrivateFormat.Raw,
+            serialization.NoEncryption(),
+        ),
     )
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
-    try:
-        view = memoryview(raw_private)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short write while creating holdout signing key")
-            view = view[written:]
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
     public = key.public_key().public_bytes(
         serialization.Encoding.Raw, serialization.PublicFormat.Raw
     )
@@ -270,25 +375,30 @@ def create_holdout_signing_key(path: Path) -> str:
 
 
 def _holdout_worker(
-    private_bundle_path: str,
-    signing_key_path: str,
+    inputs: _HoldoutInputs,
+    scorer: _Scorer,
     candidate: dict[str, Any],
     candidate_hash: str,
     sender: Any,
 ) -> None:
     try:
-        bundle_path = Path(private_bundle_path)
-        private_bundle = json.loads(
-            _read_bounded(bundle_path, _MAX_HOLDOUT_BUNDLE_BYTES).decode("utf-8")
-        )
-        bundle = _run_private_bundle(private_bundle, candidate, candidate_hash)
-        key_payload = _read_bounded(Path(signing_key_path), 32)
-        if len(key_payload) != 32:
-            raise ValueError("holdout signing key must contain 32 bytes")
-        private_key = Ed25519PrivateKey.from_private_bytes(key_payload)
+        raw = inputs.bundle.read()
+        if "sha256:" + hashlib.sha256(raw).hexdigest() != inputs.expected_hash:
+            raise _InputChangedError
+        private = json.loads(raw)
+        if private.get("source_checkout", str(inputs.checkout)) != str(inputs.checkout):
+            raise ValueError("holdout checkout mismatch")
+        private_key = Ed25519PrivateKey.from_private_bytes(inputs.key.read())
         public_bytes = private_key.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
+        if base64.b64encode(public_bytes).decode() != inputs.public_key:
+            raise _InputChangedError
+        bundle, environment = scorer(private, candidate, candidate_hash)
+        inputs.bundle.check()
+        inputs.key.check()
+        if bundle.candidate_hash != candidate_hash:
+            raise ValueError("scored a different candidate")
         unsigned = SignedHoldoutResult(
             task_id=bundle.task_id,
             candidate_hash=bundle.candidate_hash,
@@ -296,18 +406,35 @@ def _holdout_worker(
             metrics=bundle.metrics,
             evidence_attestation=bundle.attestation,
             pair_set_commitment=bundle.pair_set_commitment,
-            seed_ledger_manifest_hash=str(private_bundle["seed_ledger_manifest_hash"]),
+            seed_ledger_manifest_hash=private["seed_ledger_manifest_hash"],
             human_involvement=bundle.human_involvement,
-            public_key=base64.b64encode(public_bytes).decode(),
+            public_key=inputs.public_key,
             signature="",
+            schema_version=(
+                "rosclaw.simforge.holdout_result.v1"
+                if environment is None
+                else "rosclaw.simforge.holdout_result.v2"
+            ),
+            environment_hash=environment,
         )
         signature = base64.b64encode(private_key.sign(unsigned.signed_payload())).decode()
-        result = SignedHoldoutResult(**{**unsigned.__dict__, "signature": signature})
-        sender.send({"ok": True, "result": result.to_dict()})
-    except Exception as exc:  # noqa: BLE001 - worker boundary must return fail-closed result
-        sender.send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        response = json.dumps(
+            replace(unsigned, signature=signature).to_dict(), allow_nan=False
+        ).encode()
+    except _InputChangedError:
+        response = b"changed"
+    except (Exception, SystemExit):  # Private parser and simulator errors can contain case data.
+        response = b"failed"
+    try:
+        sender.send_bytes(response)
     finally:
         sender.close()
+
+
+def _score_builtin(
+    private_bundle: dict[str, Any], candidate: dict[str, Any], candidate_hash: str
+) -> tuple[EvaluationBundle, None]:
+    return _run_private_bundle(private_bundle, candidate, candidate_hash), None
 
 
 def _run_private_bundle(
@@ -379,16 +506,6 @@ def _run_private_bundle(
     )
 
 
-def _assert_private_external_file(path: Path, source_checkout: Path) -> None:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    if path == source_checkout or source_checkout in path.parents:
-        raise ValueError("holdout private files must be outside the source checkout")
-    mode = stat.S_IMODE(path.stat().st_mode)
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise PermissionError(f"holdout private file must be mode 0600 or stricter: {path}")
-
-
 def _strict_bool(value: Any, name: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{name} must be boolean")
@@ -418,18 +535,6 @@ def _is_sha256(value: Any) -> bool:
         and value.startswith("sha256:")
         and all(character in "0123456789abcdef" for character in value[7:])
     )
-
-
-def _read_bounded(path: Path, maximum: int) -> bytes:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    if not 1 <= path.stat().st_size <= maximum:
-        raise ValueError(f"private holdout file has an invalid size: {path}")
-    with path.open("rb") as handle:
-        payload = handle.read(maximum + 1)
-    if not 1 <= len(payload) <= maximum:
-        raise ValueError(f"private holdout file has an invalid size: {path}")
-    return payload
 
 
 __all__ = [

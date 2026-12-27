@@ -572,6 +572,7 @@ def test_hidden_contact_push_returns_only_signed_aggregate(tmp_path: Path) -> No
     )
     evaluator = HiddenContactPushEvaluator(
         private_bundle_path=private_bundle,
+        expected_public_key=public_key,
         expected_bundle_hash=bundle_hash,
         signing_key_path=signing_key,
         source_checkout=_CHECKOUT,

@@ -22,7 +22,22 @@ Scenario cases are separated into Discovery, Development, Validation, Holdout,
 and Counterexample Regression partitions. Seed derivation is HMAC based;
 candidate-visible manifests disclose commitments rather than hidden seeds.
 Holdout execution occurs in a spawned worker with private mode-0600 inputs and
-returns an Ed25519-signed aggregate, never raw cases or seeds.
+returns an Ed25519-signed aggregate. Both `HiddenHoldoutService` and
+`HiddenContactPushEvaluator` require the creator's `expected_bundle_hash`
+(`sha256:` plus the hex digest of the original JSON bytes) and the trusted
+`expected_public_key` (base64 raw Ed25519 verification key). Pass both at
+construction. The scorer checks them before evaluating. Only its signed aggregate
+or a fixed failure code crosses the result pipe. Conversion to an evaluation
+bundle requires a pinned key even if the result has a valid signature.
+
+The bundle (up to 32 MiB) and raw 32-byte signing key must be separate,
+single-link regular files outside the checkout, owned by the scorer with
+mode 0400 or 0600. Modification or replacement invalidates the registration.
+The local CLI creates the cases and key in its own workspace for rehearsal.
+Process separation alone does not hide files from another process with the
+same privileges. For independent evaluation, freeze the candidate before
+drawing hidden cases and isolate its workspace from scorer inputs, outputs,
+and keys. Keep the reviewer and stress authority separate from the scorer.
 
 External MJWarp scale evidence is also Ed25519-signed. The evolution command
 verifies it against an independently supplied public key, then recomputes the

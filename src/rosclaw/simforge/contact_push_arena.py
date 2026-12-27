@@ -163,6 +163,7 @@ def evaluate_contact_push_arena(
         raise ValueError("an external scorer requires a pinned holdout public key")
     signed_holdout = HiddenContactPushEvaluator(
         private_bundle_path=private_bundle,
+        expected_public_key=public_key,
         expected_bundle_hash=bundle_hash,
         signing_key_path=signing_key,
         source_checkout=source_checkout,

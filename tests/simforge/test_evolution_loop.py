@@ -331,6 +331,8 @@ def test_hidden_holdout_worker_returns_signed_aggregate_only(tmp_path) -> None:
     public_key = create_holdout_signing_key(signing_key)
     service = HiddenHoldoutService(
         private_bundle_path=private_bundle,
+        expected_public_key=public_key,
+        expected_bundle_hash="sha256:" + hashlib.sha256(private_bundle.read_bytes()).hexdigest(),
         signing_key_path=signing_key,
         source_checkout=tmp_path / "source-checkout",
         timeout_sec=30,

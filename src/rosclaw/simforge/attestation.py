@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 import stat
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+
+from rosclaw.simforge.paths import write_new
 
 _SCALE_CURVE_SIGNATURE_DOMAIN = b"ROSCLAW-SIMFORGE-SCALE-CURVE-V1\x00"
 _MAX_KEY_FILE_BYTES = 16_384
@@ -44,9 +45,9 @@ def create_simforge_signing_key_pair(
         serialization.Encoding.PEM,
         serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    _write_new(private_path, private_bytes, mode=0o600)
+    write_new(private_path, private_bytes)
     try:
-        _write_new(public_path, public_bytes, mode=0o644)
+        write_new(public_path, public_bytes, public=True)
     except Exception:
         private_path.unlink(missing_ok=True)
         raise
@@ -179,23 +180,6 @@ def _external_path(path: Path, source_checkout: Path) -> Path:
     if not resolved.parent.is_dir():
         raise FileNotFoundError(resolved.parent)
     return resolved
-
-
-def _write_new(path: Path, payload: bytes, *, mode: int) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, mode)
-    try:
-        view = memoryview(payload)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short write while creating SimForge signing key")
-            view = view[written:]
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 __all__ = [

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import secrets
 from dataclasses import asdict
 from pathlib import Path
@@ -25,7 +24,7 @@ from rosclaw.simforge.holdout import (
     create_holdout_signing_key,
 )
 from rosclaw.simforge.models import Partition, ScenarioDistributionSpec, SimForgeTaskSpec
-from rosclaw.simforge.paths import external_output, source_checkout
+from rosclaw.simforge.paths import external_output, source_checkout, write_new
 from rosclaw.simforge.promotion_v3 import StatisticalGateV3
 from rosclaw.simforge.reproducibility import write_manifest_json as _atomic_json
 from rosclaw.simforge.seed_ledger import SeedLedger
@@ -255,7 +254,7 @@ def _generate_scenarios(args: argparse.Namespace) -> int:
     root = args.output_dir
     root.mkdir(parents=True, exist_ok=True)
     secret_path = root / "private-seed-ledger.key"
-    _write_private(secret_path, secrets.token_bytes(32))
+    write_new(secret_path, secrets.token_bytes(32))
     ledger = SeedLedger(task_id="shield_reach_v1", secret=secret_path.read_bytes())
     partitions = generate_shield_reach_1k(ledger=ledger, root_seed=args.root_seed)
     public = {
@@ -286,7 +285,7 @@ def _generate_scenarios(args: argparse.Namespace) -> int:
         },
     }
     _atomic_json(root / "scenario_manifest.json", public)
-    _write_private(
+    write_new(
         root / "holdout-private.json",
         json.dumps(
             {
@@ -347,7 +346,7 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
         raise SystemExit(f"untrusted scale curve: {exc}") from exc
     root.mkdir(parents=True, exist_ok=True)
     secret_path = root / "seed-ledger.key"
-    _write_private(secret_path, secrets.token_bytes(32))
+    write_new(secret_path, secrets.token_bytes(32))
     ledger = SeedLedger(task_id="shield_reach_v1", secret=secret_path.read_bytes())
     discovery = generate_shield_reach_cases(
         ledger=ledger,
@@ -407,7 +406,7 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
         root_seed=args.root_seed + 3,
     )
     private_bundle = root / "holdout-private.json"
-    _write_private(
+    bundle_hash = write_new(
         private_bundle,
         json.dumps(
             {
@@ -426,6 +425,8 @@ def _evolve_shield_reach(args: argparse.Namespace) -> int:
     public_key = create_holdout_signing_key(signing_key)
     signed_holdout = HiddenHoldoutService(
         private_bundle_path=private_bundle,
+        expected_public_key=public_key,
+        expected_bundle_hash=bundle_hash,
         signing_key_path=signing_key,
         source_checkout=source_checkout(),
         timeout_sec=3600,
@@ -784,23 +785,6 @@ def _is_sha256(value: Any) -> bool:
         and value.startswith("sha256:")
         and all(character in "0123456789abcdef" for character in value[7:])
     )
-
-
-def _write_private(path: Path, payload: bytes) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
-    try:
-        view = memoryview(payload)
-        while view:
-            written = os.write(descriptor, view)
-            if written <= 0:
-                raise OSError("short write while creating a private SimForge file")
-            view = view[written:]
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _read_json(path: Path) -> Any:

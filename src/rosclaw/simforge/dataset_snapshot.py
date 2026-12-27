@@ -6,13 +6,13 @@ import hashlib
 import hmac
 import json
 import math
-import os
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from rosclaw.simforge.models import Partition
+from rosclaw.simforge.paths import write_new as _write_private
 from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -52,8 +52,8 @@ class PracticeEpisodeRecord:
         for _key, value in self.features:
             if not math.isfinite(value):
                 raise ValueError("practice episode features must be finite")
-        for _key, value in self.policy:
-            if isinstance(value, float) and not math.isfinite(value):
+        for _key, setting in self.policy:
+            if isinstance(setting, float) and not math.isfinite(setting):
                 raise ValueError("practice episode policy values must be finite")
         if not self.artifact_hashes or any(
             not _SHA256_RE.fullmatch(value) for value in self.artifact_hashes
@@ -415,15 +415,6 @@ def _record_from_dict(value: dict[str, Any]) -> PracticeEpisodeRecord:
         independently_verified=bool(value["independently_verified"]),
         strict_replay=bool(value["strict_replay"]),
     )
-
-
-def _write_private(path: Path, payload: bytes) -> None:
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(descriptor, payload)
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 def _rate(values: Any) -> float:
