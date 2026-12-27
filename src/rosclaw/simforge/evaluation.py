@@ -233,7 +233,7 @@ class EvaluationBundle:
             (pair.pair_id, pair.scenario_commitment, pair.seed_commitment) for pair in pairs
         ]
         unique = len({pair.pair_id for pair in pairs}) == len(pairs) and len(
-            {(pair.scenario_commitment, pair.seed_commitment) for pair in pairs}
+            {pair.seed_commitment for pair in pairs}
         ) == len(pairs)
         pair_hash = (
             "sha256:"

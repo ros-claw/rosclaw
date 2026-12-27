@@ -22,9 +22,9 @@ from rosclaw.simforge.candidates import (
     CandidatePatch,
     ParameterBound,
 )
-from rosclaw.simforge.dataset_snapshot import PracticeEpisodeRecord
+from rosclaw.simforge.dataset_snapshot import PracticeDatasetSnapshot, PracticeEpisodeRecord
 from rosclaw.simforge.failure_router_v2 import FailureSignatureV2
-from rosclaw.simforge.models import HumanInvolvement
+from rosclaw.simforge.models import HumanInvolvement, Partition
 from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_BODY_HASH,
     CONTACT_PUSH_TASK_ID,
@@ -517,15 +517,21 @@ class ContextualPolicyTrainer:
         *,
         development: tuple[PracticeEpisodeRecord, ...],
         validation: tuple[PracticeEpisodeRecord, ...],
-        dataset_snapshot_hash: str,
+        dataset_snapshot: PracticeDatasetSnapshot,
         ridge: float = 1e-4,
     ) -> ContextualPolicyModel:
         if not development or not validation:
             raise ValueError("policy training requires development and validation rows")
         if not math.isfinite(ridge) or not 0 < ridge <= 1:
             raise ValueError("ridge must be in (0, 1]")
+        dataset_snapshot.verify_rows(Partition.DEVELOPMENT, development)
+        dataset_snapshot.verify_rows(Partition.VALIDATION, validation)
         rows = development + validation
-        if any(record.task_id != CONTACT_PUSH_TASK_ID for record in rows):
+        if any(
+            record.task_id != CONTACT_PUSH_TASK_ID
+            or record.body_snapshot_hash != CONTACT_PUSH_BODY_HASH
+            for record in rows
+        ):
             raise ValueError("policy training dataset contains the wrong task")
         if any(
             dict(record.labels).get("success") is not True
@@ -551,7 +557,7 @@ class ContextualPolicyTrainer:
         if not np.isfinite(coefficients).all():
             raise RuntimeError("contextual policy training produced non-finite coefficients")
         return ContextualPolicyModel(
-            dataset_snapshot_hash=dataset_snapshot_hash,
+            dataset_snapshot_hash=dataset_snapshot.snapshot_hash,
             feature_names=_MODEL_FEATURES,
             output_names=_MODEL_OUTPUTS,
             coefficients=tuple(tuple(float(value) for value in row) for row in coefficients),

@@ -39,6 +39,15 @@ same privileges. For independent evaluation, freeze the candidate before
 drawing hidden cases and isolate its workspace from scorer inputs, outputs,
 and keys. Keep the reviewer and stress authority separate from the scorer.
 
+For Practice datasets, keep the snapshot returned by `PracticeDatasetBuilder.build`.
+Pass it as `snapshot=` when loading either kind of partition, and specify
+`partition=Partition.DEVELOPMENT` or `partition=Partition.VALIDATION` for
+public rows. The private loader checks the holdout partition only. Pass the
+same object as `dataset_snapshot=` to `ContextualPolicyTrainer.train`. The
+trainer checks row bytes, task, Body, practice and verifier flags before fit.
+A hash string alone cannot establish which rows the trainer received.
+Keep snapshot provenance separate from the files being evaluated.
+
 External MJWarp scale evidence is also Ed25519-signed. The evolution command
 verifies it against an independently supplied public key, then recomputes the
 generated candidate's shield decision from the signed per-world risk and

@@ -429,3 +429,30 @@ def test_cross_backend_compares_labels_not_exact_qpos() -> None:
 
     with pytest.raises(ValueError, match="unsafe allow bound"):
         GateV3Policy(max_unsafe_allow_rate=2.0)
+
+
+def test_different_scenario_names_do_not_hide_reused_seed_commitment():
+    outcome = EpisodeOutcome(True, False, False, False, 0.1)
+    pairs = [
+        PairedEpisode(
+            pair_id=f"episode-{index}",
+            scenario_commitment="sha256:" + str(index) * 64,
+            seed_commitment="sha256:" + "c" * 64,
+            baseline=outcome,
+            candidate=outcome,
+            physics_executed=True,
+            independently_verified=True,
+            strict_replay=True,
+            artifact_hash_valid=True,
+            data_quality_valid=True,
+        )
+        for index in range(2)
+    ]
+    bundle = EvaluationBundle.from_pairs(
+        task_id="reused-seed",
+        candidate_hash="sha256:" + "a" * 64,
+        partition=Partition.HOLDOUT,
+        pairs=pairs,
+    )
+    assert bundle.paired_episodes == 2
+    assert not bundle.attestation.scenario_seed_paired

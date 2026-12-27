@@ -316,9 +316,9 @@ def test_dataset_snapshot_is_grouped_private_and_leak_free(tmp_path: Path) -> No
     assert "file_ref" not in public["partitions"]["holdout"]
     assert stat.S_IMODE(files.private_holdout.stat().st_mode) == 0o600
 
-    development = load_public_partition(files.development)
-    validation = load_public_partition(files.validation)
-    holdout = load_private_holdout(files.private_holdout)
+    development = load_public_partition(files.development, snapshot=snapshot, partition=Partition.DEVELOPMENT)
+    validation = load_public_partition(files.validation, snapshot=snapshot, partition=Partition.VALIDATION)
+    holdout = load_private_holdout(files.private_holdout, snapshot=snapshot)
     scenario_sets = [
         {record.scenario_id for record in partition}
         for partition in (development, validation, holdout)
@@ -330,7 +330,7 @@ def test_dataset_snapshot_is_grouped_private_and_leak_free(tmp_path: Path) -> No
 
 def test_dataset_snapshot_rejects_group_leakage_by_construction(tmp_path: Path) -> None:
     records = tuple(_record(index, scenario_id=f"scenario_{index // 2}") for index in range(20))
-    _snapshot, files = PracticeDatasetBuilder(
+    snapshot, files = PracticeDatasetBuilder(
         source_checkout=_CHECKOUT,
         split_secret=b"dataset-split-secret-v3",
     ).build(
@@ -340,9 +340,9 @@ def test_dataset_snapshot_rejects_group_leakage_by_construction(tmp_path: Path) 
         label_provenance={"task_success": "independent_task_verifier"},
     )
     partitions = (
-        load_public_partition(files.development),
-        load_public_partition(files.validation),
-        load_private_holdout(files.private_holdout),
+        load_public_partition(files.development, snapshot=snapshot, partition=Partition.DEVELOPMENT),
+        load_public_partition(files.validation, snapshot=snapshot, partition=Partition.VALIDATION),
+        load_private_holdout(files.private_holdout, snapshot=snapshot),
     )
     owners: dict[str, int] = {}
     for partition_index, partition in enumerate(partitions):
@@ -504,9 +504,9 @@ def test_practice_dataset_trains_policy_used_on_unseen_physics(tmp_path: Path) -
         },
     )
     model = ContextualPolicyTrainer().train(
-        development=load_public_partition(files.development),
-        validation=load_public_partition(files.validation),
-        dataset_snapshot_hash=snapshot.snapshot_hash,
+        development=load_public_partition(files.development, snapshot=snapshot, partition=Partition.DEVELOPMENT),
+        validation=load_public_partition(files.validation, snapshot=snapshot, partition=Partition.VALIDATION),
+        dataset_snapshot=snapshot,
     )
     holdout_ledger = SeedLedger(
         task_id=CONTACT_PUSH_TASK_ID,
@@ -1297,3 +1297,112 @@ def test_contact_push_binds_paired_evidence(
     with pytest.raises(ValueError, match="duplicate"):
         evaluate((scenarios[0], replace(scenarios[1], seed=scenarios[0].seed)))
     assert len(recorded) == 4
+
+
+@pytest.mark.parametrize("flag", ["complete", "independently_verified", "strict_replay"])
+@pytest.mark.parametrize("value", ["false", 1, [], None])
+def test_dataset_does_not_coerce_evidence_flags(tmp_path: Path, flag, value):
+    from rosclaw.simforge import dataset_snapshot as ds
+
+    row = _record(1)
+    payload = row.to_private_dict()
+    payload[flag] = value
+    with pytest.raises(ValueError):
+        ds._record_from_dict(payload)
+    with pytest.raises(ValueError):
+        replace(row, **{flag: value})
+
+
+@pytest.mark.parametrize(
+    "field", ["episode_id", "features", "policy", "labels", "artifact_hashes", "extra", "missing"]
+)
+def test_invalid_dataset_record_shape_is_rejected(field):
+    from rosclaw.simforge import dataset_snapshot as ds
+
+    payload = _record(1).to_private_dict()
+    if field == "episode_id":
+        payload[field] = 42
+    elif field == "features":
+        payload[field]["object_mass_kg"] = True
+    elif field == "policy":
+        payload[field]["contact_duration_sec"] = []
+    elif field == "labels":
+        payload[field]["robustness"] = float("inf")
+    elif field == "artifact_hashes":
+        payload[field] = {"sha256:" + "1" * 64: "wrong-shape"}
+    elif field == "extra":
+        payload["other_evidence"] = "unsigned"
+    else:
+        del payload["episode_id"]
+    with pytest.raises(ValueError):
+        ds._record_from_dict(payload)
+
+
+def _snapshot(tmp_path, records=None):
+    return PracticeDatasetBuilder(
+        source_checkout=_CHECKOUT, split_secret=b"dataset-boundary-split-secret"
+    ).build(
+        records=records or tuple(_record(i) for i in range(20)),
+        output_dir=tmp_path / "dataset",
+        dataset_id="dataset_contact_push_binding",
+        label_provenance={"task_success": "independent_task_verifier"},
+    )
+
+
+def test_shared_seed_under_another_scenario_cannot_cross_partitions(tmp_path):
+    records = tuple(
+        replace(_record(i), seed_commitment=_record(0).seed_commitment) for i in range(20)
+    )
+    with pytest.raises((RuntimeError, ValueError), match="leakage"):
+        _snapshot(tmp_path, records)
+
+
+def test_snapshot_cannot_hide_a_duplicate_partition(tmp_path):
+    snapshot, _files = _snapshot(tmp_path)
+    with pytest.raises(ValueError):
+        replace(snapshot, partitions=(*snapshot.partitions, snapshot.partitions[0]))
+
+
+@pytest.mark.parametrize("field", ["development", "validation", "private_holdout"])
+def test_dataset_does_not_load_changed_bytes(tmp_path, field):
+    snapshot, files = _snapshot(tmp_path)
+    path = getattr(files, field)
+    before = path.read_bytes()
+    assert b"SUCCESS" in before
+    path.write_bytes(before.replace(b"SUCCESS", b"UNKNOWN", 1))
+    with pytest.raises(ValueError, match="digest"):
+        if field == "private_holdout":
+            load_private_holdout(path, snapshot=snapshot)
+        else:
+            load_public_partition(path, snapshot=snapshot, partition=Partition(field))
+
+
+@pytest.mark.parametrize("mutation", ["alias", "hardlink", "exposed"])
+def test_dataset_private_inputs_have_one_owner_and_one_path(tmp_path, mutation):
+    snapshot, files = _snapshot(tmp_path)
+    path = files.private_holdout
+    alias = tmp_path / "alias"
+    if mutation == "exposed":
+        path.chmod(0o644)
+    elif mutation == "alias":
+        alias.symlink_to(path)
+        path = alias
+    else:
+        alias.hardlink_to(path)
+    with pytest.raises((PermissionError, ValueError, OSError)):
+        load_private_holdout(path, snapshot=snapshot)
+
+
+def test_trainer_checks_submitted_rows_against_their_snapshot(tmp_path):
+    snapshot, files = _snapshot(tmp_path)
+    dev = load_public_partition(
+        files.development, snapshot=snapshot, partition=Partition.DEVELOPMENT
+    )
+    val = load_public_partition(files.validation, snapshot=snapshot, partition=Partition.VALIDATION)
+    trainer = ContextualPolicyTrainer()
+    model = trainer.train(development=dev, validation=val, dataset_snapshot=snapshot)
+    assert model.dataset_snapshot_hash == snapshot.snapshot_hash
+    altered = replace(dev[0], episode_id="new_episode_id")
+    for development, validation in [((altered, *dev[1:]), val), (val, dev), (dev, val[:-1])]:
+        with pytest.raises(ValueError):
+            trainer.train(development=development, validation=validation, dataset_snapshot=snapshot)

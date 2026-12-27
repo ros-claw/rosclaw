@@ -557,9 +557,13 @@ def run_goalforge_practice_flywheel(
         body_hash=body_hash,
         kick_prior_hash=backend.qualification.kick_prior_hash,
     )
-    development = load_public_partition(files.development)
-    validation = load_public_partition(files.validation)
-    private_holdout = load_private_holdout(files.private_holdout)
+    development = load_public_partition(
+        files.development, snapshot=dataset.base, partition=Partition.DEVELOPMENT
+    )
+    validation = load_public_partition(
+        files.validation, snapshot=dataset.base, partition=Partition.VALIDATION
+    )
+    private_holdout = load_private_holdout(files.private_holdout, snapshot=dataset.base)
     development_ids = {record.scenario_id for record in development}
     validation_ids = {record.scenario_id for record in validation}
     holdout_ids = {record.scenario_id for record in private_holdout}

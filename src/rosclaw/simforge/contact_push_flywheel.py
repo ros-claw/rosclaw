@@ -207,12 +207,16 @@ def build_contact_push_flywheel(
             "strict_replay": "independent_physics_reexecution",
         },
     )
-    development = load_public_partition(files.development)
-    validation = load_public_partition(files.validation)
+    development = load_public_partition(
+        files.development, snapshot=snapshot, partition=Partition.DEVELOPMENT
+    )
+    validation = load_public_partition(
+        files.validation, snapshot=snapshot, partition=Partition.VALIDATION
+    )
     model = ContextualPolicyTrainer().train(
         development=development,
         validation=validation,
-        dataset_snapshot_hash=snapshot.snapshot_hash,
+        dataset_snapshot=snapshot,
     )
     flywheel = ContactPushFlywheel(
         snapshot=snapshot,
