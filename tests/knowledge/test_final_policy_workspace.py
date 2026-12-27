@@ -60,3 +60,38 @@ def test_active_workspace_retains_ids_and_warnings_not_document_bodies(reference
     serialized = repr(snapshot)
     assert "Pinned evidence about" not in serialized
     assert "docs/guide.md" not in serialized
+
+
+def test_workspace_rechecks_bound_order_and_deadline(reference_pack, monkeypatch):
+    from types import SimpleNamespace
+
+    from rosclaw.knowledge import workspace
+
+    index = workspace.ActiveReferenceWorkspace(max_items=3)
+    packs = {}
+    reads = []
+    now = 0
+    monkeypatch.setattr(workspace, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def read(key):
+        nonlocal now
+        reads.append(key)
+        now += 1
+        return packs[key]
+
+    for key in ("old", "a", "b", "c"):
+        pack = reference_pack.model_copy(deep=True, update={"reference_pack_id": key})
+        pack.warnings = [key]
+        packs[key] = pack
+        index.observe_pack(pack)
+        if key == "old":
+            assert index.snapshot(read, timeout=5).reference_pack_ids == ["old"]
+            assert reads == ["old"]
+            reads.clear()
+    result = index.snapshot(read, timeout=6)
+    assert reads == ["a", "b", "c", "b", "a"]
+    assert result.reference_pack_ids == result.compatibility_warnings == ["a", "b", "c"]
+    assert result.open_evidence_ids == ["ev_1"]
+    reads.clear()
+    assert index.snapshot(read, timeout=4) == workspace.ActiveReferenceWorkspaceV1(stale=True)
+    assert reads == ["a", "b", "c", "b"]

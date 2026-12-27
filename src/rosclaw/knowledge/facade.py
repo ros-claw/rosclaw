@@ -217,10 +217,12 @@ class KnowledgeFacade:
             if advice.explanation is not None:
                 self._check_explanation(advice.advice_id, advice.explanation, pack, advice.mode)
             if usage is not None:
+                # A scoped use already has a presentation. Its dependencies
+                # can outlive or exceed the bounded recent-reference view.
                 tracker = self.usage_tracker
                 if tracker is None or not tracker.advised(usage, advice, request=request):
                     raise KnowUnavailableError("advice usage unavailable")
-            if not self.workspace.observe_pack(pack, through=displayed):
+            elif not self.workspace.observe_pack(pack, through=displayed):
                 raise KnowUnavailableError("superseded advice source")
         elif advice.explanation is not None and (
             advice.explanation.reference_pack_id is not None

@@ -847,3 +847,48 @@ def test_scoped_advice_requires_current_dependencies(service, monkeypatch, fault
         s.reads.clear()
         assert not s.tracker.adopt(ref, episode="ep", units=["a"])
     assert s.facade.advise(request).advice_id == "advice_1"
+
+
+@pytest.mark.parametrize("change", [403, 410, 503, "revised", "stable"])
+def test_active_workspace_rechecks_earlier_sources(service, monkeypatch, change):
+    s = service
+    s.pack.warnings = ["first warning"]
+    ref = present(s)
+    second = s.pack.model_copy(deep=True, update={"reference_pack_id": "second"})
+    second.items[0].project_id = "project_2"
+    second.items[0].evidence_refs[0].evidence_id = "ev_2"
+    second.warnings = ["second warning"]
+    s.packs["second"] = second
+    s.facade.workspace.observe_pack(second)
+    know = s.facade.manager.know
+    get = know.get_reference_pack
+    reads = []
+
+    def read(key):
+        reads.append(key)
+        # The provider changes independently after serving the first pack.
+        if key == "second":
+            if change == "revised":
+                s.pack.items[0].source_version = "other"
+            elif isinstance(change, int):
+                s.reads["pack_1"] = change
+        return get(key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(know, "get_reference_pack", read)
+        view = s.facade.active_references()
+    assert view["stale"] == (change != "stable")
+    indexes = [1, 2] if change == "stable" else [] if change == 503 else [2]
+    assert view["reference_pack_ids"] == [{1: "pack_1", 2: "second"}[i] for i in indexes]
+    assert view["project_ids"] == [f"project_{i}" for i in indexes]
+    assert view["open_evidence_ids"] == [f"ev_{i}" for i in indexes]
+    assert view["compatibility_warnings"] == [
+        {1: "first warning", 2: "second warning"}[i] for i in indexes
+    ]
+    assert reads == ["pack_1", "second", "pack_1"]
+    s.reads.clear()
+    s.pack.items[0].source_version = "commit:abc"
+    assert finish(s, ref) == (change in {"stable", 503})
+    assert s.facade.active_references()["reference_pack_ids"] == (
+        ["pack_1", "second"] if change in {"stable", 503} else ["second"]
+    )

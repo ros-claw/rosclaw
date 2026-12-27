@@ -786,3 +786,47 @@ def test_scoped_advice_replay_cannot_replace_a_claim(reference_pack, monkeypatch
         s.facade.advise(request, usage=ref)
     assert s.ledger.aggregate()["unit_1"]["advised_count"] == int(conflict != "ledger")
     assert s.tracker.tracked_count == int(conflict != "ledger")
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_many_required_packs_do_not_turn_valid_advice_into_a_hidden_write(
+    reference_pack, monkeypatch, withdraw
+):
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+
+    s = setup_usage(reference_pack)
+    supports = [
+        reference_pack.model_copy(deep=True, update={"reference_pack_id": f"support-{n}"})
+        for n in range(51)
+    ]
+    packs, ref = bundle(s, monkeypatch, *supports)
+    how = s.facade.manager.how
+    advise = how.advise
+
+    def recommend(req):
+        reply = advise(req)
+        reply.recommendations = [
+            AdviceRecommendationV2(
+                action_type="inspect", description="d", rationale="r", knowledge_unit_ids=["unit_1"]
+            )
+        ]
+        return reply
+
+    monkeypatch.setattr(how, "advise", recommend)
+    request = {
+        "request_id": "r",
+        "mode": "consult",
+        "query": "q",
+        "context": {"runtime": {"task": "A"}},
+    }
+    if withdraw:
+        del packs["support-0"]
+        with pytest.raises(KnowUnavailableError):
+            s.facade.advise(request, usage=ref)
+        assert s.ledger.aggregate()["unit_1"]["advised_count"] == 0
+        return
+    response = s.facade.advise(request, usage=ref)
+    assert response.advice_id == "advice_1"
+    assert s.ledger.aggregate()["unit_1"]["advised_count"] == 1
+    assert s.facade.active_references()["reference_pack_ids"] == ["pack_1"]

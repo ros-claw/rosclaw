@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pydantic import Field
 
 from .contracts import ReferencePackV2, StrictWireModel
-from .usage_tracker import pack_snapshot
+from .usage_tracker import pack_snapshot, recheck_order
 
 
 class ActiveReferenceWorkspaceV1(StrictWireModel):
@@ -39,7 +39,11 @@ class _SourceRead:
         self.changed: str | None = None
 
     def observe(self, key: str, digest: str | None) -> None:
-        if self.changed is None and key in self.keys and self.versions.setdefault(key, digest) != digest:
+        if (
+            self.changed is None
+            and key in self.keys
+            and self.versions.setdefault(key, digest) != digest
+        ):
             self.changed = key
 
 
@@ -140,12 +144,25 @@ class ActiveReferenceWorkspace:
         with self._lock:
             versions = self._packs.copy()
         result = ActiveReferenceWorkspaceV1()
-        for key, version in versions.items():
+        # A provider can change an earlier pack while answering a later read.
+        # Project only on the last visit, without holding document bodies.
+        hidden: set[str] = set()
+        visible: dict[str, ActiveReferenceWorkspaceV1] = {}
+        for index, key in enumerate(recheck_order(tuple(versions))):
+            if key in hidden:
+                continue
+            version = versions[key]
             if time.monotonic() >= deadline:
                 return ActiveReferenceWorkspaceV1(stale=True)
             try:
                 pack = read(key)
-                if pack is None or pack.stale or pack_snapshot(pack) != version.digest:
+                if (
+                    pack is None
+                    or pack.reference_pack_id != key
+                    or pack.stale
+                    or pack_snapshot(pack) != version.digest
+                ):
+                    hidden.add(key)
                     with self._lock:
                         if self._packs.get(key) is version:
                             del self._packs[key]
@@ -154,25 +171,42 @@ class ActiveReferenceWorkspace:
             except Exception:
                 # A policy outage must not expose even earlier partial results.
                 return ActiveReferenceWorkspaceV1(stale=True)
+            if index >= len(versions) - 1:
+                visible[key] = self._project(pack)
+        # Preserve display order and the global cap even on the reverse pass.
+        for key in versions:
+            if key not in visible:
+                continue
             result.reference_pack_ids.append(key)
-            result.compatibility_warnings.extend(pack.warnings)
-            for item in pack.items:
-                if item.project_id:
-                    result.project_ids.append(item.project_id)
-                result.open_evidence_ids.extend(e.evidence_id for e in item.evidence_refs)
-                result.compatibility_warnings.extend(item.incompatibilities)
-            for values in (
-                result.project_ids,
-                result.open_evidence_ids,
-                result.compatibility_warnings,
-            ):
-                values[:] = list(dict.fromkeys(values))[-self.max_items :]
+            self._extend(result, visible[key])
         with self._lock:
             if time.monotonic() >= deadline or any(
                 self._packs.get(k) is not versions[k] for k in result.reference_pack_ids
             ):
                 return ActiveReferenceWorkspaceV1(stale=True)
         return result
+
+    def _project(self, pack: ReferencePackV2) -> ActiveReferenceWorkspaceV1:
+        metadata = ActiveReferenceWorkspaceV1()
+        metadata.compatibility_warnings.extend(pack.warnings)
+        for item in pack.items:
+            if item.project_id:
+                metadata.project_ids.append(item.project_id)
+            metadata.open_evidence_ids.extend(e.evidence_id for e in item.evidence_refs)
+            metadata.compatibility_warnings.extend(item.incompatibilities)
+        bounded = ActiveReferenceWorkspaceV1()
+        self._extend(bounded, metadata)
+        return bounded
+
+    def _extend(
+        self, result: ActiveReferenceWorkspaceV1, extra: ActiveReferenceWorkspaceV1
+    ) -> None:
+        for values, additions in (
+            (result.project_ids, extra.project_ids),
+            (result.open_evidence_ids, extra.open_evidence_ids),
+            (result.compatibility_warnings, extra.compatibility_warnings),
+        ):
+            values[:] = list(dict.fromkeys((*values, *additions)))[-self.max_items :]
 
 
 __all__ = ["ActiveReferenceWorkspace", "ActiveReferenceWorkspaceV1"]

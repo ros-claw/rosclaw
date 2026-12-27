@@ -108,6 +108,12 @@ For example, if a provider withdraws A while serving B, the final read of A
 can detect the withdrawal even without a notification. This costs at most
 2N − 1 reads for N required packs including the primary. A single pack
 still takes one read. The candidate review harness uses the same ordering.
+The recent-reference view likewise revisits earlier packs in reverse
+display order, within its original time budget. Withdrawal or revision
+removes that pack and its metadata. A read error or timeout hides the
+entire result. This bounded view never defines a task's dependencies.
+Scoped advice relies on the original presentation. Rechecking a long
+dependency list does not require renewing its display after recording.
 An external change after an ID's final read, or a change reverted between
 reads, can go undetected. Only the provider can enforce an atomic snapshot.
 
