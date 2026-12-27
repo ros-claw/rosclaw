@@ -234,3 +234,94 @@ def test_application_partial_read_cannot_change_catalog_identity():
     book.observe(catalog("original"), "catalog", request={"operation": "files.list"})
     with pytest.raises(ValueError, match="differs from its original file catalog"):
         application_read(book, "other", 0, 2)
+
+
+def test_unversioned_partial_reads_cannot_complete_a_different_original():
+    book = EpisodeWorkbook()
+    read(book, "first-date", 0, 5)
+    read(book, "other-time", 5, 5)
+    access = book.payload()["original_evidence_access"]
+    assert access["progress"][0]["returned_character_ranges"] == [[5, 10]]
+    assert access["progress"][0]["next_unread_offset"] == 0
+    assert not access["progress"][0]["serialized_record_fully_returned"]
+    assert [s["offset"] for s in access["original_file_access"]["file_slices"]] == [5]
+
+
+def _response(text, offset, limit):
+    return {
+        "status": "ORIGINAL_FILE_SLICE_NOT_DIAGNOSIS",
+        "file": "input.json",
+        "offset": offset,
+        "total_characters": len(text),
+        "text": text[offset : offset + limit],
+        "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }
+
+
+def _request(offset, limit):
+    return {
+        "operation": "files.read",
+        "arguments": {"file": "input.json", "offset": offset, "limit": limit},
+    }
+
+
+def test_repeated_literal_only_covers_the_returned_occurrence():
+    progress = EvidenceReadProgress()
+    text = "原" * 12 + "same" + "x" * 184 + "same"
+    first = _response(text, 12, 4)
+    second = _response(text, 200, 4)
+    progress.observe(first, _request(12, 4))
+    before = progress.payload()
+    assert before["progress"][0]["returned_character_ranges"] == [[12, 16]]
+    with pytest.raises(ValueError, match="requested"):
+        progress.observe(second, _request(12, 4))
+    assert progress.payload() == before
+    progress.observe(second, _request(200, 4))
+    entry = progress.payload()["progress"][0]
+    assert entry["original_file_sha256"] == first["source_sha256"]
+    assert entry["returned_character_ranges"] == [[12, 16], [200, 204]]
+    assert entry["next_unread_offset"] == 0
+
+
+@pytest.mark.parametrize(
+    "fault", ["total", "limit", "negative", "overlap", "assemble", "digest", "catalog", "bool"]
+)
+def test_rejected_slice_cannot_change_access_counts_or_discard_good_ranges(fault):
+    progress = EvidenceReadProgress()
+    text = "original-测试"
+    progress.observe(catalog(text), {"operation": "files.list"})
+    progress.observe(_response(text, 0, 6), _request(0, 6))
+    before = progress.payload()
+    start = 5 if fault == "overlap" else 6
+    second = _response(text, start, len(text))
+    args = _request(start, len(text))
+    if fault == "total":
+        second["total_characters"] += 1
+    elif fault == "limit":
+        args["arguments"]["limit"] = 2
+    elif fault == "negative":
+        second["offset"] = -1
+    elif fault == "bool":
+        second["offset"] = True
+    elif fault in {"overlap", "assemble"}:
+        second["text"] = "z" + second["text"][1:]
+    elif fault == "catalog":
+        second["source_sha256"] = "a" * 64
+    elif fault == "digest":
+        second["source_sha256"] = ""
+    with pytest.raises(ValueError):
+        progress.observe(second, args)
+    assert progress.payload() == before
+    progress.observe(_response(text, 6, len(text)), _request(6, len(text)))
+    entry = progress.payload()["progress"][0]
+    assert entry["serialized_record_fully_returned"] and entry["read_count"] == 2
+
+
+def test_no_catalog_is_needed_to_disambiguate_versions_or_merge_out_of_order():
+    progress = EvidenceReadProgress()
+    for text, offset in [("123456", 3), ("654321", 0), ("123456", 0)]:
+        progress.observe(_response(text, offset, 3), _request(offset, 3))
+    by_hash = {e["original_file_sha256"]: e for e in progress.payload()["progress"]}
+    assert len(by_hash) == 2
+    assert by_hash[hashlib.sha256(b"123456").hexdigest()]["serialized_record_fully_returned"]
+    assert by_hash[hashlib.sha256(b"654321").hexdigest()]["next_unread_offset"] == 3

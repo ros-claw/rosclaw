@@ -1,6 +1,9 @@
 """Access metadata tests; synthetic inputs are not actual model/World evidence."""
 
+import hashlib
 import json
+
+import pytest
 
 from benchmarks.ros_expert_ablation.aci_runner import EpisodeWorkbook
 from benchmarks.ros_expert_ablation.evidence_progress import EvidenceReadProgress
@@ -102,3 +105,74 @@ def test_metadata_never_replaces_raw_tool_result_or_model_notes():
     assert payload["recent_tool_result"]["text"] == "original bytes"
     assert payload["untrusted_working_notes"][0]["classification"] == "UNTRUSTED_MODEL_INFERENCE"
     assert "NOT_LIVE_STATE_OR_AUTHORITY" in payload["original_evidence_access"]["scope"]
+
+
+def test_record_and_page_access_cannot_be_attributed_to_other_requests():
+    progress = EvidenceReadProgress()
+    result = slice_result(0, "original", ref="seen")
+    for request in (
+        {"operation": "other"},
+        {"operation": "ros_engineer.expand_task_evidence", "arguments": {"evidence_ref": "other"}},
+    ):
+        progress.observe(result, request)
+    aci = fixture()
+    page = {
+        "operation": "ros_engineer.read_task_evidence",
+        "arguments": {
+            "case_hash": aci.case.case_hash,
+            "view": "navigation_parameters",
+        },
+    }
+    response = aci.call(page)
+    page["arguments"]["view"] = "other"
+    progress.observe(response, page)
+    assert progress.payload() == EvidenceReadProgress().payload()
+
+
+def test_rejected_page_cannot_enter_workbook_under_a_different_view_or_cursor():
+    aci = fixture()
+    request = {
+        "operation": "ros_engineer.read_task_evidence",
+        "arguments": {"case_hash": aci.case.case_hash, "view": "navigation_parameters"},
+    }
+    page = aci.call(request)
+    book = EpisodeWorkbook()
+    before = book.payload()
+    request["arguments"]["view"] = "task_interfaces"
+    book.observe(page, "unrelated", request=request)
+    assert book.payload() == before
+    request["arguments"].update(view=page["view"], cursor=1)
+    with pytest.raises(ValueError, match="cursor"):
+        book.observe(page, "wrong position", request=request)
+    assert book.payload() == before
+    request["arguments"].update(cursor=0)
+    book.observe(page, "original", request=request)
+    assert book.payload()["measured_original_facts_read"]
+
+
+def test_explicit_record_slice_must_match_requested_offset_and_size():
+    progress = EvidenceReadProgress()
+    text = "abcabc"
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    request = {
+        "operation": "ros_engineer.expand_task_evidence",
+        "arguments": {"evidence_ref": "evidence", "offset": 3, "limit": 3},
+    }
+    for start, data in ((0, "abc"), (3, "abcd")):
+        with pytest.raises(ValueError, match="requested"):
+            progress.observe(slice_result(start, data, digest=digest, total=len(text)), request)
+    assert progress.payload() == EvidenceReadProgress().payload()
+    progress.observe(slice_result(3, "abc", digest=digest, total=6), request)
+    assert progress.payload()["progress"][0]["returned_character_ranges"] == [[3, 6]]
+
+
+def test_inconsistent_serialized_record_cannot_complete_a_versioned_read():
+    progress = EvidenceReadProgress()
+    digest = hashlib.sha256(b"abcdef").hexdigest()
+    progress.observe(slice_result(0, "abc", digest=digest, total=6), {})
+    before = progress.payload()
+    with pytest.raises(ValueError, match="digest"):
+        progress.observe(slice_result(3, "abc", digest=digest, total=6), {})
+    assert progress.payload() == before
+    progress.observe(slice_result(3, "def", digest=digest, total=6), {})
+    assert progress.payload()["progress"][0]["serialized_record_fully_returned"]

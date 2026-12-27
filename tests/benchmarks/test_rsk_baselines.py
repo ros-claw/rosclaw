@@ -1,6 +1,7 @@
 """Synthetic contract/failure tests only: no model, ROS or World evidence."""
 
 import copy
+import hashlib
 import json
 
 import pytest
@@ -411,6 +412,9 @@ def test_generic_and_expert_can_read_identical_complete_raw_native_and_urdf(tmp_
         a = aci.call(request(aci, "files.read", file=name, offset=0, limit=333))
         b = expert.call(request(expert, "files.read", file=name, offset=0, limit=333))
         assert a == b
+        assert (
+            a["source_sha256"] == hashlib.sha256(expert.base.tools.files[name].encode()).hexdigest()
+        )
     value = {
         "decision": request(expert, "files.read", file="robot.urdf", offset=None, limit=None),
         "decision_summary": "test",

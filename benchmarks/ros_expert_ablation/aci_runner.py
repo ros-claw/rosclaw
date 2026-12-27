@@ -73,8 +73,8 @@ class EpisodeWorkbook:
         self.read_progress = EvidenceReadProgress()
 
     def observe(self, result, summary, *, request=None):
-        if request is not None:
-            self.read_progress.observe(result, request)
+        if request is not None and not self.read_progress.observe(result, request):
+            return
         for row in result.get("records", []):
             ref = row["evidence_ref"]
             fact = {"ref": ref, "classification": row["classification"], "pointer": row["pointer"]}

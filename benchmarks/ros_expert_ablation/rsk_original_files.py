@@ -74,11 +74,14 @@ class OriginalFilesMixin:
             raise ValueError("episode finished")
         if isinstance(call, FilesListCall):
             return self.original_files_catalog()
-        args = call.arguments
+        return self._original_slice(call.arguments)
+
+    def _original_slice(self, args):
         text = self._original_files()[args.file]
         return {
             "status": "ORIGINAL_FILE_SLICE_NOT_DIAGNOSIS",
             "file": args.file,
+            "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "offset": args.offset,
             "total_characters": len(text),
             "text": text[args.offset : args.offset + args.limit],

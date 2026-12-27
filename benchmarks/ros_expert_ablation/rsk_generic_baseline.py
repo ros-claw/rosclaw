@@ -307,17 +307,7 @@ class GenericRskACI(RskPhysicalACI):
             if isinstance(call, FilesListCall):
                 result = self.context_projection()
             elif isinstance(call, FileReadCall):
-                args = call.arguments
-                text = self._original_files()[args.file]
-                result = {
-                    "status": "ORIGINAL_FILE_SLICE_NOT_DIAGNOSIS",
-                    "file": args.file,
-                    "offset": args.offset,
-                    "total_characters": len(text),
-                    "text": text[args.offset : args.offset + args.limit],
-                    "truncated": args.offset + args.limit < len(text),
-                    "current_authority": "NONE",
-                }
+                result = self._original_slice(call.arguments)
             elif isinstance(call, GenericPatchCall):
                 result = self._patch(call.arguments)
             else:

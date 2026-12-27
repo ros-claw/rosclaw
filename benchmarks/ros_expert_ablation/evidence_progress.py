@@ -24,7 +24,51 @@ class EvidenceReadProgress:
         self.file_catalog_reads = 0
         self.file_reads = 0
 
-    def observe(self, result, request):
+    def _check_slices(self, identity, start, text, total):
+        """Compare retained overlaps and verify any complete, contiguous reconstruction."""
+        previous = self.entries.get(identity)
+        if previous and total != previous["total_characters"]:
+            raise ValueError("inconsistent original evidence size")
+        kept = [(key[-1], row["text"]) for key, row in self.slices.items() if key[:-1] == identity]
+        for offset, part in kept:
+            lo, hi = max(start, offset), min(start + len(text), offset + len(part))
+            if lo < hi and text[lo - start : hi - start] != part[lo - offset : hi - offset]:
+                raise ValueError("inconsistent overlapping original evidence slices")
+        # No unbounded transcript. A gap after eviction prevents a digest check.
+        check = hashlib.sha256()
+        end = 0
+        for offset, part in sorted([*kept, (start, text)]):
+            if offset > end:
+                return
+            check.update(part[end - offset :].encode())
+            end = max(end, offset + len(part))
+        if end == total and check.hexdigest() != identity[-1]:
+            kind = "file" if len(identity) == 3 else "record"
+            raise ValueError(f"returned complete {kind} differs from its original {kind} digest")
+
+    @staticmethod
+    def _file_version(result, metadata, application):
+        catalog = metadata.get("sha256")
+        response = result.get("source_sha256")
+        for required, digest in (
+            (application or "source_sha256" in result, response),
+            ("sha256" in metadata, catalog),
+        ):
+            if required and (
+                not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            ):
+                raise ValueError("expected a valid host file digest")
+        if response and catalog and response != catalog:
+            raise ValueError("response differs from its original file catalog")
+        if response:
+            return (
+                response,
+                "HOST_APPLICATION_INPUT_RESPONSE" if application else "HOST_ORIGINAL_FILE_RESPONSE",
+            )
+        return catalog, "HOST_ORIGINAL_FILE_CATALOG" if catalog else "UNAVAILABLE"
+
+    def observe(self, result, request) -> bool:
+        """Return False for an unrelated answer so it stays out of the whole workbook."""
         if request.get("operation") == "files.list" and result.get("scope") in {
             "IDENTICAL_ORIGINAL_FILE_ACCESS_NO_DIAGNOSIS_OR_AUTHORITY",
             "SAME_MODEL_GENERIC_ORIGINAL_FILES_NOT_CODEX_PRODUCT",
@@ -33,9 +77,18 @@ class EvidenceReadProgress:
             self.file_catalog_reads += 1
         if result.get("status") == "SEALED_ORIGINAL_EVIDENCE_NOT_ADMISSION":
             args = request.get("arguments", {})
-            if request.get("operation") != "ros_engineer.read_task_evidence":
-                return
+            if (
+                request.get("operation") != "ros_engineer.read_task_evidence"
+                or args.get("view") != result["view"]
+            ):
+                return False
             cursor = args.get("cursor", 0)
+            if type(cursor) is not int or cursor < 0:
+                raise ValueError("invalid original evidence cursor")
+            count = cursor + len(result["records"])
+            total = result["total_records"]
+            if count > total or result["next_cursor"] != (count if count < total else None):
+                raise ValueError("returned page differs from requested cursor")
             identity = (result["common_observation_hash"], result["view"], cursor)
             self.page_reads += 1
             previous = self.entries.pop(identity, None)
@@ -56,53 +109,57 @@ class EvidenceReadProgress:
             "ORIGINAL_APPLICATION_INPUT_SLICE_NOT_DIAGNOSIS",
         }:
             is_file = result["status"] != "ORIGINAL_SERIALIZED_RECORD_SLICE_NOT_NEW_OBSERVATION"
+            args = request.get("arguments", {})
             if is_file:
-                args = request.get("arguments", {})
                 application = result["status"] == "ORIGINAL_APPLICATION_INPUT_SLICE_NOT_DIAGNOSIS"
                 operation = "ros_engineer.read_application_input" if application else "files.read"
                 if request.get("operation") != operation or args.get("file") != result["file"]:
-                    return
+                    return False
                 ref = result["file"]
                 catalog = (self.file_catalog or {}).get("files", [])
                 metadata = next((row for row in catalog if row["file"] == ref), {})
-                catalog_digest = metadata.get("sha256")
-                response_digest = result.get("source_sha256") if application else None
-                if application and (
-                    not isinstance(response_digest, str)
-                    or re.fullmatch("[0-9a-f]{64}", response_digest) is None
-                ):
-                    raise ValueError("original application input requires its host file digest")
-                if response_digest and catalog_digest and response_digest != catalog_digest:
-                    raise ValueError("application input differs from its original file catalog")
-                digest = response_digest or catalog_digest
-                hash_origin = (
-                    "HOST_APPLICATION_INPUT_RESPONSE"
-                    if response_digest
-                    else "HOST_ORIGINAL_FILE_CATALOG"
-                    if catalog_digest
-                    else "UNAVAILABLE"
-                )
-                self.file_reads += 1
+                digest, hash_origin = self._file_version(result, metadata, application)
+                identity = ("file", ref, digest)
             else:
                 ref = result["evidence_ref"]
+                if request and (
+                    request.get("operation") != "ros_engineer.expand_task_evidence"
+                    or args.get("evidence_ref") != ref
+                ):
+                    return False
                 digest = result["record_sha256"]
-            start = result["offset"]
-            end = start + len(result["text"])
-            total = result["total_characters"]
-            # files.read permits an empty slice beyond EOF; it exposes no new range.
-            if is_file and start > total and not result["text"]:
-                start = end = total
+                identity = (ref, digest)
+            start, total, text = result["offset"], result["total_characters"], result["text"]
+            if type(start) is not int or type(total) is not int or not isinstance(text, str):
+                raise ValueError("invalid original evidence bounds")
+            offset = args.get("offset")
+            limit = args.get("limit")
+            if (offset is not None and (type(offset) is not int or start != offset)) or (
+                limit is not None and (type(limit) is not int or limit < 1 or len(text) > limit)
+            ):
+                raise ValueError("returned evidence differs from requested slice")
+            # files.read allows an empty slice past EOF.
+            if is_file and start > total and not text:
+                start = total
+            end = start + len(text)
             if not 0 <= start <= end <= total:
                 raise ValueError("returned evidence slice outside declared original record")
             if (
-                is_file
-                and digest
-                and start == 0
-                and end == total
-                and hashlib.sha256(result["text"].encode()).hexdigest() != digest
+                not is_file
+                and request
+                and (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest))
             ):
-                raise ValueError("returned complete file differs from its original file digest")
-            identity = ("file", ref, digest) if is_file else (ref, digest)
+                raise ValueError("expected a valid host record digest")
+            if digest and re.fullmatch("[0-9a-f]{64}", digest):
+                self._check_slices(identity, start, text, total)
+            if is_file:
+                if not digest:
+                    # Unversioned legacy reads cannot establish continuity across calls.
+                    self.entries.pop(identity, None)
+                    for key in list(self.slices):
+                        if key[:-1] == identity:
+                            del self.slices[key]
+                self.file_reads += 1
             previous = self.entries.pop(identity, None)
             ranges = previous["returned_character_ranges"] if previous else []
             overlap = sum(max(0, min(end, hi) - max(start, lo)) for lo, hi in ranges)
@@ -148,6 +205,7 @@ class EvidenceReadProgress:
             self.entries.popitem(last=False)
         while len(self.slices) > 16:
             self.slices.popitem(last=False)
+        return True
 
     @staticmethod
     def _bounded(values, characters, *, utf8=False):
