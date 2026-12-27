@@ -2267,6 +2267,10 @@ class SeekDBSQLStore(StructuredStore):
                 "memory_items", "memory_evidence", "memory_applicability", "experience_graph",
             }:
                 exact = True
+            # A usage handle and all of its component IDs are opaque. Database
+            # defaults may fold case or accents across distinct attempts.
+            if table == "knowledge_usage_events" and (key == "id" or key.endswith("_id")):
+                exact = True
             if table == "regime_history" and key in {"id", "policy_id", "regime_id", "row_kind"}:
                 exact = True
             if table == "selective_intervention_ledger" and key in {"id", "evidence_domain"}:

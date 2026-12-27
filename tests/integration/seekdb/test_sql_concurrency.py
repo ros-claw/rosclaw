@@ -2771,3 +2771,31 @@ def test_live_fact_followers_recover_without_manual_flush(
 
     record_property("staged_sha256", _canonical_sha256({"rows": expected}))
     record_property("sql_sha256", _canonical_sha256({"rows": rows}))
+
+
+def test_knowledge_usage_filters_retain_opaque_identities(store):
+    """Usage handles and agent-provided IDs must behave as on the in-memory store."""
+    from rosclaw.knowledge.usage_ledger import TABLE, KnowledgeUsageLedger
+
+    ledger = KnowledgeUsageLedger(store)
+    base = {
+        "trace_id": "trace-A",
+        "task_id": "Task",
+        "reference_pack_id": "Region:A",
+        "knowledge_unit_id": "Unit",
+        "advice_id": "Recommendation",
+        "episode_id": "Session",
+        "receipt_id": "Result",
+        "practice_id": "Practice",
+        "skill_id": "Skill",
+    }
+    ids = {key: value.lower() for key, value in base.items()}
+    for i, fields in enumerate((base, ids), 1):
+        assert ledger.record("presented", usage_id=f"usage_{i:032x}", **fields)
+    store.disconnect()
+    store.connect()
+    actual = {key: len(store.query(TABLE, {key: value})) for key, value in base.items()}
+    assert actual == dict.fromkeys(base, 1)
+    assert set(ledger.aggregate("Unit")) == {"Unit"}
+    assert set(ledger.aggregate("unit")) == {"unit"}
+    assert not ledger.aggregate("UNIT")

@@ -38,6 +38,7 @@ REQUIRED = {
         "test_experiment_conflict_cannot_merge_authority",
     ),
     (SQL, "test_advice_citations_and_attempts_survive_reconnect"),
+    (SQL, "test_knowledge_usage_filters_retain_opaque_identities"),
     (SQL, "test_withdrawn_support_cannot_credit_an_outcome_after_verification"),
     (ROLES, "test_site_roles_reject_cross_scope_sql_and_cannot_rebind"),
     (ROLES, "test_episode_discovery_against_scoped_seekdb"),
