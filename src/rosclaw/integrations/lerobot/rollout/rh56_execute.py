@@ -223,7 +223,7 @@ def run_rh56_execute(
             if raw_observation is None:
                 break
             snapshot = _build_snapshot(raw_observation, step_index, session_id)
-            recorder.record_observation_validated(
+            observation_id = recorder.record_observation_validated(
                 snapshot.to_dict(),
                 {"status": "ok", "errors": []},
                 frame_id=str(step_index),
@@ -247,7 +247,9 @@ def run_rh56_execute(
                 step_index=step_index,
                 proposal_id=f"proposal_{session_id}_{step_index}",
             )
-            recorder.record_inference(proposal, 0.0, frame_id=str(step_index))
+            recorder.record_inference(
+                proposal, 0.0, frame_id=str(step_index), parent_event_id=observation_id
+            )
             result.proposals.append(proposal)
 
             mapped = map_action_proposal_to_body(proposal, mapping)

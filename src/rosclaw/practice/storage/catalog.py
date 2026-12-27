@@ -555,6 +555,7 @@ class PracticeCatalog:
         self._watermark_cond = threading.Condition()
         self._conflict_at: int | None = None
         self._unsequenced_conflict = False
+        self._importing = False
         self._event_writer: _BatchWriter | None = None
         self._closed = False
         try:
@@ -726,10 +727,33 @@ class PracticeCatalog:
     # Legacy compatibility
     # ------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def _write_scope(self, *, immediate: bool = False) -> Iterator[None]:
+        with self._lock:
+            if self._importing:
+                yield
+            else:
+                with self._conn:
+                    if immediate:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                    yield
+
+    @contextlib.contextmanager
+    def import_recording(self) -> Iterator[None]:
+        """Expose a closed offline recording only when all its projections commit."""
+        with self._write_scope(immediate=True):
+            if self._event_batch_size != 1 or self._importing or self._read_only:
+                raise RuntimeError("Import requires its own synchronous catalog writer")
+            self._importing = True
+            try:
+                yield
+            finally:
+                self._importing = False
+
     def _insert(self, table: str, record: dict[str, Any]) -> None:
-        with self._lock, self._conn:
+        with self._write_scope():
             self._conn.execute(
-                f"INSERT OR REPLACE INTO {table} ({', '.join(record)}) "
+                f"INSERT {'' if self._importing else 'OR REPLACE '}INTO {table} ({', '.join(record)}) "
                 f"VALUES ({', '.join('?' for _ in record)})",
                 tuple(record.values()),
             )
@@ -738,7 +762,7 @@ class PracticeCatalog:
         if not updates:
             return False
         assignments = ", ".join(f"{column} = ?" for column in updates)
-        with self._lock, self._conn:
+        with self._write_scope():
             cursor = self._conn.execute(
                 f"UPDATE {table} SET {assignments} WHERE {key} = ?",
                 (*updates.values(), identity),
@@ -751,8 +775,7 @@ class PracticeCatalog:
     def claim_practice(self, record: dict[str, Any]) -> None:
         """Reserve all three live identities across processes before accepting samples."""
         pid, sid, eid = record["practice_id"], record["session_id"], record["episode_id"]
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self._write_scope(immediate=True):
             if self._conn.execute(
                 """SELECT 1 FROM practices WHERE practice_id=? OR session_id=? OR episode_id=?
                    UNION ALL SELECT 1 FROM practice_sessions WHERE practice_id=? OR session_id=?
@@ -862,8 +885,7 @@ class PracticeCatalog:
         )
         progress: dict[str, list[int]] = {}
         rejected: list[int | None] = []
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self._write_scope(immediate=True):
             occupied: dict[str, set[str]] = {}
             for path, table, _ in tables:
                 ids = [item[path]["event_id"] for item in batch if item.get(path)]

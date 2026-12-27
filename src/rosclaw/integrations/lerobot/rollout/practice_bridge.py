@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
-import time
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.common import canonical_json, fact_time_key
+from rosclaw.integrations.lerobot.rollout.state import RolloutStopReason
 from rosclaw.practice.config import PracticeSession, PracticeSummary, resolve_data_root
+from rosclaw.practice.schemas import SCHEMA_VERSION, PracticeEventEnvelope, utc_from_ns
 from rosclaw.practice.storage.catalog import PracticeCatalog
-from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
+from rosclaw.practice.storage.events import check_event_id, recording_identity
+from rosclaw.practice.storage.layout import PracticeLayout
+from rosclaw.storage.snapshot_files import _token
+from rosclaw.utils.files import open_directory, parse_json_object, publish_bytes, read_regular_file
 
 
 def _compute_sha256(path: Path) -> str:
@@ -21,6 +25,147 @@ def _compute_sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(8192), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _verify_steps(events: list[dict[str, Any]]) -> None:
+    """A proposal must refer to one earlier observation in the same worker session."""
+    worker = None
+    observations: dict[str, str] = {}
+    proposals: dict[str, str] = {}
+    completed: set[str] = set()
+    actions: set[str] = set()
+    for row in events:
+        kind, payload = row["event_type"], row.get("payload", {})
+        if kind == "rollout.session.created":
+            if worker is not None:
+                raise ValueError("Multiple worker sessions in one rollout")
+            worker = payload.get("session_id")
+        if kind in {"execution.feedback.verified", "execution.step.completed"}:
+            ref = payload.get("proposal_id")
+            if (
+                not isinstance(ref, str)
+                or ref not in proposals
+                or row.get("frame_id") not in (None, proposals[ref])
+                or ref in completed
+            ):
+                raise ValueError("Unbound rollout feedback")
+            if kind == "execution.step.completed":
+                if not isinstance(payload.get("result"), dict):
+                    raise ValueError("Missing fixture result")
+                completed.add(ref)
+        if kind not in {"rollout.observation.validated", "rollout.policy.inference"}:
+            continue
+        frame = row.get("frame_id")
+        if not isinstance(frame, str) or not frame.isdecimal() or str(int(frame)) != frame:
+            raise ValueError("Missing or ambiguous rollout frame")
+        if not isinstance(worker, str) or not worker.strip():
+            raise ValueError("Missing worker session in rollout")
+        if kind == "rollout.observation.validated":
+            snapshot = payload.get("snapshot")
+            if (
+                not isinstance(snapshot, dict)
+                or snapshot.get("session_id") != worker
+                or frame in observations
+            ):
+                raise ValueError("Ambiguous rollout observation")
+            observations[frame] = row["event_id"]
+            continue
+        proposal = payload.get("inference")
+        if not isinstance(proposal, dict):
+            raise ValueError("Missing rollout proposal")
+        ref = proposal.get("proposal_id")
+        policy = proposal.get("policy")
+        if (
+            not isinstance(ref, str)
+            or not ref.strip()
+            or ref in proposals
+            or row.get("action_id") != ref
+            or frame not in observations
+            or frame in actions
+            or row.get("parent_event_id") != observations[frame]
+            or proposal.get("session_id") != worker
+            or type(proposal.get("step_index")) is not int
+            or proposal["step_index"] != int(frame)
+            or not isinstance(policy, dict)
+            or policy.get("path") != row.get("policy_id")
+        ):
+            raise ValueError("Rollout proposal does not match the observation")
+        proposals[ref] = frame
+        actions.add(frame)
+
+
+def _verified_events(
+    raw: bytes, result: dict[str, Any], requested_id: str | None
+) -> list[dict[str, Any]]:
+    """Read the completed proposal trace, including its terminal outcome."""
+    rows = [parse_json_object(line) for line in raw.splitlines() if line.strip()]
+    if not rows or rows[-1].get("event_type") != "episode.summary":
+        raise ValueError("Incomplete rollout trace")
+    recording_identity({"practice_id": requested_id}, [result, *rows])
+    first = rows[0]
+    seen: set[str] = set()
+    previous_source = None
+    required = {
+        "event_id",
+        "timestamp_ns",
+        "timestamp_utc",
+        "schema_version",
+        "session_id",
+        "episode_id",
+    }
+    for sequence, row in enumerate(rows, 1):
+        event = PracticeEventEnvelope.model_validate(row, strict=True)
+        if (
+            not required <= row.keys()
+            or event.schema_version != SCHEMA_VERSION
+            or event.sequence_id != sequence
+            or event.session_id is None
+            or event.episode_id is None
+            or any(
+                row.get(k) != first.get(k)
+                for k in (
+                    "body_id",
+                    "task_id",
+                    "policy_id",
+                    "skill_id",
+                    "clock_id",
+                    "stream_id",
+                    "clock_epoch",
+                )
+            )
+            or (
+                previous_source is not None
+                and event.source_timestamp_ns is not None
+                and event.source_timestamp_ns < previous_source
+            )
+            or event.quality.get("evidence_domain", "FIXTURE") != "FIXTURE"
+            or (event.parent_event_id is not None and event.parent_event_id not in seen)
+            or (event.event_type == "episode.summary" and sequence != len(rows))
+            or fact_time_key(event.timestamp_utc) != fact_time_key(utc_from_ns(event.timestamp_ns))
+        ):
+            raise ValueError(f"Inconsistent rollout event {sequence}")
+        check_event_id(event.event_id, seen)
+        if event.source_timestamp_ns is not None:
+            previous_source = event.source_timestamp_ns
+    _verify_steps(rows)
+    if result.get("body_id") not in (None, first.get("body_id")):
+        raise ValueError("Rollout body mismatch")
+    reason = RolloutStopReason(result.get("stop_reason"))
+    expected = {
+        "outcome": reason.value,
+        "success": reason == RolloutStopReason.COMPLETED,
+        "event_count": len(rows) - 1,
+        "metrics": result.get("metrics", {}),
+        "hardware_actions_executed": 0,
+    }
+    payload = rows[-1].get("payload") or {}
+    if (
+        canonical_json({k: payload.get(k) for k in expected}) != canonical_json(expected)
+        or canonical_json(result.get("hardware_actions_executed", 0)) != "0"
+        or (reason == RolloutStopReason.COMPLETED and len(rows) == 1)
+    ):
+        raise ValueError("Rollout result does not match its terminal summary")
+    return rows
 
 
 def finalize_rollout_practice_session(
@@ -34,53 +179,43 @@ def finalize_rollout_practice_session(
 
     Returns the generated ``practice_id``.
     """
-    trace_path = Path(trace_path)
-    data_root = resolve_data_root(data_root)
-    practice_id = practice_id or generate_practice_id()
-
-    layout = PracticeLayout(data_root)
-    layout.ensure_directories()
-    layout.create_session_dirs(practice_id)
-
-    events: list[dict[str, Any]] = []
-    if trace_path.exists():
-        with open(trace_path, encoding="utf-8") as f:
-            events = [json.loads(line) for line in f if line.strip()]
-
-    target_events = layout.events_jsonl_path(practice_id)
-    if trace_path.resolve() != target_events.resolve():
-        shutil.copy2(trace_path, target_events)
-
-    first_event = events[0] if events else {}
-    last_event = events[-1] if events else {}
-
-    robot_id = first_event.get("robot_id") or rollout_result.get("robot_id") or "default_robot"
-    body_id = first_event.get("body_id") or rollout_result.get("body_id")
-    task_id = first_event.get("task_id") or rollout_result.get("task_id") or "lerobot_rollout"
-    session_id = first_event.get("session_id") or f"session_{practice_id}"
-    episode_id = first_event.get("episode_id") or f"episode_{practice_id}"
-    policy_id = first_event.get("policy_id") or rollout_result.get("policy_id")
-
-    start_time_ns = first_event.get("timestamp_ns") or int(time.time_ns())
-    end_time_ns = last_event.get("timestamp_ns") or start_time_ns
-    duration_ms = (end_time_ns - start_time_ns) / 1e6 if end_time_ns >= start_time_ns else 0.0
-
-    start_time_utc = _ns_to_iso(start_time_ns)
+    raw = read_regular_file(Path(trace_path).absolute())
+    events = _verified_events(raw, rollout_result, practice_id)
+    first, last = events[0], events[-1]
+    practice_id = _token(first["practice_id"], "practice ID")
+    session_id = _token(first["session_id"], "session ID")
+    episode_id = _token(first["episode_id"], "episode ID")
+    robot_id = first["robot_id"]
+    body_id = first.get("body_id")
+    task_id = first.get("task_id") or rollout_result.get("task_id") or "lerobot_rollout"
+    policy_id = first.get("policy_id") or rollout_result.get("policy_id")
+    start_time_ns, end_time_ns = first["timestamp_ns"], last["timestamp_ns"]
+    duration_ms = (end_time_ns - start_time_ns) / 1e6
+    if duration_ms < 0:
+        raise ValueError("Rollout time regressed")
+    start_time_utc = utc_from_ns(start_time_ns)
+    layout = PracticeLayout(resolve_data_root(data_root))
     session_dir = layout.session_dir(practice_id)
+    target_events = layout.events_jsonl_path(practice_id)
 
     session = PracticeSession(
         practice_id=practice_id,
         robot_id=robot_id,
         task_id=task_id,
         task_name=task_id,
-        skill_id=None,
+        skill_id=first.get("skill_id"),
         session_dir=session_dir,
         start_time_ns=start_time_ns,
         start_time_utc=start_time_utc,
         robot_type=None,
         session_id=session_id,
         episode_id=episode_id,
-        metadata={"body_id": body_id, "policy_id": policy_id, "source": "lerobot_rollout"},
+        metadata={
+            "body_id": body_id,
+            "policy_id": policy_id,
+            "source": "lerobot_rollout",
+            "evidence_domain": "FIXTURE",
+        },
     )
 
     stop_reason = rollout_result.get("stop_reason", "unknown")
@@ -96,17 +231,12 @@ def finalize_rollout_practice_session(
         seekdb_committed=False,
     )
 
-    layout.write_manifest(
-        session,
-        summary=summary,
-        sources={"runtime": True, "provider": True, "sandbox": True},
-    )
-    layout.write_episode_json(practice_id, session, summary, sources={"runtime": True})
-    layout.write_timeline_jsonl(practice_id, events)
-
-    catalog = PracticeCatalog(layout.catalog_db_path)
-    try:
-        catalog.insert_practice(
+    sources = {row["source"]: True for row in events}
+    with (
+        PracticeCatalog(layout.catalog_db_path, event_batch_size=1) as catalog,
+        catalog.import_recording(),
+    ):
+        catalog.claim_practice(
             {
                 "practice_id": practice_id,
                 "session_id": session_id,
@@ -117,7 +247,7 @@ def finalize_rollout_practice_session(
                 "task_name": task_id,
                 "skill_id": session.skill_id,
                 "start_time": start_time_utc,
-                "end_time": _ns_to_iso(end_time_ns),
+                "end_time": utc_from_ns(end_time_ns),
                 "duration_ms": duration_ms,
                 "outcome": outcome,
                 "reward": None,
@@ -135,7 +265,7 @@ def finalize_rollout_practice_session(
                 "body_id": body_id,
                 "task_name": task_id,
                 "started_at": start_time_utc,
-                "ended_at": _ns_to_iso(end_time_ns),
+                "ended_at": utc_from_ns(end_time_ns),
                 "status": "closed",
                 "outcome": outcome,
                 "event_count": len(events),
@@ -150,7 +280,7 @@ def finalize_rollout_practice_session(
                 "skill_id": session.skill_id,
                 "policy_id": policy_id,
                 "started_at": start_time_utc,
-                "ended_at": _ns_to_iso(end_time_ns),
+                "ended_at": utc_from_ns(end_time_ns),
                 "outcome": outcome,
                 "success": stop_reason == "completed",
                 "failure_labels": summary.failure_labels,
@@ -158,23 +288,13 @@ def finalize_rollout_practice_session(
             }
         )
 
-        # Import events into the legacy events table for catalog-based queries.
-        for ev in events:
-            catalog.insert_event(
-                {
-                    "event_id": ev.get("event_id") or f"event_{practice_id}_{ev.get('sequence_id', 0)}",
-                    "practice_id": practice_id,
-                    "source": ev.get("source", "runtime"),
-                    "event_type": ev.get("event_type", "unknown"),
-                    "timestamp_ns": ev.get("timestamp_ns", start_time_ns),
-                    "timestamp_utc": ev.get("timestamp_utc", start_time_utc),
-                    "action_id": ev.get("action_id"),
-                    "task_id": ev.get("task_id", task_id),
-                    "skill_id": ev.get("skill_id"),
-                    "payload_ref": json.dumps(ev.get("payload_ref", {}) or {}),
-                    "tags": json.dumps(ev.get("tags", []) or []),
-                }
-            )
+        for event in events:
+            catalog.insert_envelope(PracticeEventEnvelope.model_validate(event, strict=True))
+        layout.claim_recording(practice_id)
+        with open_directory(target_events.absolute().parent) as directory:
+            publish_bytes(directory, target_events.name, raw, replace=False)
+        layout.write_episode_json(practice_id, session, summary, sources=sources)
+        layout.write_timeline_jsonl(practice_id, events)
 
         # Register v2 artifacts for the events JSONL and timeline.
         timeline_path = layout.timeline_jsonl_path(practice_id)
@@ -197,7 +317,7 @@ def finalize_rollout_practice_session(
                 "sha256": _compute_sha256(target_events),
                 "size_bytes": target_events.stat().st_size,
                 "schema_name": "practice.event.v1",
-                "created_at": _ns_to_iso(end_time_ns),
+                "created_at": utc_from_ns(end_time_ns),
                 "metadata": {"role": "trace", "source": "lerobot_rollout"},
             },
         ]
@@ -212,7 +332,7 @@ def finalize_rollout_practice_session(
                     "sha256": _compute_sha256(frames_path),
                     "size_bytes": frames_path.stat().st_size,
                     "schema_name": "rosclaw.practice.episode.normalized.v2",
-                    "created_at": _ns_to_iso(end_time_ns),
+                    "created_at": utc_from_ns(end_time_ns),
                     "metadata": {"role": "frames", "source": "lerobot_rollout"},
                 }
             )
@@ -227,22 +347,15 @@ def finalize_rollout_practice_session(
                     "sha256": _compute_sha256(timeline_path),
                     "size_bytes": timeline_path.stat().st_size,
                     "schema_name": "practice.event.v1",
-                    "created_at": _ns_to_iso(end_time_ns),
+                    "created_at": utc_from_ns(end_time_ns),
                     "metadata": {"role": "timeline", "source": "lerobot_rollout"},
                 }
             )
         for record in artifact_records:
             catalog.insert_artifact_v2(record)
-    finally:
-        catalog.close()
+        layout.write_manifest(session, summary=summary, sources=sources)
 
     return practice_id
-
-
-def _ns_to_iso(ns: int) -> str:
-    from datetime import UTC, datetime
-
-    return datetime.fromtimestamp(ns / 1e9, tz=UTC).isoformat().replace("+00:00", "Z")
 
 
 def _write_frames_episode(
@@ -265,11 +378,15 @@ def _write_frames_episode(
     """
     observations: dict[int, dict[str, Any]] = {}
     actions: dict[int, dict[str, Any]] = {}
-    executed: dict[int, dict[str, Any]] = {}
+    feedback: dict[str, dict[str, Any]] = {}
     step_timestamps: dict[int, int] = {}
+    references: dict[int, dict[str, Any]] = {}
     for ev in events:
         etype = ev.get("event_type", "")
         payload = ev.get("payload", {}) or {}
+        if etype == "execution.step.completed":
+            feedback[payload["proposal_id"]] = payload["result"]
+            continue
         frame_id = ev.get("frame_id")
         try:
             step = int(frame_id) if frame_id is not None else -1
@@ -279,13 +396,13 @@ def _write_frames_episode(
             continue
         if etype == "rollout.observation.validated":
             observations[step] = payload.get("snapshot", {}) or {}
+            references.setdefault(step,{})["observation_event_id"] = ev.get("event_id")
             ts = ev.get("timestamp_ns")
             if isinstance(ts, int):
                 step_timestamps.setdefault(step, ts)
         elif etype == "rollout.policy.inference":
             actions[step] = payload.get("inference", {}) or {}
-        elif etype in ("execution.feedback.verified", "execution.step.completed"):
-            executed[step] = payload
+            references.setdefault(step,{})["proposal_event_id"] = ev.get("event_id")
 
     steps = sorted(set(observations) & set(actions))
     if not steps:
@@ -317,6 +434,7 @@ def _write_frames_episode(
             },
             "action": [float(v) for v in action_block.get("values", [])],
             "metadata": {
+                **references[step],
                 "step_index": step,
                 "proposal_id": proposal.get("proposal_id"),
                 "sandbox_decision": None,
@@ -337,11 +455,10 @@ def _write_frames_episode(
         if isinstance(status_values, list) and status_values:
             frame["observation"]["contact"] = [bool(int(v) & 0x01) for v in status_values]
 
-        if step in executed:
-            frame["metadata"]["executed"] = True
-            result = executed[step].get("result", {}) or {}
-            if result.get("actual"):
-                frame["observation"]["state"] = [float(v) for v in result["actual"]]
+        # Synthetic feedback belongs to a proposal. It cannot replace pre-action state.
+        ref = proposal.get("proposal_id")
+        if ref in feedback:
+            frame["metadata"]["fixture_feedback"] = feedback[ref]
         frames.append(frame)
 
     episode_doc = {
@@ -357,10 +474,11 @@ def _write_frames_episode(
         "metadata": {
             "practice_id": practice_id,
             "source": "lerobot_rollout",
+            "evidence_domain": "FIXTURE",
             "event_count": len(events),
             "first_timestamp_ns": first_ts,
         },
     }
     path = layout.session_dir(practice_id) / "frames_episode.json"
-    path.write_text(json.dumps(episode_doc, ensure_ascii=False), encoding="utf-8")
+    path.write_text(json.dumps(episode_doc, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     return path

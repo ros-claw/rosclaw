@@ -211,6 +211,7 @@ def test_proposal_only_loop_completes(
         steps=2,
         run_sandbox_preflight=False,
         trace_path=tmp_path / "trace.jsonl",
+        practice_data_root=tmp_path / "recording",
         python_executable="python3",
     )
     result = _run_loop(config, FixtureObservationSource(observation_fixture))
@@ -220,6 +221,14 @@ def test_proposal_only_loop_completes(
     assert result.hardware_actions_executed == 0
     assert len(result.proposals) == 2
     assert Path(result.trace_path).exists()
+    assert result.practice_id, result.warnings
+    from rosclaw.practice.storage.events import read_session
+
+    root = tmp_path / "recording" / "sessions" / result.practice_id
+    scope, rows = read_session(root)
+    assert scope["practice_id"] == result.practice_id
+    assert rows[-1]["event_type"] == "episode.summary"
+    assert rows == [json.loads(line) for line in Path(result.trace_path).read_text().splitlines()]
 
 
 @patch("rosclaw.integrations.lerobot.rollout.loop.PersistentRuntimeManager")

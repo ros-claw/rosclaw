@@ -9,6 +9,8 @@ downstream tooling can replay them.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ from typing import Any
 from rosclaw.practice.ids import generate_event_id
 from rosclaw.practice.schemas import PracticeEventEnvelope
 from rosclaw.practice.storage.layout import generate_practice_id
+from rosclaw.utils.files import open_directory
 
 
 class RolloutRecorder:
@@ -42,6 +45,7 @@ class RolloutRecorder:
         self.policy_id = policy_id
         self.task_id = task_id
         self._sequence = 0
+        self._owner: tuple[int, int, int] | None = None
 
     def _emit(
         self,
@@ -54,7 +58,6 @@ class RolloutRecorder:
         frame_id: str | None = None,
         tags: list[str] | None = None,
     ) -> str:
-        self._sequence += 1
         envelope = PracticeEventEnvelope(
             practice_id=self.practice_id,
             session_id=self.session_id,
@@ -65,8 +68,11 @@ class RolloutRecorder:
             event_type=event_type,
             trace_id=self.session_id,
             timestamp_ns=int(time.time_ns()),
-            source_timestamp_ns=int(time.monotonic() * 1e9),
-            sequence_id=self._sequence,
+            source_timestamp_ns=time.monotonic_ns(),
+            clock_id="monotonic",
+            stream_id=self.session_id,
+            quality={"evidence_domain": "FIXTURE"},
+            sequence_id=self._sequence + 1,
             parent_event_id=parent_event_id,
             frame_id=frame_id,
             task_id=self.task_id,
@@ -75,10 +81,28 @@ class RolloutRecorder:
             payload=payload,
             tags=tags or [],
         )
-        line = envelope.model_dump_json() + "\n"
-        self.trace_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.trace_path.open("a", encoding="utf-8") as f:
-            f.write(line)
+        line = (envelope.model_dump_json() + "\n").encode()
+        # A path belongs to one trace. Do not append to a prior run or follow a
+        # replacement file if the trace is rotated while the loop is running.
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        if self._owner is None:
+            flags |= os.O_CREAT | os.O_EXCL
+        with open_directory(self.trace_path.absolute().parent, create=True) as directory:
+            fd = os.open(self.trace_path.name, flags, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "ab", buffering=0) as stream:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or self._owner not in (None, (info.st_dev, info.st_ino, info.st_size))
+                ):
+                    raise ValueError("Rollout trace changed during recording")
+                if stream.write(line) != len(line):
+                    raise OSError("Incomplete rollout record")
+                if event_type == "episode.summary":
+                    os.fsync(fd)
+                self._owner = (info.st_dev, info.st_ino, info.st_size + len(line))
+                self._sequence += 1
         return envelope.event_id
 
     def record_runtime_started(self, runtime_info: dict[str, Any]) -> str:

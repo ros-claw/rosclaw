@@ -238,7 +238,9 @@ def _run_loop(config: RolloutConfig, source: ObservationSource) -> RolloutResult
             {"session_id": session_id, "policy_path": config.policy_path}
         )
 
-        deadline = time.monotonic() + config.duration_sec if config.is_time_limited() else None
+        duration = config.duration_sec if config.is_time_limited() else None
+        max_steps = config.steps if config.is_step_limited() else None
+        deadline = time.monotonic() + duration if duration is not None else None
         step_interval = 1.0 / config.control_hz if config.control_hz > 0 else 0.0
         step_index = 0
         parent_event_id: str | None = None
@@ -246,7 +248,7 @@ def _run_loop(config: RolloutConfig, source: ObservationSource) -> RolloutResult
         next_deadline = loop_start + step_interval if step_interval > 0 else None
 
         while True:
-            if config.is_step_limited() and step_index >= config.steps:
+            if max_steps is not None and step_index >= max_steps:
                 break
             if deadline is not None and time.monotonic() >= deadline:
                 break
@@ -334,6 +336,7 @@ def _run_loop(config: RolloutConfig, source: ObservationSource) -> RolloutResult
         result.metrics = metrics.to_dict()
         result.trace_path = str(trace_path)
         result.hardware_actions_executed = 0
+        recorder.record_summary(result.to_dict())
         if config.practice_data_root is not None:
             try:
                 result.practice_id = finalize_rollout_practice_session(
@@ -343,7 +346,6 @@ def _run_loop(config: RolloutConfig, source: ObservationSource) -> RolloutResult
                 )
             except Exception as exc:  # noqa: BLE001
                 result.warnings.append(f"Practice finalize failed: {exc}")
-        recorder.record_summary(result.to_dict())
 
     return result
 
