@@ -214,9 +214,18 @@ you how many revisions are searchable.
 
 Restart with the same arguments, credentials and private directory. Keep the
 SQL queue, its receipt cursor, both destination bindings and the PowerContext
-queue together. A missing queue next to a saved cursor can hide undelivered
-receipts. Restore the complete set or replay the retained feed into a new
-private directory. Check that the feed still contains the required history.
+queue together. Each Source enqueue is checkpointed in the Source queue and
+then in the SQL queue before SQL delivery is acknowledged. The follower
+reconciles a single interrupted handoff on restart. A missing, replaced,
+rolled-back or remapped Source queue can hide undelivered receipts and
+blocks delivery. The handoff also binds both local file identities.
+
+For a pre-handoff queue pair or a restore to new files, keep the old queues
+for reconciliation. Check the retained feed covers the entire required
+history, then replay it into a fresh private directory with both destinations
+configured. Verify the SQL identities, Source positions and artifact
+revisions before retiring the old files. If history is incomplete, recover
+the original feed first. Replaying a feed never dispatches robot actions.
 
 During an outage, inspect the SQL queue and the Source queue separately.
 

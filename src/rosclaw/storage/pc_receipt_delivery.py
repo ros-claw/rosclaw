@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from rosclaw.storage.fact_delivery import bind_destination
+from rosclaw.storage.fact_delivery import bind_destination, destination_binding, private_queue
+from rosclaw.storage.outbox import OutboxStore
 from rosclaw.utils.files import parse_json_object
 from rosclaw_receipts.physical import SOURCE_TYPE, ReceiptLocator, validate_powercontext_scope
 
@@ -20,6 +24,78 @@ SourceRequest = Callable[[str, str, dict | None], tuple[int, Any]]
 def bind_powercontext(outbox_path: Path, socket: Path, scope: str, local_scope: str) -> None:
     validate_powercontext_scope(scope)
     bind_destination(outbox_path, f"{socket}\0{scope}\0{local_scope}", "PowerContext")
+
+
+class ReceiptHandoff:
+    """Keep the last durable Source enqueue in both spools under their delivery locks.
+
+    A single SQL worker enqueues the locator, advances the Source spool first,
+    then acknowledges the same checkpoint locally before marking SQL delivered.
+    A crash can leave the Source spool exactly one checkpoint ahead.
+    """
+
+    def __init__(self, sql: OutboxStore, queue: OutboxStore, *, fresh: bool) -> None:
+        self.sql = sql
+        self.queue = queue
+        self._identity = self._binding()
+        self._resume(fresh=fresh)
+
+    def _binding(self) -> str:
+        pair = []
+        for store in (self.sql, self.queue):
+            info = private_queue(store.path, create=False).stat()
+            path = private_queue(destination_binding(store.path), create=False)
+            if path.stat().st_size != 64:
+                raise ValueError("Invalid PowerContext handoff destination")
+            pair.append((info.st_dev, info.st_ino, path.read_text(encoding="ascii")))
+        return hashlib.sha256(json.dumps(pair).encode()).hexdigest()
+
+    def _resume(self, *, fresh: bool = False) -> str:
+        primary = self.sql.checkpoint(TARGET)
+        source = self.queue.checkpoint(TARGET)
+        error = "PowerContext handoff changed or incomplete. Replay the feed into a fresh queue"
+        if source is None:
+            if primary is not None or not fresh:
+                raise ValueError(error)
+            self.queue.advance_checkpoint(TARGET, self._identity, None)
+            source = (self._identity, None)
+        current, previous = source
+        if previous is None:
+            if current != self._identity:
+                raise ValueError(error)
+        elif not re.fullmatch(self._identity + r":[0-9a-f]{64}", current):
+            raise ValueError(error)
+        if primary != source:
+            saved = primary[0] if primary is not None else None
+            expected = hashlib.sha256(saved.encode()).hexdigest() if saved is not None else None
+            if previous != expected:
+                raise ValueError(error)
+            self.sql.advance_checkpoint(TARGET, current, saved)
+        return current
+
+    def enqueue(
+        self,
+        target: str,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str,
+        entity_type: str,
+        entity_id: str,
+    ) -> str:
+        if target != TARGET or self._identity != self._binding():
+            raise ValueError("PowerContext handoff changed during delivery")
+        previous = self._resume()
+        record = self.queue.enqueue(
+            target,
+            payload,
+            idempotency_key=idempotency_key,
+            entity_type=entity_type,
+            entity_id=entity_id,
+        )
+        current = self._identity + ":" + hashlib.sha256((previous + record).encode()).hexdigest()
+        self.queue.advance_checkpoint(TARGET, current, previous)
+        self.sql.advance_checkpoint(TARGET, current, previous)
+        return record
 
 
 class PowerContextReceiptDelivery:

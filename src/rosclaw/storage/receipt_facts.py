@@ -30,6 +30,8 @@ from rosclaw.storage.fact_delivery import (
     private_queue,
 )
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
+from rosclaw.storage.pc_receipt_delivery import TARGET as PC_TARGET
+from rosclaw.storage.pc_receipt_delivery import ReceiptHandoff
 
 TARGET = "daemon_receipt_facts"
 
@@ -217,7 +219,7 @@ def stage_live_receipt_feed(
 
 
 class _ReceiptFactWriter:
-    def __init__(self, store: Any, powercontext: tuple[OutboxStore, str] | None):
+    def __init__(self, store: Any, powercontext: tuple[ReceiptQueue, str] | None):
         self._store = store
         self._powercontext = powercontext
 
@@ -228,7 +230,6 @@ class _ReceiptFactWriter:
         self._store.write_receipt_fact(payload)
         if self._powercontext is None:
             return
-        from rosclaw.storage.pc_receipt_delivery import TARGET as PC_TARGET
         from rosclaw_receipts.physical import ReceiptLocator
 
         queue, _ = self._powercontext
@@ -257,7 +258,11 @@ def flush_daemon_receipts(
     powercontext: tuple[OutboxStore, str] | None = None,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Retry pending receipt deliveries independently of the source ledger."""
+    """Retry standalone queues. A paired follower owns its durable handoff."""
+    if outbox.checkpoint(PC_TARGET) is not None or (
+        powercontext is not None and powercontext[0].checkpoint(PC_TARGET) is not None
+    ):
+        raise ValueError("Resume the configured PowerContext follower to drain paired queues")
     OutboxWorker(
         outbox,
         _ReceiptFactWriter(store, powercontext),
@@ -297,8 +302,10 @@ def add_receipt_facts_parser(subparsers: Any) -> None:
     parser.set_defaults(func=cmd_receipt_facts)
 
 
-def _start_powercontext(args: argparse.Namespace, outbox: Path, resources: ExitStack):
-    from rosclaw.storage.pc_receipt_delivery import TARGET, bind_powercontext, open_powercontext
+def _start_powercontext(
+    args: argparse.Namespace, outbox: OutboxStore, resources: ExitStack
+) -> ReceiptHandoff:
+    from rosclaw.storage.pc_receipt_delivery import bind_powercontext, open_powercontext
 
     token = os.getenv("ROSCLAW_POWERCONTEXT_TOKEN", "")
     if (
@@ -310,16 +317,21 @@ def _start_powercontext(args: argparse.Namespace, outbox: Path, resources: ExitS
     ):
         raise ValueError("Set ROSCLAW_POWERCONTEXT_TOKEN to an authorized service credential")
     socket = args.powercontext_socket.expanduser().absolute()
-    target = private_queue(_powercontext_queue(outbox), create=True)
+    target = private_queue(_powercontext_queue(outbox.path), create=True)
+    lock_delivery(target, resources)
+    fresh = not target.exists()
     delivery = resources.enter_context(open_powercontext(socket, args.powercontext_scope, token))
     bind_powercontext(target, socket, args.powercontext_scope, args.scope)
     queue = OutboxStore(str(target))
     resources.callback(queue.close)
     queue.connect()
+    binding = destination_binding(target).read_text(encoding="ascii")
+    handoff = ReceiptHandoff(outbox, queue, fresh=fresh)
+    queue.bind_delivery(PC_TARGET, binding)
     worker = OutboxWorker(
         queue,
         deliver=delivery.deliver,
-        target=TARGET,
+        target=PC_TARGET,
         batch_size=1,
         interval_sec=0.5,
         retry_limit=fact_retry_limit,
@@ -327,7 +339,7 @@ def _start_powercontext(args: argparse.Namespace, outbox: Path, resources: ExitS
     worker.start()
     # Close the client and queue only after the bounded delivery call exits.
     resources.callback(worker.stop, timeout=None)
-    return queue, args.scope
+    return handoff
 
 
 def _powercontext_queue(outbox: Path) -> Path:
@@ -407,13 +419,19 @@ def _use_receipt_outbox(
         not pc_path.stat().st_size or not destination_binding(outbox_path).is_file()
     ):
         raise ValueError("PowerContext delivery state is incomplete")
-    if pc_enabled and checkpoint.exists() and not pc_binding.exists():
-        raise ValueError("Enable PowerContext with a fresh outbox and replay the available feed")
     if not pc_enabled and not args.stage_only and pc_binding.exists():
         raise ValueError("This receipt outbox requires its configured PowerContext delivery")
     outbox = OutboxStore(str(outbox_path))
     resources.callback(outbox.close)
-    dsn = FactCursor(outbox, TARGET, checkpoint).destination(args.stage_only)
+    cursor = FactCursor(outbox, TARGET, checkpoint)
+    if not pc_binding.exists():
+        if outbox.checkpoint(PC_TARGET) is not None:
+            raise ValueError("PowerContext handoff is incomplete. Replay into a fresh queue")
+        if pc_enabled and (cursor.saved is not None or outbox.stats()["delivered"]):
+            raise ValueError(
+                "Enable PowerContext with a fresh outbox and replay the available feed"
+            )
+    dsn = cursor.destination(args.stage_only)
 
     def stage() -> dict[str, Any]:
         if args.feed is not None:
@@ -434,7 +452,8 @@ def _use_receipt_outbox(
             )
         return {}
 
-    delivery = _start_powercontext(args, outbox_path, resources) if pc_enabled else None
+    handoff = _start_powercontext(args, outbox, resources) if pc_enabled else None
+    delivery = (handoff, args.scope) if handoff is not None else None
     return drain_facts(
         outbox,
         dsn=dsn,
@@ -442,5 +461,5 @@ def _use_receipt_outbox(
         follow=args.follow,
         target=TARGET,
         writer=lambda store: _ReceiptFactWriter(store, delivery),
-        projection=delivery[0] if delivery else None,
+        projection=handoff.queue if handoff is not None else None,
     )
