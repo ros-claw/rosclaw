@@ -58,6 +58,15 @@ pack, including its snapshot, location, content hash and excerpt. Advice
 supplies full references and explanations supply IDs. A V2 recommendation
 may still omit references for one known unit or make a general suggestion
 without naming a unit. A multi-unit claim needs explicit citations.
+
+A used decision must be accepted and cannot be marked incompatible.
+A rejected decision must have its accepted flag cleared. One unit cannot
+appear on both sides of the same explanation. These checks also apply to
+saved explanations. A recommendation cannot rely on a rejected unit,
+although an explicit abstention may cite one to explain why. An abstaining
+bundle may ask for more checks but cannot recommend configuring or
+implementing a change. Such checks earn no advice credit.
+
 If any claim fails, the facade withholds the entire response and records
 no advised units. The agent tool returns `unavailable`.
 

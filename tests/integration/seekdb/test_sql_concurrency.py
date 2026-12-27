@@ -261,7 +261,7 @@ def test_advice_citations_and_attempts_survive_reconnect(store):
     """Inspect durable rows after failed coverage, retry, replay and a revoked dependency."""
     from types import SimpleNamespace
 
-    from rosclaw.knowledge.contracts import AdviceRecommendationV2
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2, HowExplanationV1
     from rosclaw.knowledge.facade import KnowledgeFacade
     from rosclaw.knowledge.know_client import KnowUnavailableError
     from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
@@ -288,9 +288,12 @@ def test_advice_citations_and_attempts_survive_reconnect(store):
         evidence_refs=first.evidence_refs.copy(),
     )
 
+    explanation = None
+
     def advise(req):
         result = how.advise(req)
         result.recommendations = [recommendation]
+        result.explanation = explanation
         return result
 
     facade = KnowledgeFacade(SimpleNamespace(know=know, how=SimpleNamespace(advise=advise)))
@@ -318,6 +321,27 @@ def test_advice_citations_and_attempts_survive_reconnect(store):
             facade.advise(request, usage=refs["B"])
         assert not store.query("knowledge_usage_events", {"verdict": "advised"})
         recommendation.evidence_refs.extend(second.evidence_refs)
+        explanation = HowExplanationV1(
+            advice_id="advice_1",
+            mode="consult",
+            reference_pack_id="pack_1",
+            knowledge_rejected=[
+                {
+                    "knowledge_unit_ids": ["unit_2"],
+                    "title": "other system",
+                    "compatibility": "incompatible",
+                    "accepted": False,
+                    "reasons": ["incompatible"],
+                    "evidence_ids": ["ev_2"],
+                }
+            ],
+        )
+        with pytest.raises(KnowUnavailableError):
+            facade.advise(request, usage=refs["B"])
+        store.disconnect()
+        store.connect()
+        assert not store.query("knowledge_usage_events", {"verdict": "advised"})
+        explanation = None
         del sources["support"]
         with pytest.raises(KnowUnavailableError):
             facade.advise(request, usage=refs["A"])

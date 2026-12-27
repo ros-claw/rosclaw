@@ -892,3 +892,108 @@ def test_active_workspace_rechecks_earlier_sources(service, monkeypatch, change)
     assert s.facade.active_references()["reference_pack_ids"] == (
         ["pack_1", "second"] if change in {"stable", 503} else ["second"]
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "used_false",
+        "rejected_true",
+        "accepted_incompatible",
+        "overlap",
+        "recommend_rejected",
+        "abstain_implement",
+        "abstain_configure",
+        "abstain_inspect",
+        "separate",
+        "abstain",
+    ],
+)
+def test_how_decisions_cannot_credit_rejected_evidence(service, monkeypatch, case):
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2, HowExplanationV1
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+    from tests.knowledge.conftest import FakeHow
+
+    s = service
+    _, ref = s.facade.tracked_reference_pack(
+        query="q", context={}, scope="site", attempt="attempt", role="reader"
+    )
+    assert ref
+    provider = FakeHow(s.pack, s.facade.manager.know)
+    used = {
+        "knowledge_unit_ids": ["a"],
+        "title": "one",
+        "compatibility": "incompatible"
+        if case == "accepted_incompatible"
+        else "partially_compatible",
+        "accepted": case != "used_false",
+        "reasons": ["scope"],
+        "evidence_ids": ["ev_1"],
+    }
+    rejected = {
+        **used,
+        "knowledge_unit_ids": ["b", "a"] if case == "overlap" else ["b"],
+        "title": "two",
+        "compatibility": "incompatible",
+        "accepted": case == "rejected_true",
+    }
+    explanation = HowExplanationV1(
+        advice_id="advice_1",
+        mode="consult",
+        reference_pack_id="pack_1",
+        knowledge_used=[] if case.startswith("abstain") else [used],
+        knowledge_rejected=[rejected],
+    )
+
+    def advise(request):
+        bundle = provider.advise(request)
+        bundle.explanation = explanation
+        if case.startswith("abstain"):
+            bundle.abstention_reason = "not enough evidence"
+            bundle.abstained = True
+        bundle.recommendations = [
+            AdviceRecommendationV2(
+                action_type={
+                    "abstain": "abstain",
+                    "abstain_configure": "configure",
+                    "abstain_inspect": "inspect",
+                }.get(case, "implement"),
+                description="private",
+                rationale="private",
+                knowledge_unit_ids=["b" if case in ("recommend_rejected", "abstain") else "a"],
+                evidence_refs=s.pack.items[0].evidence_refs,
+            )
+        ]
+        return bundle
+
+    s.facade.manager.how = SimpleNamespace(
+        advise=advise, explain=lambda key: explanation.model_dump()
+    )
+    published = []
+    monkeypatch.setattr(s.facade.events, "publish", lambda topic, data: published.append(topic))
+    request = {
+        "request_id": "r",
+        "mode": "consult",
+        "query": "q",
+        "context": {"runtime": {"task": "A"}},
+    }
+    if case in {"separate", "abstain", "abstain_inspect"}:
+        assert s.facade.advise(request, usage=ref).explanation == explanation
+        assert s.tracker.stats["advised"] == int(case == "separate")
+        assert len(published) == 1
+        return
+    with pytest.raises(KnowUnavailableError):
+        s.facade.advise(request, usage=ref)
+    assert not published and not s.sent and not s.tracker.stats["advised"]
+    assert KnowledgeAgentTools(s.facade).call("rosclaw_how_advice", request) == {
+        "status": "unavailable"
+    }
+    if case in {"used_false", "rejected_true", "accepted_incompatible", "overlap"}:
+        with pytest.raises(KnowUnavailableError):
+            s.facade.how_explain("advice_1")
+    else:
+        assert s.facade.how_explain("advice_1") == explanation.model_dump(mode="json")
+    # A bad answer does not poison the original attempt or count as a use.
+    s.facade.manager.how = provider
+    assert s.facade.advise(request, usage=ref).advice_id == "advice_1"
+    assert not s.tracker.stats["advised"]

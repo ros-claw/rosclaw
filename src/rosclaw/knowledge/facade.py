@@ -212,10 +212,19 @@ class KnowledgeFacade:
             raise KnowUnavailableError("advice does not match the current request")
         if advice.reference_pack_id or not advice.abstained or advice.recommendations:
             pack = self._advice_source(advice.reference_pack_id, displayed)
-            for suggestion in advice.recommendations:
-                _check_citations(pack, suggestion.knowledge_unit_ids, suggestion.evidence_refs)
-            if advice.explanation is not None:
+            rejected = (
                 self._check_explanation(advice.advice_id, advice.explanation, pack, advice.mode)
+                if advice.explanation is not None
+                else set()
+            )
+            for suggestion in advice.recommendations:
+                if advice.abstained and suggestion.action_type in {"implement", "configure"}:
+                    raise KnowUnavailableError("abstention contains a change recommendation")
+                if suggestion.action_type != "abstain" and rejected.intersection(
+                    suggestion.knowledge_unit_ids
+                ):
+                    raise KnowUnavailableError("recommendation relies on rejected knowledge")
+                _check_citations(pack, suggestion.knowledge_unit_ids, suggestion.evidence_refs)
             if usage is not None:
                 # A scoped use already has a presentation. Its dependencies
                 # can outlive or exceed the bounded recent-reference view.
@@ -291,15 +300,27 @@ class KnowledgeFacade:
     @staticmethod
     def _check_explanation(
         advice_id: str, explanation: HowExplanationV1, pack: ReferencePackV2, mode: str
-    ) -> None:
+    ) -> set[str]:
+        """Validate both decision lists and return units excluded from advice."""
         if (
             explanation.advice_id != advice_id
             or explanation.mode != mode
             or explanation.reference_pack_id != pack.reference_pack_id
         ):
             raise KnowUnavailableError("explanation does not match its source")
-        for decision in explanation.knowledge_used + explanation.knowledge_rejected:
+        used: set[str] = set()
+        rejected: set[str] = set()
+        for decision in explanation.knowledge_used:
+            if not decision.accepted or decision.compatibility == "incompatible":
+                raise KnowUnavailableError("inconsistent accepted decision")
             _check_citations(pack, decision.knowledge_unit_ids, decision.evidence_ids)
+            used.update(decision.knowledge_unit_ids)
+        for decision in explanation.knowledge_rejected:
+            if decision.accepted or used.intersection(decision.knowledge_unit_ids):
+                raise KnowUnavailableError("inconsistent rejected decision")
+            _check_citations(pack, decision.knowledge_unit_ids, decision.evidence_ids)
+            rejected.update(decision.knowledge_unit_ids)
+        return rejected
 
     def how_explain(self, advice_id: str) -> dict[str, Any]:
         displayed = self.workspace.checkpoint()
