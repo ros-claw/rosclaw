@@ -164,8 +164,38 @@ class OutboxStore:
         assert self._conn is not None
         return self._conn
 
+    @property
+    def path(self) -> Path:
+        return Path(self._db_path).expanduser().absolute()
+
+    def checkpoint(self, target: str) -> tuple[str, str | None] | None:
+        """Latest committed cursor and digest of the preceding external cursor."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT cursor, previous FROM outbox_checkpoint WHERE target = ?", (target,)
+            ).fetchone()
+            return (row[0], row[1]) if row else None
+
+    def advance_checkpoint(self, target: str, cursor: str, previous: str | None) -> None:
+        """Commit only after enqueue, before publishing the external cursor."""
+        with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = self.checkpoint(target)
+            if (row[0] if row else None) != previous:
+                raise ValueError("outbox checkpoint changed during staging")
+            digest = hashlib.sha256(previous.encode()).hexdigest() if previous else None
+            db.execute(
+                "INSERT INTO outbox_checkpoint(target, cursor, previous) VALUES (?, ?, ?) "
+                "ON CONFLICT(target) DO UPDATE SET cursor=excluded.cursor, previous=excluded.previous",
+                (target, cursor, digest),
+            )
+
     def _create_tables(self) -> None:
         with self._lock:
+            self._connection.execute(
+                "CREATE TABLE IF NOT EXISTS outbox_checkpoint ("
+                "target TEXT PRIMARY KEY, cursor TEXT NOT NULL, previous TEXT)"
+            )
             self._connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS outbox (

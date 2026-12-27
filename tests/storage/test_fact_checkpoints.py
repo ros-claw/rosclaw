@@ -1,0 +1,203 @@
+"""A cursor cannot attest facts from a lost or older local delivery queue."""
+
+import os
+from contextlib import closing
+
+import pytest
+
+from rosclaw.daemon.ledger import DaemonLedger
+from rosclaw.daemon.receipt_feed import ReceiptFeedPublisher
+from rosclaw.storage.outbox import OutboxStore
+from rosclaw.storage.practice_recording_facts import stage_recording_feed
+from rosclaw.storage.receipt_facts import stage_live_receipt_feed
+from tests.storage.test_live_daemon_receipt_feed import append_receipt
+
+
+@pytest.fixture(params=["receipt", "recording"])
+def stream(tmp_path, request):
+    path = tmp_path / "private" / "facts"
+    path.parent.mkdir(mode=0o700)
+    cursor = path.with_suffix(f".{request.param}-cursor")
+    source = tmp_path / "input"
+    if request.param == "recording":
+        pytest.importorskip("mcap")
+        from tests.storage.test_practice_recording_facts import _record
+
+        def append(key):
+            _record(source, practice_id=key)
+
+        def collect(queue):
+            return stage_recording_feed(source, path, queue, scope_id="lab")
+    else:
+        source.mkdir()
+        source.chmod(0o750)
+
+        def append(key):
+            with (
+                DaemonLedger(tmp_path / "private-ledger" / "db") as ledger,
+                ReceiptFeedPublisher(ledger, source, scope_id="lab") as publisher,
+            ):
+                append_receipt(ledger, key)
+                while publisher.publish_page():
+                    pass
+
+        def collect(queue):
+            return stage_live_receipt_feed(
+                source, owner_uid=os.geteuid(), scope_id="lab", outbox=queue, checkpoint=cursor
+            )
+
+    def stage():
+        with closing(OutboxStore(str(path))) as queue:
+            return collect(queue)
+
+    return path, cursor, append, stage
+
+
+@pytest.mark.parametrize("loss", ["replace", "rollback", "normal"])
+def test_resume_never_skips_missing_pending_facts(stream, loss):
+    path, cursor, append, stage = stream
+    append("first")
+    assert stage()["staged"] == 1
+    backup = path.read_bytes()
+    append("second")
+    assert stage()["staged"] == 1
+    saved = cursor.read_bytes()
+    if loss == "replace":
+        path.rename(path.with_suffix(".removed"))
+        with closing(OutboxStore(str(path))) as replacement:
+            replacement.connect()
+    elif loss == "rollback":
+        # Restore a valid earlier database into the same inode.
+        path.write_bytes(backup)
+    else:
+        assert stage()["staged"] == 0
+        with closing(OutboxStore(str(path))) as queue:
+            assert queue.stats()["total"] == 2
+        return
+    with pytest.raises(ValueError, match="checkpoint|replaced"):
+        stage()
+    assert cursor.read_bytes() == saved
+
+
+@pytest.mark.parametrize("cut", ["before_rename", "after_rename"])
+def test_resume_recovers_interrupted_cursor_publish(stream, monkeypatch, cut):
+    from rosclaw.storage import fact_delivery
+
+    path, cursor, append, stage = stream
+    append("one")
+    assert stage()["staged"] == 1
+    append("two")
+    replace = fact_delivery.Path.replace
+    faults = []
+
+    def interrupt(self, target):
+        if target != cursor:
+            return replace(self, target)
+        faults.append(cut)
+        if cut == "after_rename":
+            replace(self, target)
+        raise OSError("cursor write interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fact_delivery.Path, "replace", interrupt)
+        with pytest.raises(OSError, match="cursor write interrupted"):
+            stage()
+    assert faults == [cut]
+    assert stage()["staged"] in (0, 1)
+    assert stage()["staged"] == 0
+    with closing(OutboxStore(str(path))) as queue:
+        assert queue.stats()["total"] == 2
+
+
+def test_checkpoint_cannot_silently_rebind_after_losing_destination(stream, monkeypatch, capsys):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.fact_delivery import bind_sql_destination, destination_binding
+
+    path, cursor, append, stage = stream
+    url = "seekdb://writer@localhost/original"
+    bind_sql_destination(path, url)
+    append("one")
+    assert stage()["staged"] == 1
+    before = cursor.read_bytes()
+    destination_binding(path).unlink()
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/different")
+    command = "receipt-facts" if cursor.name.endswith("receipt-cursor") else "practice-recordings"
+    assert _dispatch(["db", command, "--outbox", str(path)]) == 1
+    assert "destination is incomplete" in capsys.readouterr().err
+    assert not destination_binding(path).exists()
+    assert cursor.read_bytes() == before
+    with closing(OutboxStore(str(path))) as queue:
+        assert queue.stats()["pending"] == 1
+
+
+def test_cursor_does_not_accept_a_different_or_unbound_document(stream):
+    import json
+    import sqlite3
+
+    path, cursor, append, stage = stream
+    append("one")
+    stage()
+    original = cursor.read_bytes()
+    cursor.write_text(json.dumps({**json.loads(original), "destination": None, "queue": [1, 1]}))
+    with pytest.raises(ValueError, match="checkpoint"):
+        stage()
+    cursor.write_bytes(original)
+    # A pre-upgrade spool has facts but no durable marker. Never bless its position.
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE outbox_checkpoint")
+    with pytest.raises(ValueError, match="unbound checkpoint"):
+        stage()
+    assert cursor.read_bytes() == original
+    with closing(OutboxStore(str(path))) as queue:
+        assert queue.stats()["pending"] == 1
+
+
+def test_interrupted_initial_publish_restores_the_exact_position(stream, monkeypatch):
+    from rosclaw.storage import fact_delivery
+
+    path, cursor, append, stage = stream
+    append("one")
+
+    def cut(*args):
+        raise OSError("before first rename")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fact_delivery, "save_cursor", cut)
+        with pytest.raises(OSError, match="before first rename"):
+            stage()
+    assert not cursor.exists()
+    assert stage()["staged"] == 0
+    assert cursor.is_file()
+    with closing(OutboxStore(str(path))) as queue:
+        assert queue.stats()["pending"] == 1
+
+
+def test_interrupted_offline_to_online_binding_never_changes_the_target(stream, monkeypatch):
+    from rosclaw.storage import fact_delivery
+    from rosclaw.storage.practice_recording_facts import TARGET as RECORDING_TARGET
+    from rosclaw.storage.receipt_facts import TARGET as RECEIPT_TARGET
+
+    path, cursor, append, stage = stream
+    target = RECEIPT_TARGET if cursor.name.endswith("receipt-cursor") else RECORDING_TARGET
+    append("one")
+    stage()
+    original = cursor.read_bytes()
+    url = "seekdb://writer@localhost/original"
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
+
+    def cut(*args):
+        raise OSError("offline binding interrupted")
+
+    with closing(OutboxStore(str(path))) as queue:
+        with monkeypatch.context() as patch:
+            patch.setattr(fact_delivery, "save_cursor", cut)
+            with pytest.raises(OSError, match="offline binding interrupted"):
+                fact_delivery.FactCursor(queue, target, cursor).destination(False)
+        assert cursor.read_bytes() == original
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/different")
+        with pytest.raises(ValueError, match="another SeekDB"):
+            fact_delivery.FactCursor(queue, target, cursor).destination(False)
+        assert cursor.read_bytes() != original
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
+        assert fact_delivery.FactCursor(queue, target, cursor).destination(False) == url
+        assert queue.stats()["pending"] == 1

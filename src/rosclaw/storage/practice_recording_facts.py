@@ -15,12 +15,10 @@ from typing import Any
 
 from rosclaw.contracts.common import fact_digest, recording_domain
 from rosclaw.storage.fact_delivery import (
-    bind_sql_destination,
-    destination_binding,
+    FactCursor,
     drain_facts,
     lock_delivery,
     private_queue,
-    save_cursor,
 )
 from rosclaw.storage.outbox import OutboxStore, _canonical_sha256
 from rosclaw.storage.snapshot_files import _file_fingerprint, _stable_file, _token
@@ -131,43 +129,6 @@ def _checkpoint(path: Path) -> Path:
     return path.with_suffix(path.suffix + ".recording-cursor")
 
 
-def _destination(path: Path) -> str | None:
-    target = private_queue(destination_binding(path), create=True)
-    return target.read_text() if target.exists() else None
-
-
-def _recording_destination(path: Path, stage_only: bool) -> str | None:
-    cursor = private_queue(_checkpoint(path), create=True)
-    saved = None
-    if cursor.exists():
-        saved = _read_checkpoint(cursor)
-        if saved["queue"] != _queue_id(path):
-            raise ValueError("Recording outbox was replaced. Replay into a fresh queue")
-        if saved["destination"] != _destination(path) and saved["destination"] is not None:
-            raise ValueError("Recording outbox destination is incomplete or changed")
-    if stage_only:
-        return None
-    dsn = bind_sql_destination(path, os.getenv("ROSCLAW_SEEKDB_URL"))
-    if saved is not None and saved["destination"] is None:
-        # Bind a previously offline queue before the first SQL attempt.
-        save_cursor(cursor, {**saved, "destination": _destination(path)})
-    return dsn
-
-
-def _queue_id(path: Path) -> list[int]:
-    info = path.stat()
-    return [info.st_dev, info.st_ino]
-
-
-def _read_checkpoint(path: Path) -> dict[str, Any]:
-    if path.stat().st_size > 2048:
-        raise ValueError("oversized recording checkpoint")
-    saved = json.loads(path.read_text())
-    if not isinstance(saved, dict) or not {"destination", "queue"} <= saved.keys():
-        raise ValueError("invalid recording checkpoint")
-    return saved
-
-
 def stage_recording_feed(
     data_root: Path,
     path: Path,
@@ -207,16 +168,12 @@ def stage_recording_feed(
         }
     )
     sequence = position = 0
-    outbox.connect()
-    queue_id = _queue_id(path)
-    destination = _destination(path)
-    if checkpoint.exists():
-        saved = _read_checkpoint(checkpoint)
-        if (
-            saved.get("source") != source
-            or saved["queue"] != queue_id
-            or saved["destination"] != destination
-        ):
+    if outbox.path != path.expanduser().absolute():
+        raise ValueError("recording checkpoint must use the same outbox")
+    progress = FactCursor(outbox, TARGET, checkpoint)
+    saved = progress.saved
+    if saved is not None:
+        if saved.get("source") != source:
             raise ValueError("recording checkpoint source, scope or index mode changed")
         sequence, position = saved.get("sequence"), saved.get("position")
         if type(sequence) is not int or type(position) is not int or not 0 < sequence <= position:
@@ -229,7 +186,7 @@ def stage_recording_feed(
         if not position and str(exc).startswith("no such table:"):
             return waiting
         raise
-    if position and (
+    if saved is not None and (
         not commits
         or _canonical_sha256({"commit": commits.pop(0), "sequence": sequence})
         != saved.get("digest")
@@ -246,15 +203,12 @@ def stage_recording_feed(
             commit=commit,
         )
         sequence += 1
-        save_cursor(
-            checkpoint,
+        progress.save(
             {
                 "source": source,
-                "queue": queue_id,
                 "sequence": sequence,
                 "position": commit["position"],
                 "digest": _canonical_sha256({"commit": commit, "sequence": sequence}),
-                "destination": destination,
             },
         )
         records.append(
@@ -369,9 +323,9 @@ def cmd_practice_recordings(args: argparse.Namespace) -> int:
                 raise ValueError("Recording outbox is incomplete. Restore or use a fresh queue")
             if checkpoint.exists() and args.practice_id is not None:
                 raise ValueError("use a separate queue for individual recordings")
-            dsn = _recording_destination(path, args.stage_only)
             outbox = OutboxStore(str(path))
             resources.callback(outbox.close)
+            dsn = FactCursor(outbox, TARGET, checkpoint).destination(args.stage_only)
 
             def collect() -> dict[str, Any]:
                 if args.follow:

@@ -8,6 +8,11 @@ from pathlib import Path
 SQL = "tests.integration.seekdb.test_sql_concurrency"
 ROLES = "tests.integration.seekdb.test_fact_roles"
 REQUIRED = {
+    (SQL, "test_immutable_fact_conflict_rolls_back_sibling_writes"),
+    *(
+        (SQL, f"test_live_fact_followers_recover_without_manual_flush[{feed}]")
+        for feed in ("receipt", "recording")
+    ),
     (
         "tests.storage.test_physical_backup",
         "test_recovery_aborts_on_destination_mismatch_and_after_full_disk",

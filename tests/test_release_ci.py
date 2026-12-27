@@ -166,6 +166,12 @@ def test_seekdb_gate_requires_each_critical_case_once(tmp_path, mode):
         "tests.integration.seekdb.test_sql_concurrency",
         "test_advice_citations_and_attempts_survive_reconnect",
     ) in REQUIRED
+    for feed in ("receipt", "recording"):
+        assert (
+            "tests.integration.seekdb.test_sql_concurrency",
+            f"test_live_fact_followers_recover_without_manual_flush[{feed}]",
+        ) in REQUIRED
+    assert any("immutable_fact_conflict" in case.get("name") for case in suite)
     assert any("knowledge_usage_ledger_failure" in case.get("name") for case in suite)
     assert any("stop_and_ledger_replay" in case.get("name") for case in suite)
     assert any("exact_receipt_isolation" in case.get("name") for case in suite)

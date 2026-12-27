@@ -276,6 +276,23 @@ The second command uses the SeekDB SQL DSN in `ROSCLAW_SEEKDB_URL`. It reports
 pending retries and dead letters. After a successful staging run, use the
 reported `last_sequence` with the same source and scope to resume scanning.
 
+### Follow committed daemon receipts
+
+Enable the daemon export with `--receipt-feed-dir` and `--receipt-feed-scope`.
+Use a dedicated daemon-owned directory with mode 0750. Give the follower
+read access via the group and configure the expected numeric daemon UID
+in `DAEMON_UID`. Keep the delivery directory private to the follower (0700).
+With `ROSCLAW_SEEKDB_URL` set for the scoped writer, run
+
+```bash
+rosclaw db receipt-facts --feed ./receipt-feed --feed-owner-uid "$DAEMON_UID" \
+  --scope site-a --outbox ./receipt-queue/outbox.sqlite --follow
+```
+
+The feed contains projections of terminal receipts. Its sequence numbers
+also cover other ledger events. Verify row counts and content separately
+from the [delivery watermark](#follow-sealed-recordings).
+
 ### Try Core in Docker Compose
 
 From a clean 1.5 checkout on a Linux Docker host, run the following with
@@ -716,7 +733,7 @@ and sessions without MCAP have no searchable recording. The follower
 checks up to 16 commits per page. A failed integrity check stops the
 follower at that recording. Repair from trusted evidence before restarting.
 
-Both this command and [receipt delivery](docs/ROSCLAWD.md) write newline-delimited
+Both this command and [receipt delivery](#follow-committed-daemon-receipts) write newline-delimited
 JSON progress under `--follow`. `last_sequence` counts staged recording commits
 or identifies the last staged ledger sequence, respectively. `indexed_through`
 reports that position only after SQL has acknowledged the queue with no
@@ -733,7 +750,14 @@ write, or after a restart, the persisted retry schedule still applies
 crashed worker must wait for lease expiry.
 
 Restart with the same root, scope, index options, database and queue.
-Keep the queue alongside its cursor and destination binding. After catalog
+Keep the queue alongside its cursor and destination binding. Each follower
+records the position in the delivery queue before publishing the cursor
+file. On restart it can finish an interrupted cursor update. An older queue
+paired with a newer cursor stops delivery. For upgrades from builds without
+queue checkpoints, keep the old files for recovery and replay the full
+retained source into a new dedicated queue. Do not copy or edit a cursor
+to skip history. If history is incomplete, restore the missing source
+before replay and reconcile outstanding deliveries separately. After catalog
 replacement, compaction, or loss of queue state, replay the complete
 retained source into a fresh queue with identical settings. Repeated IDs
 with identical content reconcile. Changed content is rejected. Keep the

@@ -115,15 +115,16 @@ def test_legacy_page_hash_is_stable_and_new_faults_require_an_attested_primary_c
     assert primary_fault([{"code": [code]}]) is None
 
 
-def test_lost_enqueue_ack_replays_same_fact_and_scope_mismatch_does_not_advance(tmp_path, feed):
+def test_lost_enqueue_ack_replays_same_fact_and_scope_mismatch_does_not_advance(tmp_path, feed, monkeypatch):
     checkpoint = tmp_path / "queue" / "checkpoint"
     checkpoint.parent.mkdir(mode=0o700)
     queue = OutboxStore(str(checkpoint.parent / "outbox.db"))
 
-    class LoseAck:
-        def enqueue(self, *args, **kwargs):
-            queue.enqueue(*args, **kwargs)
-            raise OSError("lost enqueue acknowledgement")
+    enqueue = queue.enqueue
+
+    def lose_ack(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise OSError("lost enqueue acknowledgement")
 
     with DaemonLedger(tmp_path / "private" / "ledger") as ledger:
         append_receipt(ledger, "first")
@@ -131,8 +132,9 @@ def test_lost_enqueue_ack_replays_same_fact_and_scope_mismatch_does_not_advance(
             assert publisher.publish_page()
     with pytest.raises(ValueError, match="scope"):
         stage(feed, queue, checkpoint, scope="site-b")
-    with pytest.raises(OSError, match="lost enqueue"):
-        stage(feed, LoseAck(), checkpoint)
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="lost enqueue"):
+        patch.setattr(queue, "enqueue", lose_ack)
+        stage(feed, queue, checkpoint)
     assert not checkpoint.exists()
     assert stage(feed, queue, checkpoint)["staged"] == 1
     assert len(queue.claim(owner="fixture")) == 1

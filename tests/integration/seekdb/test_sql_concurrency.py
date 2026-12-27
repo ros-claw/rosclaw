@@ -2622,3 +2622,124 @@ def test_stop_and_ledger_replay_while_receipt_insert_is_blocked(
         assert flush_daemon_receipts(fresh, store)["delivered"] == 1
         assert store.query("daemon_receipt_facts") == [record.payload]
     assert dispatched == [action.action_id]
+
+
+@pytest.mark.parametrize("feed", ["receipt", "recording"])
+def test_live_fact_followers_recover_without_manual_flush(
+    store, tmp_path, feed, monkeypatch, record_property
+):
+    """Refuse writer TCP connections while new local facts arrive, then restore the route."""
+    import json
+    import socket
+    from contextlib import closing
+
+    import pymysql
+
+    from rosclaw.daemon.ledger import DaemonLedger
+    from rosclaw.daemon.receipt_feed import ReceiptFeedPublisher
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage import fact_delivery
+    from rosclaw.storage.outbox import OutboxStore
+    from tests.storage.test_live_daemon_receipt_feed import append_receipt
+    from tests.storage.test_practice_recording_facts import _record
+
+    positions = []
+    root = tmp_path / "input"
+    if feed == "receipt":
+        root.mkdir()
+        root.chmod(0o750)
+        table, field = "daemon_receipt_facts", "action_id"
+        args = ["receipt-facts", "--feed", str(root), "--feed-owner-uid", str(os.geteuid())]
+
+        def append(key):
+            with (
+                DaemonLedger(tmp_path / "private" / "db") as ledger,
+                ReceiptFeedPublisher(ledger, root, scope_id="lab") as publisher,
+            ):
+                positions.append(append_receipt(ledger, key).sequence)
+                while publisher.publish_page():
+                    pass
+
+    else:
+        table, field = "practice_recording_facts", "practice_id"
+        args = ["practice-recordings", "--data-root", str(root), "--index-chunks"]
+
+        def append(key):
+            _record(root, practice_id=key)
+            positions.append(len(positions) + 1)
+
+    path = tmp_path / "delivery" / "facts"
+    command = ["db", *args, "--follow", "--scope", "lab", "--outbox"]
+    route_up = threading.Event()
+    connect = pymysql.connect
+    main = threading.get_ident()
+    refused = []
+
+    def route(**kwargs):
+        # Only the writer loses connectivity. Keep the observer on the real server.
+        if not route_up.is_set() and threading.get_ident() != main:
+            kwargs["port"] = port
+            try:
+                return connect(**kwargs)
+            except pymysql.OperationalError as exc:
+                refused.append(exc.args[0])
+                raise
+        return connect(**kwargs)
+
+    keys = ["one", "two", "three"]
+    append(keys[0])
+    generated = 1
+    restored = None
+    end = time.monotonic() + 35
+
+    def observe(line, **kwargs):
+        nonlocal generated, restored
+        status = json.loads(line)
+        stats = status["outbox"]
+        assert time.monotonic() < end, status
+        assert not stats["dead_letters"]
+        if stats["total"]:
+            assert status["indexed_through"] is None
+        if not route_up.is_set():
+            assert status["indexed_through"] is None
+            assert stats["total"] == generated
+            if stats["retry"] == generated:
+                if generated < len(keys):
+                    append(keys[generated])
+                    generated += 1
+                else:
+                    assert store.query(table) == []
+                    assert len(refused) >= generated and set(refused) == {2003}
+                    assert stats["oldest_unacknowledged_sec"] > 0
+                    record_property("backlog", stats["total"])
+                    record_property("outage_age_s", stats["oldest_unacknowledged_sec"])
+                    restored = time.monotonic()
+                    route_up.set()
+        elif status["indexed_through"] is not None:
+            assert status["indexed_through"] == status["last_sequence"] == positions[-1]
+            assert stats["oldest_unacknowledged_sec"] is None
+            assert stats["delivered"] == len(keys)
+            raise KeyboardInterrupt
+
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    monkeypatch.setattr(fact_delivery, "print", observe, raising=False)
+    with socket.socket() as closed, monkeypatch.context() as fault:
+        closed.bind(("127.0.0.1", 0))  # Reserve a loopback port without listening.
+        port = closed.getsockname()[1]
+        fault.setattr(pymysql, "connect", route)
+        assert _dispatch([*command, str(path)]) == 0
+    assert restored is not None
+    record_property("recovery_s", round(time.monotonic() - restored, 3))
+    with closing(OutboxStore(str(path))) as queue:
+        expected = sorted((row.payload for row in queue.records()), key=lambda r: r[field])
+    assert [row[field] for row in expected] == sorted(keys)
+    for replay in (None, path, path.with_name("new")):
+        if replay is not None:
+            assert _dispatch([*command, str(replay)]) == 0
+        rows = sorted(store.query(table), key=lambda r: r[field])
+        assert rows == expected
+    record_property("verified_unique_facts", len(rows))
+    record_property("indexed_through", positions[-1])
+    from rosclaw.storage.outbox import _canonical_sha256
+
+    record_property("sql_sha256", _canonical_sha256({"rows": rows}))

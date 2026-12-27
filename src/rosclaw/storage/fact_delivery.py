@@ -92,6 +92,80 @@ def save_cursor(path: Path, data: dict[str, Any]) -> None:
             temporary.unlink(missing_ok=True)
 
 
+class FactCursor:
+    """Couple a feed position to its durable queue under the delivery lock.
+
+    The queue commits first. A crash before rename leaves exactly one recoverable
+    predecessor. A newer external cursor must never fast-forward a restored queue.
+    """
+
+    def __init__(self, outbox: OutboxStore, target: str, path: Path) -> None:
+        self.outbox = outbox
+        self.target = target
+        self.path = private_queue(path, create=True)
+        self.saved: dict[str, Any] | None = None
+        self._raw: str | None = None
+        outbox.connect()
+        info = private_queue(outbox.path, create=False).stat()
+        self.queue = [info.st_dev, info.st_ino]
+        row = outbox.checkpoint(target)
+        external = None
+        if self.path.exists():
+            if self.path.stat().st_size > 2048:
+                raise ValueError("oversized fact checkpoint")
+            external = self.path.read_text(encoding="utf-8")
+        if row is None:
+            if external is not None:
+                raise ValueError(
+                    "unbound checkpoint or replaced outbox. Replay the retained feed into a fresh queue"
+                )
+            return
+        self._raw, previous = row
+        data = json.loads(self._raw)
+        if (
+            not isinstance(data, dict)
+            or "destination" not in data
+            or data.get("queue") != self.queue
+        ):
+            raise ValueError("invalid checkpoint or replaced outbox. Replay into a fresh queue")
+        if data["destination"] is not None and data["destination"] != self._destination():
+            raise ValueError("fact outbox destination is incomplete or changed")
+        if external != self._raw:
+            digest = hashlib.sha256(external.encode()).hexdigest() if external is not None else None
+            if previous != digest:
+                raise ValueError(
+                    "fact checkpoint and queue disagree. Restore both or replay into a fresh queue"
+                )
+            save_cursor(self.path, data)
+        self.saved = data
+
+    def _destination(self) -> str | None:
+        binding = private_queue(destination_binding(self.outbox.path), create=True)
+        if not binding.exists():
+            return None
+        if binding.stat().st_size != 64:
+            raise ValueError("invalid fact destination binding")
+        return binding.read_text(encoding="ascii")
+
+    def destination(self, stage_only: bool) -> str | None:
+        if stage_only:
+            return None
+        dsn = bind_sql_destination(self.outbox.path, os.getenv("ROSCLAW_SEEKDB_URL"))
+        if self.saved is not None and self.saved["destination"] is None:
+            self.save(self.saved)
+        return dsn
+
+    def save(self, data: dict[str, Any]) -> None:
+        destination = self._destination()
+        if self.saved and self.saved["destination"] not in (None, destination):
+            raise ValueError("fact outbox destination is incomplete or changed")
+        data = {**data, "queue": self.queue, "destination": destination}
+        raw = json.dumps(data, sort_keys=True)
+        self.outbox.advance_checkpoint(self.target, raw, self._raw)
+        save_cursor(self.path, data)
+        self._raw, self.saved = raw, data
+
+
 def lock_delivery(outbox_path: Path, resources: ExitStack) -> None:
     lock_fd = os.open(
         outbox_path.with_suffix(outbox_path.suffix + ".delivery.lock"),

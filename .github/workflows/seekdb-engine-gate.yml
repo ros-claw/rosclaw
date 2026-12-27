@@ -17,6 +17,7 @@ on:
     paths:
       - "scripts/seekdb/**"
       - "src/rosclaw/storage/**"
+      - "src/rosclaw/practice/**"
       - "src/rosclaw/knowledge/**"
       - "tests/knowledge/**"
       - "src/rosclaw/embedding/**"
@@ -57,7 +58,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install rosclaw + deps
-        run: uv pip install -e ".[dev,seekdb]" -e ./packages/rosclaw-sandbox-mujoco --system
+        run: uv pip install -e ".[dev,seekdb,recording]" -e ./packages/rosclaw-sandbox-mujoco --system
 
       - name: Install pinned SeekDB 1.4.0 deb (SHA256-verified)
         run: sudo -n true 2>/dev/null; scripts/seekdb/install_1_4.sh

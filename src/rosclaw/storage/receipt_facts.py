@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import json
 import os
 import sqlite3
 import sys
@@ -23,13 +22,12 @@ from rosclaw.daemon.receipt_feed import (
     validate_scope,
 )
 from rosclaw.storage.fact_delivery import (
-    bind_sql_destination,
+    FactCursor,
     destination_binding,
     drain_facts,
     fact_retry_limit,
     lock_delivery,
     private_queue,
-    save_cursor,
 )
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 
@@ -129,7 +127,7 @@ def stage_live_receipt_feed(
     *,
     owner_uid: int,
     scope_id: str,
-    outbox: ReceiptQueue,
+    outbox: OutboxStore,
     checkpoint: Path,
     max_pages: int = 64,
 ) -> dict[str, Any]:
@@ -151,6 +149,7 @@ def stage_live_receipt_feed(
         )
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            progress = FactCursor(outbox, TARGET, checkpoint)
             first = ReceiptFeedPage.open(directory_fd, owner_uid, 0)
             if first is None:
                 if checkpoint.exists():
@@ -165,13 +164,10 @@ def stage_live_receipt_feed(
                 "previous_cursor": None,
                 "page_digest": None,
             }
-            if checkpoint.exists():
-                if checkpoint.stat().st_size > 2048:
-                    raise ValueError("receipt checkpoint exceeded byte limit")
-                data = json.loads(checkpoint.read_text())
+            data = progress.saved
+            if data is not None:
                 if (
-                    not isinstance(data, dict)
-                    or data.keys() != stored.keys()
+                    data.keys() != stored.keys() | {"queue", "destination"}
                     or data["source_id"] != first.source_id
                     or data["scope_id"] != scope_id
                     or type(data["last_sequence"]) is not int
@@ -186,7 +182,7 @@ def stage_live_receipt_feed(
                     or previous.through_sequence != data["last_sequence"]
                 ):
                     raise ValueError("checkpoint receipt page is missing or changed")
-                stored = data
+                stored = {key: data[key] for key in stored}
             cursor = stored["last_sequence"]
             for _ in range(max_pages):
                 page = (
@@ -212,7 +208,7 @@ def stage_live_receipt_feed(
                     page_digest=page.digest,
                 )
                 cursor = page.through_sequence
-                save_cursor(checkpoint, stored)
+                progress.save(stored)
             return {"source_id": first.source_id, "last_sequence": cursor, "staged": staged}
         finally:
             os.close(lock_fd)
@@ -415,13 +411,9 @@ def _use_receipt_outbox(
         raise ValueError("Enable PowerContext with a fresh outbox and replay the available feed")
     if not pc_enabled and not args.stage_only and pc_binding.exists():
         raise ValueError("This receipt outbox requires its configured PowerContext delivery")
-    dsn = None
-    if not args.stage_only:
-        dsn = bind_sql_destination(outbox_path, os.getenv("ROSCLAW_SEEKDB_URL"))
     outbox = OutboxStore(str(outbox_path))
     resources.callback(outbox.close)
-    # Empty pages can also advance the cursor. Create the durable queue first.
-    outbox.connect()
+    dsn = FactCursor(outbox, TARGET, checkpoint).destination(args.stage_only)
 
     def stage() -> dict[str, Any]:
         if args.feed is not None:
