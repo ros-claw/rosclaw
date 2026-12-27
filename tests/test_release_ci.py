@@ -162,6 +162,10 @@ def test_seekdb_gate_requires_each_critical_case_once(tmp_path, mode):
     suite = ET.SubElement(root, "testsuite")
     for module, name in sorted(REQUIRED):
         ET.SubElement(suite, "testcase", classname=module, name=name)
+    assert (
+        "tests.integration.seekdb.test_sql_concurrency",
+        "test_advice_citations_and_attempts_survive_reconnect",
+    ) in REQUIRED
     assert any("knowledge_usage_ledger_failure" in case.get("name") for case in suite)
     assert any("stop_and_ledger_replay" in case.get("name") for case in suite)
     assert any("exact_receipt_isolation" in case.get("name") for case in suite)

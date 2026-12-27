@@ -257,6 +257,93 @@ def test_knowledge_usage_events(store):
     assert store.count("knowledge_usage_events", {}) == 1
 
 
+def test_advice_citations_and_attempts_survive_reconnect(store):
+    """Inspect durable rows after failed coverage, retry, replay and a revoked dependency."""
+    from types import SimpleNamespace
+
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2
+    from rosclaw.knowledge.facade import KnowledgeFacade
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+    from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
+    from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker
+    from tests.knowledge.conftest import FakeHow, FakeKnow, make_reference_pack
+
+    pack = make_reference_pack()
+    first = pack.items[0]
+    second = first.model_copy(deep=True)
+    second.rank = 2
+    second.knowledge_unit_ids = ["unit_2"]
+    second.evidence_refs[0].evidence_id = "ev_2"
+    pack.items.append(second)
+    support = pack.model_copy(deep=True, update={"reference_pack_id": "support"})
+    sources = {"pack_1": pack, "support": support}
+    know = FakeKnow(pack)
+    know.get_reference_pack = sources.get
+    how = FakeHow(pack, know)
+    recommendation = AdviceRecommendationV2(
+        action_type="inspect",
+        description="check",
+        rationale="scope",
+        knowledge_unit_ids=["unit_1", "unit_2"],
+        evidence_refs=first.evidence_refs.copy(),
+    )
+
+    def advise(req):
+        result = how.advise(req)
+        result.recommendations = [recommendation]
+        return result
+
+    facade = KnowledgeFacade(SimpleNamespace(know=know, how=SimpleNamespace(advise=advise)))
+    tracker = KnowledgeUsageTracker(None, facade, usage_ledger=KnowledgeUsageLedger(store))
+    tracker.subscribe()
+    request = {
+        "request_id": "r",
+        "mode": "consult",
+        "query": "q",
+        "context": {"runtime": {"task": "current"}},
+    }
+    try:
+        refs = {}
+        for attempt, required in (("A", (support,)), ("B", ())):
+            _, refs[attempt] = facade.tracked_reference_pack(
+                query="q",
+                context={},
+                scope="site",
+                attempt=attempt,
+                role="r",
+                required_packs=required,
+            )
+            assert refs[attempt] is not None
+        with pytest.raises(KnowUnavailableError):
+            facade.advise(request, usage=refs["B"])
+        assert not store.query("knowledge_usage_events", {"verdict": "advised"})
+        recommendation.evidence_refs.extend(second.evidence_refs)
+        del sources["support"]
+        with pytest.raises(KnowUnavailableError):
+            facade.advise(request, usage=refs["A"])
+        for _ in range(2):
+            assert facade.advise(request, usage=refs["B"]).advice_id == "advice_1"
+    finally:
+        tracker.unsubscribe()
+
+    store.disconnect()
+    store.connect()
+    rows = store.query("knowledge_usage_events")
+    expected = {
+        (attempt, refs[attempt].key, unit, "presented", None)
+        for attempt in refs
+        for unit in ("unit_1", "unit_2")
+    }
+    expected.update(
+        ("B", refs["B"].key, unit, "advised", "advice_1") for unit in ("unit_1", "unit_2")
+    )
+    assert len(rows) == len(expected)
+    assert {
+        (r["task_id"], r["usage_id"], r["knowledge_unit_id"], r["verdict"], r["advice_id"])
+        for r in rows
+    } == expected
+
+
 def test_withdrawn_support_cannot_credit_an_outcome_after_verification(store):
     """A late withdrawal must leave only presentation and adoption in SQL."""
     from types import SimpleNamespace

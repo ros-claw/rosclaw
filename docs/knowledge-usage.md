@@ -61,6 +61,19 @@ without naming a unit. A multi-unit claim needs explicit citations.
 If any claim fails, the facade withholds the entire response and records
 no advised units. The agent tool returns `unavailable`.
 
+The facade starts watching for conflicting source observations before it
+calls How. A later reissue cannot validate a response that crossed a known
+withdrawal, including when reading a saved explanation.
+
+Supplying `usage=ref` also requires a live handle for the returned pack
+and a successful check of all its required sources. The facade withholds
+scoped advice when that check fails or the ledger cannot confirm a write.
+A transient read failure allows retry with the original handle. An exact
+replay of a recorded recommendation produces no extra ledger rows. A
+different request or changed advice needs a new presentation. The tracker
+keeps a private digest of the request and response, excluding the generation
+time, cache flag and age. Unscoped reads never create attribution.
+
 ## Ledger failures
 
 The tracker commits all units of one presentation, recommendation or

@@ -740,3 +740,49 @@ def test_each_recommendation_must_support_all_its_units(reference_pack, monkeypa
         "unit_1": 1,
         "unit_2": 1,
     }
+
+
+@pytest.mark.parametrize("conflict", ["recommendation", "advice_id", "task", "query", "ledger"])
+def test_scoped_advice_replay_cannot_replace_a_claim(reference_pack, monkeypatch, conflict):
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+
+    s = setup_usage(reference_pack)
+    ref = take(s)
+    how = s.facade.manager.how
+    advise = how.advise
+    claim = AdviceRecommendationV2(
+        action_type="inspect", description="first", rationale="r", knowledge_unit_ids=["unit_1"]
+    )
+    advice_id = "advice_1"
+
+    def recommend(req):
+        bundle = advise(req)
+        bundle.advice_id = advice_id
+        bundle.recommendations = [claim]
+        return bundle
+
+    monkeypatch.setattr(how, "advise", recommend)
+    request = {
+        "request_id": "r",
+        "mode": "consult",
+        "query": "q",
+        "context": {"runtime": {"task": "A"}},
+    }
+    if conflict == "ledger":
+        monkeypatch.setattr(s.ledger, "record_batch", lambda *args, **kwargs: False)
+    else:
+        s.facade.advise(request, usage=ref)
+        s.facade.advise(request, usage=ref)
+        if conflict == "recommendation":
+            claim.description = "replacement"
+        elif conflict == "advice_id":
+            advice_id = "replacement"
+        elif conflict == "task":
+            request["context"]["runtime"]["task"] = "B"
+        else:
+            request["query"] = "other"
+    with pytest.raises(KnowUnavailableError):
+        s.facade.advise(request, usage=ref)
+    assert s.ledger.aggregate()["unit_1"]["advised_count"] == int(conflict != "ledger")
+    assert s.tracker.tracked_count == int(conflict != "ledger")

@@ -13,7 +13,12 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
-from .contracts import HowAdviceBundleV2, KnowledgeUsageFeedbackV1, ReferencePackV2
+from .contracts import (
+    HowAdviceBundleV2,
+    HowAdviceRequestV2,
+    KnowledgeUsageFeedbackV1,
+    ReferencePackV2,
+)
 from .feedback_adapter import FeedbackRejectedError, build_usage_feedback
 
 
@@ -105,6 +110,7 @@ class _Usage:
     sequence: int
     dependencies: tuple[tuple[str, str], ...]
     advice: dict[str, str] = field(default_factory=dict)
+    advice_digest: str = ""
     episode: str = ""
     adopted: frozenset[str] = frozenset()
     # None until settlement. An empty outbox still needs a final dependency read.
@@ -330,9 +336,21 @@ class KnowledgeUsageTracker:
             except Exception:
                 self.stats["diagnostic_failed"] += 1
 
-    def advised(self, ref: UsageRef, advice: HowAdviceBundleV2) -> bool:
-        if advice.abstained or advice.reference_pack_stale or not self._current(ref):
+    def advised(
+        self, ref: UsageRef, advice: HowAdviceBundleV2, *, request: HowAdviceRequestV2
+    ) -> bool:
+        """Accept an in-scope response, recording only the first recommendation."""
+        if advice.reference_pack_stale or not self._current(ref):
             return False
+        # The same ID may be reused for another question or recommendation.
+        # Retain no private text. Cache metadata and generation time can vary.
+        digest = _digest(
+            request.model_dump(mode="json"),
+            advice.model_dump(
+                mode="json",
+                exclude={"created_at", "reference_pack_cached", "reference_pack_age_seconds"},
+            ),
+        )
         with self._lock:
             use = self._get(ref)
             if not use or use.episode or advice.reference_pack_id != use.pack:
@@ -343,8 +361,13 @@ class KnowledgeUsageTracker:
                 if r.action_type != "abstain"
                 for u in r.knowledge_unit_ids
             }
-            if not units or not units <= use.units or use.advice:
+            if not units <= use.units:
                 return False
+            if use.advice:
+                return use.advice_digest == digest
+            if advice.abstained or not units:
+                return True
+            use.advice_digest = digest
             use.advice = dict.fromkeys(units, advice.advice_id)
             return self._record(use, [(unit, "advised") for unit in sorted(units)])
 

@@ -735,3 +735,115 @@ def test_decision_citations_are_checked_per_unit_on_both_paths(service, accepted
         assert not s.facade.active_references()["reference_pack_ids"]
     else:
         assert result["explanation"] == s.facade.how_explain("advice_1")
+
+
+@pytest.mark.parametrize("entry", ["advice", "explain"])
+@pytest.mark.parametrize("change", ["denied", "renewed", "revision", "unrelated", "stable"])
+def test_how_response_cannot_cross_a_know_conflict(service, entry, change):
+    """How may return a buffered response after an earlier reference was withdrawn."""
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+    from tests.knowledge.conftest import FakeHow
+
+    s = service
+    how = FakeHow(s.pack, s.facade.manager.know)
+    tools = KnowledgeAgentTools(s.facade)
+    renewed = []
+
+    def during_request():
+        if change == "stable":
+            return
+        if change == "revision":
+            s.pack.items[0].source_version = "replacement"
+        else:
+            key = "other" if change == "unrelated" else "pack_1"
+            s.reads[key] = 410
+            assert s.facade.get_reference_pack(key) is None
+            s.reads.clear()
+        if change in {"renewed", "revision"}:
+            renewed.append(present(s, "new"))
+            # A lagging replica serves the previous text for the next lookup.
+            s.pack.items[0].source_version = "commit:abc"
+
+    def advise(req):
+        result = how.advise(req)
+        during_request()
+        return result
+
+    def explain(key):
+        during_request()
+        return {"advice_id": key, "reference_pack_id": "pack_1", "mode": "consult"}
+
+    s.facade.manager.how = SimpleNamespace(
+        advise=advise, explain=explain, submit_feedback=s.facade.manager.how.submit_feedback
+    )
+    valid = change in {"unrelated", "stable"}
+    if entry == "advice":
+        response = tools.call(
+            "rosclaw_how_advice",
+            {
+                "request_id": "r",
+                "mode": "consult",
+                "query": "q",
+                "context": {"runtime": {"task": "current"}},
+            },
+        )
+        if valid:
+            assert response["advice_id"] == "advice_1"
+        else:
+            assert response == {"status": "unavailable"}
+    elif valid:
+        assert s.facade.how_explain("advice_1")["reference_pack_id"] == "pack_1"
+    else:
+        with pytest.raises(KnowUnavailableError):
+            s.facade.how_explain("advice_1")
+    if change == "revision":
+        s.pack.items[0].source_version = "replacement"
+    if renewed:
+        assert s.facade.active_references()["reference_pack_ids"] == ["pack_1"]
+        assert finish(s, renewed[0])
+    elif not valid:
+        assert not s.facade.active_references()["reference_pack_ids"]
+
+
+@pytest.mark.parametrize("fault", [404, 503, "revision", "wrong_handle", "unsubscribed"])
+def test_scoped_advice_requires_current_dependencies(service, monkeypatch, fault):
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+    from tests.knowledge.conftest import FakeHow
+
+    s = service
+    s.facade.manager.how = FakeHow(s.pack, s.facade.manager.know)
+    support = s.pack.model_copy(deep=True, update={"reference_pack_id": "support"})
+    s.packs["support"] = support
+    _, ref = s.facade.tracked_reference_pack(
+        query="q", context={}, scope="site", attempt="one", role="r", required_packs=(support,)
+    )
+    assert ref
+    request = {
+        "request_id": "r",
+        "mode": "consult",
+        "query": "q",
+        "context": {"runtime": {"task": "current"}},
+    }
+    if fault == "wrong_handle":
+        from dataclasses import replace
+
+        ref = replace(ref, attempt="two")
+    elif fault == "unsubscribed":
+        s.tracker.unsubscribe()
+    elif fault == "revision":
+        support.items[0].source_version = "replacement"
+    else:
+        s.reads["support"] = fault
+    published = []
+    monkeypatch.setattr(s.facade.events, "publish", lambda topic, data: published.append(topic))
+    with pytest.raises(KnowUnavailableError):
+        s.facade.advise(request, usage=ref)
+    assert not published and not s.sent
+    if fault == 503:
+        s.reads.clear()
+        assert s.facade.advise(request, usage=ref).advice_id == "advice_1"
+        assert published == ["how.advice.created"]
+    if fault in {404, "revision"}:
+        s.reads.clear()
+        assert not s.tracker.adopt(ref, episode="ep", units=["a"])
+    assert s.facade.advise(request).advice_id == "advice_1"

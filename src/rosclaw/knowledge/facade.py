@@ -171,9 +171,11 @@ class KnowledgeFacade:
         return pack, ref
 
     def get_reference_pack(self, reference_pack_id: str) -> ReferencePackV2 | None:
+        return self._read_reference(reference_pack_id, self.workspace.checkpoint())
+
+    def _read_reference(self, reference_pack_id: str, displayed: int) -> ReferencePackV2 | None:
         tracker = self.usage_tracker
         through = tracker.checkpoint() if tracker else 0
-        displayed = self.workspace.checkpoint()
         try:
             pack = self.manager.know.get_reference_pack(reference_pack_id)
         except (ValueError, OSError) as exc:
@@ -198,6 +200,9 @@ class KnowledgeFacade:
             if isinstance(request, HowAdviceRequestV2)
             else HowAdviceRequestV2.model_validate(request)
         )
+        # How can buffer a response across a withdrawal or a new presentation.
+        # Start the conflict check before either service runs.
+        displayed = self.workspace.checkpoint()
         advice = self.manager.how.advise(request)
         if (
             advice.mode != request.mode
@@ -206,12 +211,15 @@ class KnowledgeFacade:
         ):
             raise KnowUnavailableError("advice does not match the current request")
         if advice.reference_pack_id or not advice.abstained or advice.recommendations:
-            displayed = self.workspace.checkpoint()
-            pack = self._advice_source(advice.reference_pack_id)
+            pack = self._advice_source(advice.reference_pack_id, displayed)
             for suggestion in advice.recommendations:
                 _check_citations(pack, suggestion.knowledge_unit_ids, suggestion.evidence_refs)
             if advice.explanation is not None:
                 self._check_explanation(advice.advice_id, advice.explanation, pack, advice.mode)
+            if usage is not None:
+                tracker = self.usage_tracker
+                if tracker is None or not tracker.advised(usage, advice, request=request):
+                    raise KnowUnavailableError("advice usage unavailable")
             if not self.workspace.observe_pack(pack, through=displayed):
                 raise KnowUnavailableError("superseded advice source")
         elif advice.explanation is not None and (
@@ -222,8 +230,6 @@ class KnowledgeFacade:
             or advice.explanation.mode != advice.mode
         ):
             raise KnowUnavailableError("unbound advice explanation")
-        if usage is not None and self.usage_tracker is not None:
-            self.usage_tracker.advised(usage, advice)
         topic = "how.advice.abstained" if advice.abstained else "how.advice.created"
         self.events.publish(
             topic,
@@ -274,8 +280,8 @@ class KnowledgeFacade:
     def how_doctor(self) -> dict[str, Any]:
         return self.manager.how.doctor()
 
-    def _advice_source(self, key: str | None) -> ReferencePackV2:
-        pack = self.get_reference_pack(key) if key else None
+    def _advice_source(self, key: str | None, displayed: int) -> ReferencePackV2:
+        pack = self._read_reference(key, displayed) if key else None
         if pack is None or pack.stale:
             raise KnowUnavailableError("advice source unavailable")
         return pack
@@ -294,8 +300,9 @@ class KnowledgeFacade:
             _check_citations(pack, decision.knowledge_unit_ids, decision.evidence_ids)
 
     def how_explain(self, advice_id: str) -> dict[str, Any]:
+        displayed = self.workspace.checkpoint()
         explanation = HowExplanationV1.model_validate(self.manager.how.explain(advice_id))
-        pack = self._advice_source(explanation.reference_pack_id)
+        pack = self._advice_source(explanation.reference_pack_id, displayed)
         self._check_explanation(advice_id, explanation, pack, explanation.mode)
         return explanation.model_dump(mode="json")
 
