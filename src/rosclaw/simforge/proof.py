@@ -42,7 +42,12 @@ class CounterfactualMetric:
     def __post_init__(self) -> None:
         if not _MODULE_RE.fullmatch(self.name):
             raise ValueError("counterfactual metric name must be a safe identifier")
-        if not math.isfinite(self.control) or not math.isfinite(self.treatment):
+        if not isinstance(self.lower_is_better, bool):
+            raise ValueError("counterfactual metric direction must be boolean")
+        if any(
+            isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x)
+            for x in (self.control, self.treatment)
+        ) or not math.isfinite(self.improvement):
             raise ValueError("counterfactual metrics must be finite")
 
     @property
@@ -67,10 +72,25 @@ class CounterfactualRun:
     treatment_ref: str
 
     def __post_init__(self) -> None:
-        if not self.control_run_id or not self.treatment_run_id:
+        if not all(
+            isinstance(x, bool)
+            for x in (
+                self.same_seed,
+                self.same_scenario,
+                self.same_body_hash,
+                self.decision_changed,
+                self.outcome_changed,
+            )
+        ):
+            raise ValueError("counterfactual flags must be boolean")
+        if not all(
+            isinstance(x, str) and x.strip() for x in (self.control_run_id, self.treatment_run_id)
+        ):
             raise ValueError("counterfactual run ids are required")
         if self.control_run_id == self.treatment_run_id:
             raise ValueError("control and treatment run ids must differ")
+        if self.control_ref == self.treatment_ref:
+            raise ValueError("control and treatment evidence must differ")
         if not self.metrics:
             raise ValueError("counterfactual evidence requires at least one metric")
         _validate_refs((self.control_ref, self.treatment_ref))
@@ -109,6 +129,8 @@ class FaultInjectionResult:
     def __post_init__(self) -> None:
         if not _MODULE_RE.fullmatch(self.name):
             raise ValueError("fault injection name must be a safe identifier")
+        if not isinstance(self.passed, bool):
+            raise ValueError("fault verdict must be boolean")
         _validate_refs((self.evidence_ref,))
 
 
@@ -129,6 +151,14 @@ class ModuleProof:
     def __post_init__(self) -> None:
         if not _MODULE_RE.fullmatch(self.module):
             raise ValueError("module name must be a safe identifier")
+        if self.schema_version != "rosclaw.module_proof.v1":
+            raise ValueError("unsupported module proof schema")
+        if not all(
+            isinstance(x, bool) for x in (self.invoked, self.output_valid, self.replay_verified)
+        ):
+            raise ValueError("module verification flags must be boolean")
+        if not all(isinstance(effect, str) and effect.strip() for effect in self.decision_impacts):
+            raise ValueError("decision effects must be nonempty strings")
         _validate_refs(self.input_refs)
         _validate_refs(self.output_refs)
         if self.output_valid and not self.output_refs:
@@ -200,7 +230,9 @@ class ProofBundle:
     schema_version: str = "rosclaw.proof_bundle.v1"
 
     def __post_init__(self) -> None:
-        if not self.run_id or not self.task_id:
+        if self.schema_version != "rosclaw.proof_bundle.v1":
+            raise ValueError("unsupported proof bundle schema")
+        if not all(isinstance(x, str) and x.strip() for x in (self.run_id, self.task_id)):
             raise ValueError("proof bundle run_id and task_id are required")
         if not _sha256_ref(self.body_snapshot_hash):
             raise ValueError("proof bundle requires a sha256 body snapshot hash")
@@ -212,6 +244,25 @@ class ProofBundle:
         if len(modules) != len(set(modules)):
             raise ValueError("proof bundle modules must be unique")
         _validate_refs((self.evidence_root_ref,))
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> ProofBundle:
+        """Recover the inputs and recompute every derived field, including each E-level."""
+        try:
+            bundle = cls(
+                schema_version=value["schema_version"],
+                run_id=value["run_id"],
+                task_id=value["task_id"],
+                body_snapshot_hash=value["body_snapshot_hash"],
+                candidate_hash=value["candidate_hash"],
+                evidence_root_ref=value["evidence_root_ref"],
+                proofs=tuple(_parse_module_proof(item) for item in value["proofs"]),
+            )
+            if _hash_json(bundle.to_dict()) != _hash_json(value):
+                raise ValueError("proof fields differ from derived evidence")
+            return bundle
+        except (KeyError, TypeError, OverflowError) as exc:
+            raise ValueError("malformed proof bundle") from exc
 
     def require_levels(
         self,
@@ -252,6 +303,35 @@ class ProofBundle:
     @property
     def bundle_hash(self) -> str:
         return str(self.to_dict()["bundle_hash"])
+
+
+def _parse_module_proof(value: dict[str, Any]) -> ModuleProof:
+    run = value["counterfactual"]
+    counterfactual = None
+    if run is not None:
+        metrics = tuple(
+            CounterfactualMetric(
+                name=m["name"],
+                control=m["control"],
+                treatment=m["treatment"],
+                lower_is_better=m["lower_is_better"],
+            )
+            for m in run["metrics"]
+        )
+        counterfactual = CounterfactualRun(**{**run, "metrics": metrics})
+    return ModuleProof(
+        schema_version=value["schema_version"],
+        module=value["module"],
+        invoked=value["invoked"],
+        input_refs=tuple(value["input_refs"]),
+        output_refs=tuple(value["output_refs"]),
+        output_valid=value["output_valid"],
+        decision_impacts=tuple(value["decision_impact"]["effects"]),
+        counterfactual=counterfactual,
+        fault_injections=tuple(FaultInjectionResult(**f) for f in value["fault_injection"]),
+        replay_verified=value["replay_verified"],
+        replay_ref=value["replay_ref"],
+    )
 
 
 def _validate_refs(refs: tuple[str, ...]) -> None:

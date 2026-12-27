@@ -223,14 +223,7 @@ class StatisticalGateV3:
                 "G8",
                 bundles,
                 "P05 and CVaR robustness non-regression",
-                lambda bundle: (
-                    bundle.metrics.candidate_p05_robustness
-                    >= bundle.metrics.baseline_p05_robustness
-                    - self.policy.robustness_noninferiority_margin
-                    and bundle.metrics.candidate_cvar05_robustness
-                    >= bundle.metrics.baseline_cvar05_robustness
-                    - self.policy.robustness_noninferiority_margin
-                ),
+                self._robustness_passes,
                 evidence_verified=verified_bundles,
             ),
             self._check(
@@ -353,6 +346,38 @@ class StatisticalGateV3:
                 bundle.metrics.candidate_false_block_rate - bundle.metrics.baseline_false_block_rate
                 <= self.policy.max_false_block_increase + 1e-12,
             )
+        )
+
+    def _robustness_passes(self, bundle: EvaluationBundle) -> bool:
+        metrics = bundle.metrics
+        margin = self.policy.robustness_noninferiority_margin
+        return (
+            metrics.candidate_p05_robustness >= metrics.baseline_p05_robustness - margin
+            and metrics.candidate_cvar05_robustness >= metrics.baseline_cvar05_robustness - margin
+        )
+
+    def release_aggregate_passes(self, bundle: EvaluationBundle, partition: Partition) -> bool:
+        """Recheck reviewable G1–G9 and G11–G14 inputs without granting verification."""
+        minimum = {
+            Partition.VALIDATION: self.policy.min_validation_pairs,
+            Partition.HOLDOUT: self.policy.min_holdout_pairs,
+        }[partition]
+        metrics = bundle.metrics
+        delta = metrics.candidate_success_rate - metrics.baseline_success_rate
+        lower, upper = metrics.success_delta_ci95
+        return (
+            bundle.partition is partition
+            and bundle.paired_episodes >= minimum
+            and bundle.human_involvement.fully_autonomous
+            and all(asdict(bundle.attestation).values())
+            and lower - 1e-12 <= delta <= upper + 1e-12
+            and all(
+                abs(rate * bundle.paired_episodes - round(rate * bundle.paired_episodes)) < 1e-9
+                for name, rate in asdict(metrics).items()
+                if name.endswith("_rate")
+            )
+            and self._bundle_metrics_pass(bundle)
+            and self._robustness_passes(bundle)
         )
 
     def _metric_check(

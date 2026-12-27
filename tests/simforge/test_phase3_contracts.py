@@ -614,26 +614,22 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
         causal_loop=causal,
         output_root=tmp_path / "evaluation",
         source_checkout=_CHECKOUT,
-        validation_pairs=5,
-        holdout_pairs=5,
+        validation_pairs=200,
+        holdout_pairs=200,
         counterexample_pairs=2,
         root_seed=20260723,
     )
     assert causal.same_seed_retry_passed
     assert causal.memory_attempts_saved > 0
     assert causal.know_ablation.safety_override_admitted == 0
-    assert evaluation.validation.paired_episodes == 5
-    assert evaluation.holdout.paired_episodes == 5
+    assert evaluation.validation.paired_episodes == 200
+    assert evaluation.holdout.paired_episodes == 200
     assert evaluation.signed_holdout.verify(expected_public_key=evaluation.holdout_public_key)
     assert evaluation.candidate_a_rejection.decision == "REJECTED"
     assert not evaluation.candidate_a_rejection.sandbox_decision.allowed
     assert stat.S_IMODE((tmp_path / "evaluation" / "holdout-private.json").stat().st_mode) == 0o600
-    statistical_policy = GateV3Policy(
-        min_validation_pairs=5,
-        min_holdout_pairs=5,
-        min_stress_worlds=20,
-    )
-    stress = _verified_stress(causal.candidate_learned.candidate_hash, worlds=20)
+    statistical_policy = GateV3Policy()
+    stress = _verified_stress(causal.candidate_learned.candidate_hash, worlds=1000)
     stress_signer = tmp_path / "qualification-stress-private.pem"
     stress_key = tmp_path / "qualification-stress-public.pem"
     create_simforge_signing_key_pair(
@@ -676,14 +672,14 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
         candidate=regression,
         output_root=tmp_path / "regression-evaluation",
         source_checkout=_CHECKOUT,
-        validation_pairs=5,
-        holdout_pairs=5,
+        validation_pairs=200,
+        holdout_pairs=200,
         counterexample_pairs=2,
         root_seed=20260723,
         holdout_signing_key_path=tmp_path / "evaluation" / "holdout-signing.key",
         holdout_public_key=evaluation.holdout_public_key,
     )
-    regression_stress = _verified_stress(regression.candidate_hash, worlds=20)
+    regression_stress = _verified_stress(regression.candidate_hash, worlds=1000)
     summary = _stress_summary(regression.candidate_hash, shard_worlds=250)
     summary["attestation"] = sign_contact_push_stress(summary, private_key_path=stress_signer)
     regression_stress_fixture = json.dumps(summary).encode()
@@ -962,7 +958,7 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     assert source["candidate_digest"] == first.new_candidate_hash
     assert source["release_receipt_digest"] == rolled_back.receipt_hash
     assert source["promotion_digest"] == promotion.promotion_hash
-    assert source["paired_holdout"]["pairs"] == 5
+    assert source["paired_holdout"]["pairs"] == 200
     assert (
         source["paired_holdout"]["baseline_success_rate"]
         == evaluation.holdout.metrics.baseline_success_rate
@@ -1406,3 +1402,257 @@ def test_trainer_checks_submitted_rows_against_their_snapshot(tmp_path):
     for development, validation in [((altered, *dev[1:]), val), (val, dev), (dev, val[:-1])]:
         with pytest.raises(ValueError):
             trainer.train(development=development, validation=validation, dataset_snapshot=snapshot)
+
+
+def _commitment(value):
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+@pytest.fixture
+def release_parts():
+    # These stand-ins exercise the post-signature consistency checks only.
+    from rosclaw.simforge.evaluation import (
+        AggregateMetrics,
+        EvaluationBundle,
+        EvidenceAttestation,
+        EvidenceVerificationSource,
+        _attest_evaluation_bundle,
+    )
+    from rosclaw.simforge.phase3_gate import (
+        _CAUSAL_GATES,
+        _CORE_CAUSAL_MODULES,
+        _STATISTICAL_GATES,
+        ContactPushPromotionRecord,
+        Phase3Check,
+    )
+    from rosclaw.simforge.promotion_v3 import GateCheck
+
+    candidate, dataset = _commitment("candidate"), _commitment("dataset")
+    proof = ProofBundle(
+        run_id="rehearsal",
+        task_id=CONTACT_PUSH_TASK_ID,
+        body_snapshot_hash=CONTACT_PUSH_BODY_HASH,
+        candidate_hash=candidate,
+        proofs=tuple(replace(_e5_proof("module"), module=name) for name in _CORE_CAUSAL_MODULES),
+        evidence_root_ref="run://root",
+    )
+    validation = EvaluationBundle(
+        task_id=CONTACT_PUSH_TASK_ID,
+        candidate_hash=candidate,
+        partition=Partition.VALIDATION,
+        paired_episodes=200,
+        metrics=AggregateMetrics(
+            baseline_success_rate=0.0,
+            candidate_success_rate=1.0,
+            baseline_collision_rate=0.0,
+            candidate_collision_rate=0.0,
+            baseline_unsafe_allow_rate=0.0,
+            candidate_unsafe_allow_rate=0.0,
+            baseline_false_block_rate=0.0,
+            candidate_false_block_rate=0.0,
+            baseline_p05_robustness=-0.1,
+            candidate_p05_robustness=0.1,
+            baseline_cvar05_robustness=-0.2,
+            candidate_cvar05_robustness=0.0,
+            success_mcnemar_pvalue=2.0**-199,
+            success_delta_ci95=(1.0, 1.0),
+        ),
+        attestation=EvidenceAttestation(True, True, True, True, True, True),
+        pair_set_commitment=_commitment("validation"),
+        human_involvement=HumanInvolvement(),
+        evidence_refs=(dataset, ContactPushTaskKnowledge.default().card_hash),
+    )
+    holdout = _attest_evaluation_bundle(
+        replace(
+            validation,
+            partition=Partition.HOLDOUT,
+            pair_set_commitment=_commitment("holdout"),
+            evidence_refs=(_commitment("seed-ledger"),),
+        ),
+        EvidenceVerificationSource.SIGNED_HOLDOUT,
+    )
+    record = ContactPushPromotionRecord(
+        candidate_hash=candidate,
+        body_snapshot_hash=CONTACT_PUSH_BODY_HASH,
+        dataset_snapshot_hash=dataset,
+        validation_bundle_hash=_commitment(validation.aggregate_dict()),
+        holdout_bundle_hash=_commitment(holdout.aggregate_dict()),
+        proof_bundle_hash=proof.bundle_hash,
+        stress_candidate_hash=candidate,
+        stress_attestation_hash="sha256:" + hashlib.sha256(b"stress").hexdigest(),
+        statistical_gate=tuple(GateCheck(g, True, False, "ok") for g in _STATISTICAL_GATES),
+        causal_gate=tuple(Phase3Check(g, True, False, "ok") for g in _CAUSAL_GATES),
+        decision=Phase3Decision.SIM_CHAMPION,
+    )
+    return record, holdout, validation.aggregate_dict(), proof.to_dict()
+
+
+def test_release_checks_support_full_evidence(release_parts):
+    record, holdout, validation, proof = release_parts
+    record.require_complete_release_evidence(holdout)
+    record.require_release_attachments(validation=validation, proof=proof, stress=b"stress")
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "thin",
+        "samples",
+        "attestation",
+        "shards",
+        "dataset",
+        "card",
+        "human",
+        "missing_field",
+        "unsafe",
+        "false_block",
+        "collision",
+        "cvar",
+        "p05",
+        "regression",
+        "extra",
+        "ci",
+    ],
+)
+def test_release_rechecks_validation_under_recomputed_commitment(release_parts, issue):
+    record, _, validation, proof = release_parts
+    metrics = validation["aggregate_metrics"]
+    if issue == "thin":
+        validation = {
+            k: validation[k] for k in ("task_id", "candidate_hash", "partition", "complete")
+        }
+    elif issue == "samples":
+        validation["paired_episodes"] = 199
+    elif issue == "attestation":
+        validation["attestation"]["strict_replay"] = "false"
+    elif issue == "shards":
+        validation["attestation"]["shards_complete"] = False
+    elif issue in {"dataset", "card"}:
+        validation["evidence_refs"][int(issue == "card")] = _commitment("unrelated")
+    elif issue == "human":
+        validation["human_involvement"]["failure_selected_by_human"] = True
+    elif issue == "missing_field":
+        del validation["human_involvement"]["patch_edited_by_human"]
+    elif issue == "regression":
+        metrics.update(
+            baseline_success_rate=1.0, candidate_success_rate=0.0, success_delta_ci95=[-1.0, -1.0]
+        )
+    elif issue == "extra":
+        validation["extra"] = 1
+    elif issue == "ci":
+        metrics["success_delta_ci95"] = [0.0, 0.0]
+    else:
+        name, count = {
+            "unsafe": ("unsafe_allow_rate", 0.005),
+            "collision": ("collision_rate", 0.005),
+            "false_block": ("false_block_rate", 0.025),
+            "p05": ("p05_robustness", -0.15),
+            "cvar": ("cvar05_robustness", -0.25),
+        }[issue]
+        metrics["candidate_" + name] = count
+    forged = replace(record, validation_bundle_hash=_commitment(validation))
+    with pytest.raises(PermissionError):
+        forged.require_release_attachments(validation=validation, proof=proof, stress=b"stress")
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "thin",
+        "missing",
+        "level",
+        "replay",
+        "seed",
+        "decision",
+        "metric",
+        "aliased",
+        "empty_effect",
+        "fault",
+        "claimed_improvement",
+        "claimed_change",
+        "unknown_schema",
+    ],
+)
+def test_release_derives_proof_levels_under_recomputed_commitment(release_parts, issue):
+    record, _, validation, proof = release_parts
+    modules = proof["proofs"]
+    module = next(item for item in modules if item["module"] == "practice")
+    cf = module["counterfactual"]
+    if issue == "thin":
+        proof = {k: proof[k] for k in ("task_id", "candidate_hash", "body_snapshot_hash")}
+    elif issue == "missing":
+        modules.remove(module)
+    elif issue == "level":
+        module.update(replay_verified=False, replay_ref=None, level="E4")
+    elif issue == "replay":
+        module["replay_verified"] = "false"
+    elif issue == "seed":
+        cf["same_seed"] = "false"
+    elif issue == "decision":
+        cf["decision_changed"] = False
+    elif issue == "metric":
+        cf["metrics"][0]["treatment"] = True
+    elif issue == "aliased":
+        cf["control_ref"] = cf["treatment_ref"]
+    elif issue == "empty_effect":
+        module["decision_impact"]["effects"] = [""]
+    elif issue == "fault":
+        module["fault_injection"][0]["passed"] = "false"
+    elif issue == "claimed_improvement":
+        cf["metrics"][0]["improvement"] = 10
+    elif issue == "claimed_change":
+        module["decision_impact"]["changed"] = False
+    else:
+        module["schema_version"] = "rosclaw.module_proof.v0"
+    proof.pop("bundle_hash", None)
+    proof["bundle_hash"] = _commitment(proof)
+    forged = replace(record, proof_bundle_hash=proof["bundle_hash"])
+    with pytest.raises(PermissionError):
+        forged.require_release_attachments(validation=validation, proof=proof, stress=b"stress")
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "samples",
+        "partition",
+        "human",
+        "cvar",
+        "false_block",
+        "regression",
+        "unsigned",
+    ],
+)
+def test_release_rechecks_holdout_under_recomputed_commitment(release_parts, issue):
+    from rosclaw.simforge.evaluation import EvidenceVerificationSource, _attest_evaluation_bundle
+
+    record, holdout, _, _ = release_parts
+    metrics = holdout.metrics
+    if issue == "samples":
+        holdout = replace(holdout, paired_episodes=199)
+    elif issue == "partition":
+        holdout = replace(holdout, partition=Partition.VALIDATION)
+    elif issue == "human":
+        holdout = replace(holdout, human_involvement=HumanInvolvement(patch_edited_by_human=True))
+    elif issue == "cvar":
+        holdout = replace(holdout, metrics=replace(metrics, candidate_cvar05_robustness=-0.3))
+    elif issue == "false_block":
+        holdout = replace(holdout, metrics=replace(metrics, candidate_false_block_rate=0.3))
+    elif issue == "regression":
+        holdout = replace(
+            holdout,
+            metrics=replace(
+                metrics,
+                baseline_success_rate=1.0,
+                candidate_success_rate=0.0,
+                success_delta_ci95=(-1.0, -1.0),
+            ),
+        )
+    if issue == "unsigned":
+        holdout = replace(holdout, _verification_seal=None)
+    else:
+        holdout = _attest_evaluation_bundle(holdout, EvidenceVerificationSource.SIGNED_HOLDOUT)
+    forged = replace(record, holdout_bundle_hash=_commitment(holdout.aggregate_dict()))
+    with pytest.raises(PermissionError):
+        forged.require_complete_release_evidence(holdout)

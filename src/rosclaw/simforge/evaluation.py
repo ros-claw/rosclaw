@@ -289,6 +289,32 @@ class EvaluationBundle:
             evidence_refs=evidence_refs,
         )
 
+    @classmethod
+    def from_aggregate(cls, value: dict[str, Any]) -> EvaluationBundle:
+        """Reconstruct an *unverified* aggregate. Reading JSON never mints a verification seal."""
+        try:
+            metrics = dict(value["aggregate_metrics"])
+            metrics["success_delta_ci95"] = tuple(metrics["success_delta_ci95"])
+            bundle = cls(
+                schema_version=value["schema_version"],
+                task_id=value["task_id"],
+                candidate_hash=value["candidate_hash"],
+                partition=Partition(value["partition"]),
+                paired_episodes=value["paired_episodes"],
+                metrics=AggregateMetrics(**metrics),
+                attestation=EvidenceAttestation(**value["attestation"]),
+                pair_set_commitment=value["pair_set_commitment"],
+                human_involvement=HumanInvolvement(**value["human_involvement"]),
+                evidence_refs=tuple(value["evidence_refs"]),
+            )
+            if bundle.aggregate_dict() != value or value["complete"] is not all(
+                asdict(bundle.attestation).values()
+            ):
+                raise ValueError("aggregate differs from the evaluation schema")
+            return bundle
+        except (TypeError, KeyError, OverflowError) as exc:
+            raise ValueError("malformed evaluation aggregate") from exc
+
     def aggregate_dict(self) -> dict[str, Any]:
         metrics = asdict(self.metrics)
         metrics["success_delta_ci95"] = list(self.metrics.success_delta_ci95)

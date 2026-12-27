@@ -238,7 +238,7 @@ class SimulationChampionRegistry:
             state, "activate", current, candidate.candidate_hash, promotion.promotion_hash
         )
         if evidence is not None:
-            self._validate_release_evidence(promotion, evidence, request.environment_hash)
+            self._validate_release_evidence(candidate, promotion, evidence, request.environment_hash)
         return request
 
     def rollback_request(self, *, reason: str) -> SimulationReleaseRequest:
@@ -300,12 +300,14 @@ class SimulationChampionRegistry:
 
     def _validate_release_evidence(
         self,
+        candidate: ContactPushCandidate,
         promotion: ContactPushPromotionRecord,
         evidence: SimulationReleaseEvidence | None,
         environment_hash: str,
     ) -> None:
         if evidence is None:
             raise PermissionError("simulation release requires complete evidence attachments")
+        promotion.require_release_candidate(candidate)
         self._check_release_evidence(
             promotion=promotion, holdout=evidence.holdout, environment_hash=environment_hash
         )
@@ -357,7 +359,7 @@ class SimulationChampionRegistry:
                     state, "activate", old_hash, candidate.candidate_hash, promotion.promotion_hash
                 )
                 release_approval = request.authorize(approval, self._reviewer_key)
-                self._validate_release_evidence(promotion, evidence, request.environment_hash)
+                self._validate_release_evidence(candidate, promotion, evidence, request.environment_hash)
             history = list(state["history"].get(slot, []))
             if old_hash == candidate.candidate_hash:
                 raise ValueError("candidate is already active in this body slot")
@@ -511,7 +513,7 @@ class SimulationChampionRegistry:
             raise RuntimeError("stored simulation release has mismatched evidence")
         path = self._release_evidence_path(promotion.promotion_hash)
         evidence = SimulationReleaseEvidence.from_dict(json.loads(path.read_text(encoding="utf-8")))
-        self._validate_release_evidence(promotion, evidence, environment_hash)
+        self._validate_release_evidence(candidate, promotion, evidence, environment_hash)
 
     def _release_evidence_path(self, digest: str) -> Path:
         if not _SHA256_RE.fullmatch(digest):

@@ -77,10 +77,22 @@ attachments=(--candidate "$candidate_json" --promotion "$promotion_json" \
 "${release[@]}" prepare-activation "${attachments[@]}" > activation-request.json
 ```
 
-The reviewer checks the request and its underlying evidence, including the
-stress attestation and sample policy. The release CLI verifies that all
-attachments match the reviewed promotion and directly verifies the signatures
-for the independent Holdout and four-GPU stress results. After approval, use
+The reviewer inspects the underlying paired traces, sample policy, ablations
+and signed stress report. The CLI checks the pinned Holdout and four-GPU
+signatures and the promotion commitments. During preparation, activation and
+reload, the Registry independently checks both aggregates against the default
+Gate V3 limits (at least 200 pairs each), the dataset and TaskCard references,
+and the module levels derived from counterfactual, fault and replay fields.
+A reduced rehearsal policy cannot relax these release requirements. An older
+Registry with incomplete evidence will fail closed and require requalification.
+
+The validation and proof attachments are reviewed public data. Reading them
+cannot grant a fresh physics verification or replace the independent scorer.
+The current comparator is the fixed ContactPush baseline. A passing result
+alone cannot establish an improvement over an earlier learned policy. Compare
+both policies on the same cases before approving a replacement.
+
+After approval, use
 OpenSSL 3 with the reviewer's private key.
 
 ```bash

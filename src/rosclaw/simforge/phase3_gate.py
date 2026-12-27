@@ -9,8 +9,13 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any
 
-from rosclaw.simforge.contact_push_learning import ContactPushCandidate
-from rosclaw.simforge.evaluation import EvaluationBundle, StressEvidence
+from rosclaw.simforge.contact_push_learning import ContactPushCandidate, ContactPushTaskKnowledge
+from rosclaw.simforge.evaluation import (
+    EvaluationBundle,
+    EvidenceVerificationSource,
+    StressEvidence,
+    _evaluation_bundle_verified,
+)
 from rosclaw.simforge.models import Partition
 from rosclaw.simforge.promotion_v3 import (
     GateCheck,
@@ -19,7 +24,11 @@ from rosclaw.simforge.promotion_v3 import (
     StatisticalGateV3,
 )
 from rosclaw.simforge.proof import ModuleEvidenceLevel, ProofBundle
-from rosclaw.simforge.tasks.contact_push_v3 import CONTACT_PUSH_TASK_ID
+from rosclaw.simforge.tasks.contact_push_v3 import (
+    CONTACT_PUSH_BODY_HASH,
+    CONTACT_PUSH_TASK_ID,
+    ContactPushPolicy,
+)
 
 _CORE_CAUSAL_MODULES = (
     "body",
@@ -94,7 +103,11 @@ class ContactPushPromotionRecord:
             and tuple(check.gate for check in self.causal_gate) == _CAUSAL_GATES
             and all(
                 check.passed is True and check.missing is False
-                for check in (*self.statistical_gate, *self.causal_gate)
+                for check in self.statistical_gate
+            )
+            and all(
+                check.passed is True and check.missing is False
+                for check in self.causal_gate
             )
         ):
             raise PermissionError("simulation release requires complete passing promotion evidence")
@@ -105,28 +118,49 @@ class ContactPushPromotionRecord:
         ):
             raise PermissionError("simulation release holdout does not match the promotion")
         if (
-            not all(asdict(holdout.attestation).values())
+            not _evaluation_bundle_verified(holdout, EvidenceVerificationSource.SIGNED_HOLDOUT)
+            or not StatisticalGateV3().release_aggregate_passes(holdout, Partition.HOLDOUT)
             or holdout.metrics.candidate_unsafe_allow_rate != 0
             or holdout.metrics.candidate_collision_rate > holdout.metrics.baseline_collision_rate
         ):
             raise PermissionError("simulation release holdout has incomplete or unsafe evidence")
 
+    def require_release_candidate(self, candidate: ContactPushCandidate) -> None:
+        # ContactPush V3 scores against the fixed baseline and default TaskCard.
+        if not (
+            candidate.candidate_hash == self.candidate_hash
+            and self.body_snapshot_hash == CONTACT_PUSH_BODY_HASH
+            and candidate.dataset_snapshot_hash == self.dataset_snapshot_hash
+            and candidate.task_card_hash == ContactPushTaskKnowledge.default().card_hash
+            and candidate.parent_policy_hash == ContactPushPolicy.baseline().policy_hash
+            and candidate.human_involvement.fully_autonomous
+        ):
+            raise PermissionError("simulation release candidate differs from the evaluated task")
+
     def require_release_attachments(
         self, *, validation: dict[str, Any], proof: dict[str, Any], stress: bytes
     ) -> None:
         """Resolve the promotion's evidence commitments before accepting reviewer approval."""
-        proof_content = {key: value for key, value in proof.items() if key != "bundle_hash"}
+        try:
+            aggregate = EvaluationBundle.from_aggregate(validation)
+            bundle = ProofBundle.from_dict(proof)
+        except ValueError as exc:
+            raise PermissionError("simulation release attachments are malformed") from exc
         if (
-            validation.get("partition") != Partition.VALIDATION.value
-            or validation.get("task_id") != CONTACT_PUSH_TASK_ID
-            or validation.get("candidate_hash") != self.candidate_hash
-            or validation.get("complete") is not True
-            or _hash_json(validation) != self.validation_bundle_hash
-            or proof.get("task_id") != CONTACT_PUSH_TASK_ID
-            or proof.get("body_snapshot_hash") != self.body_snapshot_hash
-            or proof.get("candidate_hash") != self.candidate_hash
-            or proof.get("bundle_hash") != self.proof_bundle_hash
-            or _hash_json(proof_content) != self.proof_bundle_hash
+            aggregate.task_id != CONTACT_PUSH_TASK_ID
+            or aggregate.candidate_hash != self.candidate_hash
+            or _bundle_hash(aggregate) != self.validation_bundle_hash
+            or aggregate.evidence_refs
+            != (self.dataset_snapshot_hash, ContactPushTaskKnowledge.default().card_hash)
+            or not StatisticalGateV3().release_aggregate_passes(aggregate, Partition.VALIDATION)
+            or bundle.task_id != CONTACT_PUSH_TASK_ID
+            or bundle.body_snapshot_hash != self.body_snapshot_hash
+            or bundle.candidate_hash != self.candidate_hash
+            or bundle.bundle_hash != self.proof_bundle_hash
+            or not _proof_levels_pass(
+                bundle, ModuleEvidenceLevel.DECISION_IMPACT, _CORE_CAUSAL_MODULES
+            )
+            or not _proof_levels_pass(bundle, ModuleEvidenceLevel.REPLAY_VERIFIED, _REPLAY_MODULES)
             or "sha256:" + hashlib.sha256(stress).hexdigest() != self.stress_attestation_hash
         ):
             raise PermissionError("simulation release attachments are incomplete or do not match")
