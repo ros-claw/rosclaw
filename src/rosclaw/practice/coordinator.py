@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import threading
@@ -241,6 +240,7 @@ class PracticeCoordinator(LifecycleMixin):
         body_id = self.config.body_id
         self._session.metadata["evidence_domain"] = "FIXTURE" if self.config.mock else "UNKNOWN"
         self._identity = session_identity(self._session)
+        self._event_ids: set[str] = set()
         if body_id:
             self._session.metadata["body_id"] = body_id
         self._event_count = 0
@@ -388,6 +388,18 @@ class PracticeCoordinator(LifecycleMixin):
                 )
             )
 
+        # Rows are buffered. Resolve ownership before reporting success or projecting facts.
+        catalog_ok = "recording_write_failed" not in self._failure_labels
+        if self._recorder is None:
+            try:
+                self.catalog.flush()
+            except RecordingIdentityError:
+                self.record_failure(["event_identity_conflict"])
+                catalog_ok = False
+            except RuntimeError:
+                self.record_failure(["recording_write_failed"])
+                catalog_ok = False
+
         # Determine outcome. A session that wrote no events at all is never
         # considered successful. Runtime lifecycle events alone are not enough
         # when real data sources were requested.
@@ -506,7 +518,7 @@ class PracticeCoordinator(LifecycleMixin):
                 # say what the data showed, including its defects) but the
                 # report is there for ``practice verify``/doctor to surface.
                 self._verify_session_facts()
-                if seekdb_sql_enabled:
+                if seekdb_sql_enabled and catalog_ok:
                     try:
                         report = self._ingest_seekdb()
                         self._summary.seekdb_committed = report.committed
@@ -653,7 +665,7 @@ class PracticeCoordinator(LifecycleMixin):
     def _emit(self, event: PracticeEventEnvelope) -> None:
         if self._session is not None:
             with self._lock:
-                bind_recorded_event(self._identity, event)
+                bind_recorded_event(self._identity, event, self._event_ids)
             if event.trace_id is None:
                 event.trace_id = self._session.practice_id
             if event.body_id is None:
@@ -679,6 +691,7 @@ class PracticeCoordinator(LifecycleMixin):
             try:
                 self.catalog.insert_envelope(event)
             except Exception as e:
+                self.record_failure(["recording_write_failed"])
                 logger.error("Failed to insert event into catalog: %s", e)
 
             # EventBus
@@ -827,11 +840,6 @@ class PracticeCoordinator(LifecycleMixin):
         try:
             from rosclaw.practice.verifier import PracticeVerifier
 
-            # The coordinator's catalog batches event writes (DF phase-0);
-            # flush before verifying or the close-time pass deterministically
-            # reports "catalog event count != jsonl line count".
-            with contextlib.suppress(Exception):
-                self.catalog.flush()
             report = PracticeVerifier(self.config.data_root).verify(
                 self._session.practice_id, expect_manifest=False
             )

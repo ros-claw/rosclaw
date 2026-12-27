@@ -104,6 +104,7 @@ def session_identity(session: PracticeSession) -> dict[str, str | None]:
 def bind_recorded_event(
     identity: dict[str, str | None],
     event: PracticeEventEnvelope,
+    seen: set[str],
     *declarations: dict[str, Any],
 ) -> None:
     """Reject conflicting scope before assigning a sequence or changing the event."""
@@ -112,6 +113,7 @@ def bind_recorded_event(
     if event.schema_version != SCHEMA_VERSION:
         raise RecordingIdentityError("invalid practice event schema")
     resolved = recording_identity(identity, [*declarations, vars(event)])
+    check_event_id(event.event_id, seen)
     for key in ("session_id", "episode_id", "task_id", "skill_id", "policy_id"):
         if getattr(event, key) is None:
             setattr(event, key, resolved[key])

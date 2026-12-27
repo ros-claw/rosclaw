@@ -553,6 +553,8 @@ class PracticeCatalog:
         self._watermarks = {"events": 0, "event_index": 0}
         self._completed: dict[str, set[int]] = {name: set() for name in self._watermarks}
         self._watermark_cond = threading.Condition()
+        self._conflict_at: int | None = None
+        self._unsequenced_conflict = False
         self._event_writer: _BatchWriter | None = None
         self._closed = False
         try:
@@ -612,10 +614,13 @@ class PracticeCatalog:
         """Drain the owned writer before releasing SQLite; safe to repeat."""
         if self._closed:
             return
-        self.suspend_writers()
-        with self._lock:
-            self._conn.close()
-            self._closed = True
+        try:
+            self.suspend_writers()
+        finally:
+            if self._event_writer is None:
+                with self._lock:
+                    self._conn.close()
+                    self._closed = True
 
     def suspend_writers(self) -> None:
         """Drain the worker without closing the connection used by read APIs.
@@ -629,6 +634,7 @@ class PracticeCatalog:
                     "PracticeCatalog batch writer shutdown failed; SQLite remains open"
                 )
             self._event_writer = None
+        self._check_event_conflicts()
 
     def resume_writers(self) -> None:
         if self._read_only:
@@ -650,8 +656,17 @@ class PracticeCatalog:
         if self._closed:
             raise RuntimeError("PracticeCatalog is closed")
         if self._event_writer is not None:
-            self.suspend_writers()
-            self.resume_writers()
+            try:
+                self.suspend_writers()
+            finally:
+                self.resume_writers()
+
+    def _check_event_conflicts(self) -> None:
+        """Legacy callers have no sequence barrier. Surface a rejected batch at drain."""
+        with self._watermark_cond:
+            if self._unsequenced_conflict:
+                self._unsequenced_conflict = False
+                raise RecordingIdentityError("event_id already belongs to another sample")
 
     # ------------------------------------------------------------------
     # Durability watermarks
@@ -692,13 +707,16 @@ class PracticeCatalog:
             self._watermark_cond.wait_for(
                 lambda: (
                     min(self._watermarks.values()) >= sequence_id
+                    or (self._conflict_at is not None and self._conflict_at <= sequence_id)
                     or writer is None
                     or writer._flush_error is not None
                 ),
                 timeout=max(0.0, timeout_sec),
             )
+            conflict = self._conflict_at is not None and self._conflict_at <= sequence_id
             return {
-                "ok": min(self._watermarks.values()) >= sequence_id,
+                **({"conflict_at": self._conflict_at} if conflict else {}),
+                "ok": not conflict and min(self._watermarks.values()) >= sequence_id,
                 "target": sequence_id,
                 "events_watermark": self._watermarks["events"],
                 "event_index_watermark": self._watermarks["event_index"],
@@ -837,25 +855,60 @@ class PracticeCatalog:
         self._event_writer.put(item, timeout=timeout)
 
     def _flush_events(self, batch: list[dict[str, Any]]) -> None:
+        """Check occupied IDs and insert both projections under the same writer lock."""
+        tables = (
+            ("events", "events", self._LEGACY_TABLES["events"]),
+            ("event_index", "practice_event_index", self._INDEX_COLUMNS),
+        )
         progress: dict[str, list[int]] = {}
-        # The connection context rolls back both tables on any failure, including
-        # failures partway through executemany. No other operation can commit a prefix.
+        rejected: list[int | None] = []
         with self._lock, self._conn:
-            for path, table, columns in (
-                ("events", "events", self._LEGACY_TABLES["events"]),
-                ("event_index", "practice_event_index", self._INDEX_COLUMNS),
-            ):
-                rows = [row for item in batch if (row := item.get(path)) is not None]
-                if not rows:
+            self._conn.execute("BEGIN IMMEDIATE")
+            occupied: dict[str, set[str]] = {}
+            for path, table, _ in tables:
+                ids = [item[path]["event_id"] for item in batch if item.get(path)]
+                occupied[path] = set()
+                for start in range(0, len(ids), 500):
+                    keys = ids[start : start + 500]
+                    rows = self._conn.execute(
+                        f"SELECT event_id FROM {table} WHERE event_id IN ({','.join('?' for _ in keys)})",
+                        keys,
+                    )
+                    occupied[path].update(row[0] for row in rows)
+            accepted = []
+            for item in batch:
+                row = item.get("events") or item["event_index"]
+                key = row["event_id"]
+                if any(item.get(path) and key in seen for path, seen in occupied.items()):
+                    if self._event_batch_size <= 1:
+                        raise RecordingIdentityError("event_id already belongs to another sample")
+                    rejected.append(row.get("_wm"))
+                    continue
+                for path, seen in occupied.items():
+                    if item.get(path):
+                        seen.add(key)
+                accepted.append(item)
+
+            for path, table, columns in tables:
+                values = [row for item in accepted if (row := item.get(path)) is not None]
+                if not values:
                     continue
                 self._conn.executemany(
-                    f"INSERT OR REPLACE INTO {table} ({', '.join(columns)}) "
+                    f"INSERT INTO {table} ({', '.join(columns)}) "
                     f"VALUES ({', '.join('?' for _ in columns)})",
-                    (tuple(row.get(column) for column in columns) for row in rows),
+                    (tuple(row.get(column) for column in columns) for row in values),
                 )
                 progress[path] = [
-                    seq for row in rows if isinstance((seq := row.get("_wm")), int) and seq > 0
+                    seq for row in values if isinstance((seq := row.get("_wm")), int) and seq > 0
                 ]
+        if rejected:
+            with self._watermark_cond:
+                for conflict in rejected:
+                    if conflict is None:
+                        self._unsequenced_conflict = True
+                    elif self._conflict_at is None or conflict < self._conflict_at:
+                        self._conflict_at = conflict
+                self._watermark_cond.notify_all()
         for path, sequences in progress.items():
             if sequences:
                 self._advance(path, sequences)

@@ -470,6 +470,7 @@ class PracticeRecorder(RuntimeConsumer):
         )
         self._session.metadata["seekdb_enabled"] = payload.get("seekdb_enabled", False)
         self._identity = session_identity(self._session)
+        self._event_ids: set[str] = set()
 
         self._event_count = 0
         self._source_event_count = 0
@@ -946,7 +947,9 @@ class PracticeRecorder(RuntimeConsumer):
     def _record_event(self, event: RuntimeEvent) -> PracticeEventEnvelope:
         envelope = self._runtime_to_envelope(event)
         assert self._session is not None
-        bind_recorded_event(self._identity, envelope, event.metadata, {"robot_id": event.robot})
+        bind_recorded_event(
+            self._identity, envelope, self._event_ids, event.metadata, {"robot_id": event.robot}
+        )
         envelope.quality["evidence_domain"] = self._session.metadata["evidence_domain"]
 
         # Capture body_id from incoming events so the episode summary can be
@@ -1199,6 +1202,8 @@ class PracticeRecorder(RuntimeConsumer):
             "event_index_watermark": catalog_report.get("event_index_watermark"),
             "failed_sequences": gaps,
         }
+        if "conflict_at" in catalog_report:
+            report["event_conflict_at"] = catalog_report["conflict_at"]
         # Watermarks cover received samples only. A tripped subscription can
         # lose later samples before the recorder assigns a sequence number.
         if self._capture_errors:

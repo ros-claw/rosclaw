@@ -365,3 +365,49 @@ def test_overflow_cannot_advance_past_a_pending_batch(tmp_path):
         cat.flush()
         assert cat.flush_until(4, timeout_sec=0)["ok"]
         assert cat.count_events("p1") == 4
+
+
+@pytest.mark.parametrize("prior", ["events", "event_index", "both", "same_batch"])
+def test_collision_rolls_back_both_halves_and_preserves_neighbor_events(tmp_path, prior):
+    """An occupied offset alone must not allow a new event to acquire it."""
+    with PracticeCatalog(tmp_path / "ledger", event_flush_ms=60_000) as cat:
+        if prior in ("events", "both", "same_batch"):
+            cat.insert_event(_event_record(4))
+        if prior in ("event_index", "both", "same_batch"):
+            cat.insert_event_index(_index_record(4))
+        if prior != "same_batch":
+            cat.flush()
+        for seq, n in enumerate([3, 4, 5], 1):
+            cat.insert_event(
+                dict(_event_record(n), practice_id="other", _wm=seq),
+                index=_index_record(n, "s2", "ep2"),
+            )
+        cat.suspend_writers()
+        assert cat.count_events("other") == 2
+        assert {x["event_id"] for x in cat.list_event_index(session_id="s2")} == {"e0003", "e0005"}
+        assert cat.count_events("p1") == int(prior != "event_index")
+        old = cat.get_event_index("e0004")
+        if prior == "events":
+            assert old is None
+        else:
+            assert old["session_id"] == "s1"
+        assert cat.flush_until(1, timeout_sec=0)["ok"]
+        result = cat.flush_until(3, timeout_sec=0)
+        assert not result["ok"] and result["conflict_at"] == 2
+        assert cat.watermarks() == {"events": 1, "event_index": 1}
+
+
+def test_legacy_projection_cannot_silently_replace_another_recording(tmp_path):
+    from rosclaw.practice.storage.events import RecordingIdentityError
+
+    path = tmp_path / "ledger"
+    with PracticeCatalog(path, event_batch_size=1) as cat:
+        cat.insert_event(_event_record(1))
+        with pytest.raises(RecordingIdentityError):
+            cat.insert_event(dict(_event_record(1), practice_id="other"))
+        assert cat.count_events("other") == 0
+    with PracticeCatalog(path) as cat:
+        cat.insert_event(dict(_event_record(1), practice_id="other"))
+        with pytest.raises(RecordingIdentityError):
+            cat.flush()
+        assert cat.count_events("p1") == 1

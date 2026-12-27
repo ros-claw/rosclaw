@@ -321,3 +321,73 @@ def test_envelope_cannot_disagree_with_its_observation_reference(capture, field)
     with pytest.raises(RecordingIdentityError, match=field):
         rec.record_sample(event(sample(**{field: "observed"}), metadata={field: "other"}))
     assert rec.flush_barrier()["target"] == 0
+
+
+def test_repeating_event_id_is_not_a_new_sample(capture):
+    bus, rec, layout = capture
+    start(bus)
+    prior = sample()
+    rec.record_sample(event(prior))
+    with pytest.raises(RecordingIdentityError, match="event_id"):
+        rec.record_sample(event(sample(event_id=prior.event_id, timestamp_ns=789)))
+    assert rec.flush_barrier()["target"] == 1
+    bus.publish(RuntimeEvent(type="practice.stop", payload=SCOPE))
+    assert len(read_session(layout.session_dir("p"))[1]) == 1
+    assert not rec.summary.recovery_sha256
+
+
+def test_new_capture_cannot_overwrite_an_event_in_a_sealed_recording(capture):
+    from rosclaw.practice.storage.catalog import PracticeCatalog
+    from rosclaw.practice.storage.recovery import read_recording
+
+    bus, rec, layout = capture
+    start(bus)
+    first = sample()
+    rec.record_sample(event(first))
+    bus.publish(RuntimeEvent(type="practice.stop", payload=SCOPE))
+    pytest.importorskip("mcap")
+    baseline = read_recording(layout, "p", None, None, index_chunks=True)
+    assert rec.summary.recovery_sha256
+    second = {key: "second-" + value for key, value in SCOPE.items()}
+    bus.publish(RuntimeEvent(type="practice.start", payload=second))
+    for identity in ("before", first.event_id, "after"):
+        rec.record_sample(event(sample(**second, event_id=identity)))
+    assert not rec.flush_barrier(timeout_sec=3)["ok"]
+    bus.publish(RuntimeEvent(type="practice.stop", payload=second))
+    assert not rec.summary.mcap_path and not rec.summary.recovery_sha256
+    assert not rec.last_flush_barrier["ok"]
+    assert read_recording(layout, "p", None, None, index_chunks=True) == baseline
+    with PracticeCatalog(layout.catalog_db_path, read_only=True) as cat:
+        assert cat.recording_event_ids("p") == ({first.event_id}, {first.event_id})
+        good = {"before", "after"}
+        assert cat.recording_event_ids(second["practice_id"]) == (good, good)
+
+
+def test_legacy_coordinator_rejects_event_alias_before_ingest(tmp_path):
+    cfg = PracticeConfig(
+        robot_id="r",
+        data_root=str(tmp_path),
+        sources=SourceConfig(agent=False, runtime=False),
+        mock=True,
+        publish_to_event_bus=False,
+    )
+    coord = PracticeCoordinator(cfg)
+    try:
+        for i in range(2):
+            coord.initialize()
+            coord.start()
+            row = PracticeEventEnvelope(
+                practice_id=coord.session.practice_id,
+                robot_id="r",
+                source="runtime",
+                event_type="sensor",
+                event_id="reused",
+            )
+            coord.emit_event(row)
+            coord.stop()
+            assert coord.summary.outcome == ("SUCCESS" if i == 0 else "FAILED")
+        assert "event_identity_conflict" in coord.summary.failure_labels
+        assert not coord.summary.seekdb_committed
+    finally:
+        coord.stop()
+        coord.catalog.close()
