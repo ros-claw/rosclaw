@@ -144,11 +144,13 @@ class PracticeRecorder(RuntimeConsumer):
         self._deferred_index: tuple[int, int] | None = None
         self._event_count = 0
         self._source_event_count = 0
+        self._capture_errors = 0
         self._failure_labels: list[str] = []
         self._lock = threading.RLock()
         # A bus timeout stops waiting, but its callback may still own the files.
         self._session_lock = threading.Lock()
         self._subscription: object | None = None
+        self._interrupted = threading.Event()
         self._sealing: Future[None] | None = None
         # Durability watermarks: each counts the highest per-session sequence
         # number known to be persisted on that path.  ``_catalog_watermarks``
@@ -224,7 +226,10 @@ class PracticeRecorder(RuntimeConsumer):
         """Start runtime subscriptions."""
         generation = object()
         self._subscription = generation
-        self.subscribe_prefix("*", lambda event: self._consume(event, generation))
+        self._interrupted = threading.Event()
+        self.subscribe_prefix(
+            "*", lambda event: self._consume(event, generation), interrupted=self._interrupted
+        )
 
     def _do_stop(self) -> None:
         """Stop legacy and runtime subscriptions, finalize any open session."""
@@ -299,7 +304,13 @@ class PracticeRecorder(RuntimeConsumer):
                 self._auto_start_session_from_skill(event)
             if self._session is None:
                 return None
-            envelope = self._record_event(event)
+            try:
+                envelope = self._record_event(event)
+            except Exception:
+                # Conversion can fail before a sequence ID exists. Watermarks
+                # alone cannot distinguish that gap from a shorter recording.
+                self._capture_errors += 1
+                raise
 
         # Never call external subscribers while holding the recording lock.
         if self._publish_to_event_bus and self._legacy_event_bus is not None:
@@ -404,6 +415,7 @@ class PracticeRecorder(RuntimeConsumer):
 
         self._event_count = 0
         self._source_event_count = 0
+        self._capture_errors = 0
         self._failure_labels = []
         self._summary = None
         self._jsonl_watermark = 0
@@ -1109,6 +1121,12 @@ class PracticeRecorder(RuntimeConsumer):
             "event_index_watermark": catalog_report.get("event_index_watermark"),
             "failed_sequences": gaps,
         }
+        # Watermarks cover received samples only. A tripped subscription can
+        # lose later samples before the recorder assigns a sequence number.
+        if self._capture_errors:
+            report.update(ok=False, capture_errors=self._capture_errors)
+        if self._interrupted.is_set():
+            report.update(ok=False, subscription_interrupted=True)
         self._last_flush_barrier = report
         return report
 

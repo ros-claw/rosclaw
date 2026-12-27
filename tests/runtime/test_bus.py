@@ -163,3 +163,35 @@ def test_replay_from_history():
     assert len(episode) == 2
     skills = replay.replay_skill("s1", episode_id="ep1")
     assert len(skills) == 2
+
+
+def test_one_callback_can_unsubscribe_exact_and_duplicate_prefix_independently():
+    raw = EventBus(normalize_topics=False)
+    bus = RuntimeBus(event_bus=raw)
+    calls = []
+
+    def handle(event):
+        calls.append(event.type)
+
+    bus.subscribe("camera.color", handle)
+    bus.subscribe_prefix("camera.*", handle)
+    bus.subscribe_prefix("camera.*", handle)
+    bus.unsubscribe("other", handle)
+    bus.unsubscribe("camera.color", handle)
+    bus.unsubscribe("camera.*", handle, is_prefix=True)
+    bus.publish(RuntimeEvent(type="camera.color", source="test"))
+    bus.publish(RuntimeEvent(type="camera.depth", source="test"))
+    assert calls == ["camera.color", "camera.depth"]
+    bus.unsubscribe("camera.*", handle, is_prefix=True)
+    assert raw.get_stats()["total_subscribers"] == 0
+
+
+@pytest.mark.parametrize("prefix", ["#", "camera", "rosclaw.camera.*", "camera.*"])
+def test_raw_prefix_and_envelope_filter_have_the_same_scope(prefix):
+    raw = EventBus(normalize_topics=False)
+    bus = RuntimeBus(event_bus=raw)
+    calls = []
+    bus.subscribe_prefix(prefix, lambda event: calls.append(event.type))
+    bus.publish(RuntimeEvent(type="camera.depth", source="test"))
+    bus.publish(RuntimeEvent(type="other.depth", source="test"))
+    assert calls == (["camera.depth", "other.depth"] if prefix == "#" else ["camera.depth"])

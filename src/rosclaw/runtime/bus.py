@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import threading
 import uuid
 from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
@@ -60,7 +61,8 @@ class RuntimeBus:
             "provider.inference.completed": "provider.result",
         }
         # We keep our own callback bookkeeping so we can wrap legacy callbacks.
-        self._wrapped: dict[Callback | AsyncCallback, Callable[[Event], None]] = {}
+        self._wrapped: dict[tuple[str, bool, Callable], list[Callable]] = {}
+        self._subscription_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Schema registry
@@ -117,7 +119,7 @@ class RuntimeBus:
         event_type = bus_event.topic if bus_event.topic else "unknown"
         if event_type.startswith("rosclaw."):
             event_type = event_type[len("rosclaw.") :]
-        ts = bus_event.timestamp
+        ts: datetime | float = bus_event.timestamp
         if isinstance(ts, (int, float)):
             ts = datetime.fromtimestamp(ts, tz=UTC)
         elif not isinstance(ts, datetime):
@@ -180,10 +182,13 @@ class RuntimeBus:
             except Exception as e:
                 logger.warning("Error in runtime subscriber for %s: %s", event_type, e)
 
-        self._wrapped[callback] = wrapper
-        self._bus.subscribe(topic, wrapper)
+        with self._subscription_lock:
+            self._bus.subscribe(topic, wrapper)
+            self._wrapped.setdefault((topic, False, callback), []).append(wrapper)
 
-    def subscribe_prefix(self, prefix: str, callback: Callback) -> None:
+    def subscribe_prefix(
+        self, prefix: str, callback: Callback, *, interrupted: threading.Event | None = None
+    ) -> None:
         """Subscribe to all event types matching a dotted prefix.
 
         ``camera.*`` matches ``camera.rgbd_frame``, ``camera.depth``, etc.
@@ -197,14 +202,17 @@ class RuntimeBus:
             except Exception as exc:
                 logger.warning("Failed to deserialize runtime event: %s", exc)
                 return
-            if fnmatch.fnmatch(runtime_event.type, prefix):
+            if topic_pattern == "#" or fnmatch.fnmatch(
+                self._topic(runtime_event.type), topic_pattern
+            ):
                 try:
                     callback(runtime_event)
                 except Exception as e:
                     logger.warning("Error in runtime subscriber for %s: %s", prefix, e)
 
-        self._wrapped[callback] = wrapper
-        self._bus.subscribe(topic_pattern, wrapper)
+        with self._subscription_lock:
+            self._bus.subscribe(topic_pattern, wrapper, interrupted=interrupted)
+            self._wrapped.setdefault((topic_pattern, True, callback), []).append(wrapper)
 
     def subscribe_async(self, event_type: str, callback: AsyncCallback) -> None:
         """Subscribe to a specific event type (async callback)."""
@@ -221,18 +229,22 @@ class RuntimeBus:
             except Exception as e:
                 logger.warning("Error in async runtime subscriber for %s: %s", event_type, e)
 
-        self._wrapped[callback] = wrapper  # type: ignore[assignment]
-        self._bus.subscribe_async(topic, wrapper)
+        with self._subscription_lock:
+            self._bus.subscribe_async(topic, wrapper)
+            self._wrapped.setdefault((topic, False, callback), []).append(wrapper)
 
     def unsubscribe(
         self, event_type: str, callback: Callback | AsyncCallback, *, is_prefix: bool = False
     ) -> None:
         """Unsubscribe a callback from an event type or prefix."""
-        wrapper = self._wrapped.pop(callback, None)
-        if wrapper is None:
-            return
         topic = self._prefix_topic(event_type) if is_prefix else self._topic(event_type)
-        self._bus.unsubscribe(topic, wrapper)
+        key = (topic, is_prefix, callback)
+        with self._subscription_lock:
+            wrappers = self._wrapped.get(key)
+            if wrappers:
+                self._bus.unsubscribe(topic, wrappers.pop(0))
+                if not wrappers:
+                    del self._wrapped[key]
 
     # ------------------------------------------------------------------
     # Query / replay

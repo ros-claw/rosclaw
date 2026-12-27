@@ -167,3 +167,102 @@ class TestFreezeThawUnit:
         assert isinstance(f, tuple)
         with pytest.raises(TypeError):
             f[0]["a"] = 2
+
+
+@pytest.mark.parametrize("pattern", ["dds.*", "#"])
+def test_timeout_detaches_matched_pattern_only(pattern):
+    from threading import Event as Signal
+
+    bus = EventBus(normalize_topics=False, subscriber_timeout=0.05, max_timeouts_per_subscriber=2)
+    release = Signal()
+    seen = []
+
+    def consumer(event):
+        if event.topic == "status":
+            seen.append(event.topic)
+        else:
+            release.wait(4)
+
+    bus.subscribe(pattern, consumer)
+    bus.subscribe("status", consumer)
+    try:
+        for topic in ("dds.imu", "dds.force"):
+            bus.publish(Event(topic=topic, payload={}, source="test"))
+        assert bus.subscriber_count(pattern) == 0
+        assert bus.subscriber_count("status") == 1
+        assert bus.get_stats()["metrics"]["circuit_breaks"] == 1
+        bus.publish(Event(topic="status", payload={}, source="test"))
+        assert seen == ["status"]
+    finally:
+        release.set()
+        bus._isolation_pool.shutdown()
+
+
+@pytest.mark.parametrize("timeout", [None, 0.2])
+def test_callback_timeout_error_is_not_a_dispatch_timeout(timeout):
+    bus = EventBus(subscriber_timeout=timeout, max_timeouts_per_subscriber=1)
+
+    def upstream_timeout(_):
+        raise TimeoutError("upstream unavailable")
+
+    try:
+        bus.subscribe("t", upstream_timeout)
+        bus.publish(Event(topic="t", payload={}, source="test"))
+        assert bus.subscriber_count("t") == 1
+        metrics = bus.get_stats()["metrics"]
+        assert metrics["subscriber_errors"] == 1
+        assert metrics["subscriber_timeouts"] == metrics["circuit_breaks"] == 0
+    finally:
+        if bus._isolation_pool is not None:
+            bus._isolation_pool.shutdown()
+
+
+def test_timeouts_belong_to_one_subscription_and_reset_after_unsubscribe():
+    from threading import Event as Signal
+
+    bus = EventBus(subscriber_timeout=0.04, max_timeouts_per_subscriber=2)
+    release = Signal()
+
+    def pinned(_):
+        release.wait(4)
+
+    try:
+        bus.subscribe("a", pinned)
+        bus.subscribe("b", pinned)
+        bus.publish(Event(topic="a", payload={}, source="test"))
+        bus.publish(Event(topic="b", payload={}, source="test"))
+        assert bus.subscriber_count("b") == 1
+        bus.unsubscribe("a", pinned)
+        bus.subscribe("a", pinned)
+        bus.publish(Event(topic="a", payload={}, source="test"))
+        assert bus.subscriber_count("a") == 1
+        assert bus.get_stats()["metrics"]["circuit_breaks"] == 0
+    finally:
+        release.set()
+        bus._isolation_pool.shutdown()
+
+
+def test_late_timeout_cannot_break_new_registration_of_same_callback():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event as Signal
+
+    bus = EventBus(subscriber_timeout=0.15, max_timeouts_per_subscriber=1)
+    entered, release = Signal(), Signal()
+
+    def busy(_):
+        bus.unsubscribe("t", busy)
+        bus.subscribe("t", busy)
+        entered.set()
+        release.wait(5)
+
+    bus.subscribe("t", busy)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            publish = worker.submit(bus.publish, Event(topic="t", payload={}, source="test"))
+            assert entered.wait(2)
+            publish.result(timeout=2)
+            assert bus.subscriber_count("t") == 1
+            assert bus.get_stats()["metrics"]["circuit_breaks"] == 0
+    finally:
+        release.set()
+        bus._isolation_pool.shutdown()

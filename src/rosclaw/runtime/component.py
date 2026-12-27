@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from abc import abstractmethod
 from typing import Any
 
@@ -77,10 +78,12 @@ class RuntimeConsumer(RuntimeComponent):
         self._subscriptions.append((event_type, False, callback))
         self.bus.subscribe(event_type, callback)
 
-    def subscribe_prefix(self, prefix: str, callback: Any) -> None:
+    def subscribe_prefix(
+        self, prefix: str, callback: Any, *, interrupted: threading.Event | None = None
+    ) -> None:
         """Register a prefix subscription that will be cleaned up on stop."""
         self._subscriptions.append((prefix, True, callback))
-        self.bus.subscribe_prefix(prefix, callback)
+        self.bus.subscribe_prefix(prefix, callback, interrupted=interrupted)
 
     @abstractmethod
     def on_event(self, event: RuntimeEvent) -> None:

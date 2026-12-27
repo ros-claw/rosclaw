@@ -141,6 +141,15 @@ def _history_cost(event: Event, limit: int) -> int:
     return limit + 1 if stack else total
 
 
+@dataclass(eq=False, slots=True)
+class _Subscription:
+    """One registration, including duplicates and registrations of a bound method."""
+
+    callback: Callable[[Event], None]
+    interrupted: threading.Event | None
+    timeouts: int = 0
+
+
 class EventBus:
     """
     Central publish/subscribe event bus for ROSClaw.
@@ -172,7 +181,7 @@ class EventBus:
         priority_history_size: int = 1000,
         history_byte_limit: int = 64 * 1024 * 1024,
     ):
-        self._subscribers: dict[str, list[Callable]] = {}
+        self._sync: dict[str, list[_Subscription]] = {}
         self._async_subscribers: dict[str, list[Callable]] = {}
         if type(history_byte_limit) is not int or history_byte_limit < 0:
             raise ValueError("history_byte_limit must be a nonnegative integer")
@@ -194,7 +203,6 @@ class EventBus:
         self._freeze_payloads = freeze_payloads
         self._subscriber_timeout = subscriber_timeout
         self._max_timeouts = max_timeouts_per_subscriber
-        self._timeout_streaks: dict[int, int] = {}
         self._isolation_pool: Any | None = None
         if subscriber_timeout is not None:
             from concurrent.futures import ThreadPoolExecutor
@@ -218,7 +226,19 @@ class EventBus:
             return normalize_topic(topic)
         return topic
 
-    def subscribe(self, topic: str, callback: Callable[[Event], None]) -> None:
+    @property
+    def _subscribers(self) -> dict[str, list[Callable]]:
+        """Compatibility snapshot for subscriber diagnostics."""
+        with self._lock:
+            return {k: [sub.callback for sub in group] for k, group in self._sync.items()}
+
+    def subscribe(
+        self,
+        topic: str,
+        callback: Callable[[Event], None],
+        *,
+        interrupted: threading.Event | None = None,
+    ) -> None:
         """Subscribe to a topic with a sync callback.
 
         Topic is normalized to the v1.0 standard namespace automatically.
@@ -231,9 +251,7 @@ class EventBus:
             raise ValueError("Topic cannot be empty")
         topic = self._norm(topic)
         with self._lock:
-            if topic not in self._subscribers:
-                self._subscribers[topic] = []
-            self._subscribers[topic].append(callback)
+            self._sync.setdefault(topic, []).append(_Subscription(callback, interrupted))
 
     def subscribe_async(self, topic: str, callback: Callable[[Event], Coroutine]) -> None:
         """Subscribe to a topic with an async callback.
@@ -259,8 +277,10 @@ class EventBus:
         """
         topic = self._norm(topic)
         with self._lock:
-            if topic in self._subscribers and callback in self._subscribers[topic]:
-                self._subscribers[topic].remove(callback)
+            for sub in self._sync.get(topic, ()):
+                if sub.callback == callback:
+                    self._sync[topic].remove(sub)
+                    break
             if topic in self._async_subscribers and callback in self._async_subscribers[topic]:
                 self._async_subscribers[topic].remove(callback)
 
@@ -354,17 +374,17 @@ class EventBus:
                 self._priority_history.append(event)
 
             # Snapshot subscribers under lock to avoid races during iteration
-            subscribers_snapshot = {k: list(v) for k, v in self._subscribers.items()}
+            subscribers_snapshot = {k: list(v) for k, v in self._sync.items()}
             async_subscribers_snapshot = {k: list(v) for k, v in self._async_subscribers.items()}
 
         self._metrics["published"] += 1
 
         # Call sync subscribers (exact + wildcard match)
-        for topic_pattern, callbacks in subscribers_snapshot.items():
+        for topic_pattern, subscriptions in subscribers_snapshot.items():
             if not self._topic_matches(topic_pattern, norm_topic):
                 continue
-            for callback in callbacks:
-                self._dispatch_sync(callback, event, norm_topic)
+            for sub in subscriptions:
+                self._dispatch_sync(sub, event, topic_pattern, norm_topic)
 
         # Schedule async subscribers (exact + wildcard match)
         for topic_pattern, callbacks in async_subscribers_snapshot.items():
@@ -377,54 +397,66 @@ class EventBus:
                     self._metrics["subscriber_errors"] += 1
                     logger.warning(f"Error scheduling async subscriber for {event.topic}: {e}")
 
-    def _dispatch_sync(self, callback: Callable, event: Event, topic: str) -> None:
-        """Run one sync subscriber with error isolation, optional timeout
-        isolation, circuit breaking, and metrics."""
+    def _dispatch_sync(
+        self,
+        sub: _Subscription,
+        event: Event,
+        pattern: str,
+        topic: str,
+    ) -> None:
+        """Isolate callback failures from actual wait deadlines."""
+        callback = sub.callback
         name = getattr(callback, "__qualname__", repr(callback))
         started = time.perf_counter()
         try:
             if self._isolation_pool is not None:
                 future = self._isolation_pool.submit(callback, event)
-                future.result(timeout=self._subscriber_timeout)
+                try:
+                    error = future.exception(timeout=self._subscriber_timeout)
+                except TimeoutError:
+                    # Do not cancel an in-flight append or seal. A timeout belongs
+                    # only to the registration captured at dispatch.
+                    self._dispatch_timeout(sub, pattern, topic, name)
+                    return
+                if error is not None:
+                    raise error
             else:
                 callback(event)
-        except TimeoutError:
-            self._metrics["subscriber_timeouts"] += 1
-            logger.error(
-                "Subscriber %s timed out after %.1fs on %s",
-                name,
-                self._subscriber_timeout or 0,
-                topic,
-            )
-            self._circuit_check(callback, topic, name)
-            return
-        except Exception as e:
-            self._metrics["subscriber_errors"] += 1
-            logger.warning(f"Error in sync subscriber for {event.topic}: {e}")
+        except Exception as exc:
+            with self._lock:
+                self._metrics["subscriber_errors"] += 1
+                sub.timeouts = 0
+            logger.warning("Error in sync subscriber for %s: %s", event.topic, exc)
             return
         elapsed_ms = (time.perf_counter() - started) * 1000
-        self._metrics["delivered"] += 1
         with self._lock:
-            self._timeout_streaks.pop(id(callback), None)
-        if elapsed_ms > 50.0:
-            self._metrics["slowest"].append((round(elapsed_ms, 1), name, topic))
+            self._metrics["delivered"] += 1
+            sub.timeouts = 0
+            if elapsed_ms > 50.0:
+                self._metrics["slowest"].append((round(elapsed_ms, 1), name, topic))
 
-    def _circuit_check(self, callback: Callable, topic: str, name: str) -> None:
-        """Unsubscribe a callback that keeps timing out (poison subscriber)."""
+    def _dispatch_timeout(self, sub: _Subscription, pattern: str, topic: str, name: str) -> None:
+        logger.error(
+            "Subscriber %s timed out after %ss on %s", name, self._subscriber_timeout, topic
+        )
         with self._lock:
-            streak = self._timeout_streaks.get(id(callback), 0) + 1
-            self._timeout_streaks[id(callback)] = streak
-        if streak >= self._max_timeouts:
-            self.unsubscribe(topic, callback)
-            with self._lock:
-                self._timeout_streaks.pop(id(callback), None)
+            self._metrics["subscriber_timeouts"] += 1
+            group = self._sync.get(pattern)
+            if not group or sub not in group:
+                return
+            sub.timeouts += 1
+            if sub.timeouts < self._max_timeouts:
+                return
+            if sub.interrupted is not None:
+                sub.interrupted.set()
+            group.remove(sub)
             self._metrics["circuit_breaks"] += 1
-            logger.error(
-                "Subscriber %s circuit-broken off %s after %d consecutive timeouts",
-                name,
-                topic,
-                streak,
-            )
+        logger.error(
+            "Subscriber %s circuit-broken off %s after %d consecutive timeouts",
+            name,
+            pattern,
+            self._max_timeouts,
+        )
 
     async def _run_async_callback(
         self, callback: Callable[[Event], Coroutine], event: Event
@@ -472,12 +504,13 @@ class EventBus:
     def topics(self) -> list[str]:
         """List all topics with subscribers."""
         with self._lock:
-            return list(set(list(self._subscribers.keys()) + list(self._async_subscribers.keys())))
+            return list(set(list(self._sync.keys()) + list(self._async_subscribers.keys())))
 
     def subscriber_count(self, topic: str) -> int:
         """Count subscribers for a topic."""
+        topic = self._norm(topic)
         with self._lock:
-            sync = len(self._subscribers.get(topic, []))
+            sync = len(self._sync.get(topic, []))
             async_ = len(self._async_subscribers.get(topic, []))
         return sync + async_
 
@@ -520,13 +553,13 @@ class EventBus:
         """Return event bus statistics."""
         with self._lock:
             topics = list(
-                set(list(self._subscribers.keys()) + list(self._async_subscribers.keys()))
+                set(list(self._sync.keys()) + list(self._async_subscribers.keys()))
             )
             history_size = len(self._event_history)
             history_bytes = self._history_bytes
             priority_history_size = len(self._priority_history)
             total_subscribers = sum(
-                len(self._subscribers.get(t, [])) + len(self._async_subscribers.get(t, []))
+                len(self._sync.get(t, [])) + len(self._async_subscribers.get(t, []))
                 for t in topics
             )
             slowest = sorted(self._metrics["slowest"], reverse=True)[:5]

@@ -650,3 +650,90 @@ def test_long_recording_can_keep_native_chunk_boundaries(tmp_path):
             assert sum(isinstance(r, Chunk) for r in records) == 1
     finally:
         recorder.stop()
+
+
+def test_interrupted_recording_subscription_cannot_publish_a_complete_file(tmp_path, monkeypatch):
+    from threading import Event as Signal
+
+    from rosclaw.core.event_bus import EventBus
+
+    events = EventBus(subscriber_timeout=0.1, max_timeouts_per_subscriber=1)
+    bus = RuntimeBus(event_bus=events)
+    recorder = PracticeRecorder(bus, data_root=tmp_path, config=RecorderConfig(mcap_enabled=True))
+    release, completed = Signal(), Signal()
+    original = recorder._consume
+
+    def pinned(event, generation):
+        if event.type == "dds.imu" and event.payload["frame"] == 1:
+            release.wait(5)
+            result = original(event, generation)
+            completed.set()
+            return result
+        return original(event, generation)
+
+    monkeypatch.setattr(recorder, "_consume", pinned)
+    recorder.initialize()
+    recorder.start()
+    try:
+        recorder.on_event(
+            RuntimeEvent(type="practice.start", source="test", payload={"practice_id": "p"})
+        )
+        bus.publish(RuntimeEvent(type="dds.imu", source="test", payload={"frame": 1}))
+        assert events.get_stats()["metrics"]["circuit_breaks"] == 1
+        release.set()
+        assert completed.wait(2)
+        bus.publish(RuntimeEvent(type="dds.imu", source="test", payload={"frame": 2}))
+        recorder.on_event(
+            RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"})
+        )
+        assert not recorder.last_flush_barrier["ok"]
+        assert recorder.last_flush_barrier["subscription_interrupted"]
+        assert recorder.summary.mcap_path is None
+        assert recorder.summary.recovery_sha256 is None
+        assert recorder.summary.event_count == 1
+        assert (
+            PracticeLayout(tmp_path).read_manifest("p")["mcap_recording"]["status"] == "incomplete"
+        )
+    finally:
+        release.set()
+        recorder.stop()
+        events._isolation_pool.shutdown()
+
+
+def test_unassigned_sample_failure_blocks_only_its_own_recording(tmp_path, monkeypatch):
+    from rosclaw.core.event_bus import EventBus
+
+    events = EventBus()
+    bus = RuntimeBus(event_bus=events)
+    recorder = PracticeRecorder(bus, data_root=tmp_path, config=RecorderConfig(mcap_enabled=True))
+    original = recorder._runtime_to_envelope
+
+    def fail_before_sequence(event):
+        if event.payload.get("frame") == 2:
+            raise ValueError("invalid measurement")
+        return original(event)
+
+    monkeypatch.setattr(recorder, "_runtime_to_envelope", fail_before_sequence)
+    recorder.initialize()
+    recorder.start()
+    try:
+        for practice, frames in (("broken", [1, 2, 3]), ("fresh", [4, 5])):
+            bus.publish(
+                RuntimeEvent(
+                    type="practice.start", source="test", payload={"practice_id": practice}
+                )
+            )
+            for frame in frames:
+                bus.publish(RuntimeEvent(type="dds.imu", source="test", payload={"frame": frame}))
+            bus.publish(
+                RuntimeEvent(type="practice.stop", source="test", payload={"outcome": "SUCCESS"})
+            )
+            assert recorder.last_flush_barrier["ok"] is (practice == "fresh")
+            if practice == "broken":
+                assert recorder.last_flush_barrier["capture_errors"] == 1
+                assert recorder.summary.mcap_path is None
+                assert recorder.summary.recovery_sha256 is None
+            else:
+                assert _read_message_count(recorder.summary.mcap_path) == 2
+    finally:
+        recorder.stop()
