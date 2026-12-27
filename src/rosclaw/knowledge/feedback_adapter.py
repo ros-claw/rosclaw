@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -35,18 +36,24 @@ def build_usage_feedback(
     practice_ref: str | None = None,
     origin: Literal["user", "agent", "verifier"] = "agent",
 ) -> KnowledgeUsageFeedbackV1:
-    stable = ":".join(
+    # These are opaque identifiers. Separate fields structurally so that e.g.
+    # a colon inside a pack ID can never move part of it into a unit ID. A
+    # retry may update its timestamp or explanation without earning new credit.
+    stable = json.dumps(
         [
+            "usage-v3",
+            usage_ref,
+            context_hash,
             reference_pack_id,
             knowledge_unit_id,
-            advice_id or "",
+            advice_id,
+            receipt_ref,
+            practice_ref,
+            origin,
             verdict,
-            receipt_ref or "",
-            practice_ref or "",
-        ]
+        ],
+        separators=(",", ":"),
     )
-    if usage_ref is not None:
-        stable = f"usage-v2:{usage_ref}:{context_hash}"
     return KnowledgeUsageFeedbackV1(
         feedback_id=f"feedback_{hashlib.sha256(stable.encode()).hexdigest()[:24]}",
         reference_pack_id=reference_pack_id,

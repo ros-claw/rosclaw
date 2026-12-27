@@ -45,6 +45,18 @@ observations without an attempt. Historical rows remain intact. Each report
 summarizes units across the selected store. Keep tenant boundaries at the store.
 No feedback grants execution rights or changes active policy.
 
+## Feedback identity
+
+New reports use a versioned, ordered JSON array to derive the feedback ID.
+It binds the usage reference, context hash, pack, unit, advice, receipt,
+practice, origin and verdict. Identifiers may contain colons. A timestamp or
+explanation change alone gives no extra credit. The wire schema stays at v1.
+
+Retry a pending report using its original payload and ID. In particular,
+do not regenerate an old manual report after upgrading. Earlier clients used
+a different ID formula, so the receiver could count a regenerated report
+again. Historical receipts and feedback IDs stay unchanged.
+
 ## Advice citations
 
 Each recommendation and each accepted or rejected explanation decision

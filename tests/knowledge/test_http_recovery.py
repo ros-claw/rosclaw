@@ -997,3 +997,42 @@ def test_how_decisions_cannot_credit_rejected_evidence(service, monkeypatch, cas
     s.facade.manager.how = provider
     assert s.facade.advise(request, usage=ref).advice_id == "advice_1"
     assert not s.tracker.stats["advised"]
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ({"context_hash": "1" * 64}, {"context_hash": "2" * 64}),
+        (
+            {"reference_pack_id": "lab:pack", "knowledge_unit_id": "unit"},
+            {"reference_pack_id": "lab", "knowledge_unit_id": "pack:unit"},
+        ),
+        (
+            {"receipt_ref": "receipt:a", "practice_ref": "session"},
+            {"receipt_ref": "receipt", "practice_ref": "a:session"},
+        ),
+        ({"origin": "user"}, {"origin": "agent"}),
+        (
+            {"usage_ref": "shared", "knowledge_unit_id": "unit:a"},
+            {"usage_ref": "shared", "knowledge_unit_id": "unit:b"},
+        ),
+    ],
+)
+def test_feedback_deduplication_respects_ownership(service, left, right):
+    from rosclaw.knowledge.feedback_adapter import build_usage_feedback
+
+    base = {
+        "reference_pack_id": "pack",
+        "advice_id": "advice",
+        "knowledge_unit_id": "unit",
+        "context_hash": "a" * 64,
+        "origin": "user",
+        "verdict": "unknown",
+    }
+    one, two = [build_usage_feedback(**(base | part)) for part in (left, right)]
+    again = build_usage_feedback(**(base | left), reason="retry")
+    assert service.facade.feedback(one)
+    assert service.facade.feedback(two)
+    assert not service.facade.feedback(again)
+    assert set(service.saved) == {one.feedback_id, two.feedback_id}
+    assert len(service.saved) == 2
