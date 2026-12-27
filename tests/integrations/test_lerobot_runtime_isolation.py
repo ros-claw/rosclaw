@@ -348,3 +348,80 @@ def test_force_rejects_non_venv_directory(tmp_path: Path, monkeypatch):
         )
 
     assert existing_file.read_text(encoding="utf-8") == "keep"
+
+
+def test_external_without_package_never_registers_even_if_another_python_has_info(monkeypatch):
+    """A global executable cannot stand in for an absent package in the chosen venv."""
+    from rosclaw.integrations.lerobot import installer, runtime
+
+    responses = iter(
+        [
+            CommandResult(True, 0, "3.12.3\n3\n12", "", []),
+            CommandResult(False, 1, "", "missing package", []),
+        ]
+    )
+    monkeypatch.setattr(runtime, "run_command", lambda *args, **kwargs: next(responses))
+    monkeypatch.setattr(runtime, "resolve_lerobot_info", lambda *args: None)
+    wrong = MagicMock(return_value=CommandResult(True, 0, "global", "", ["lerobot-info"]))
+    monkeypatch.setattr(installer, "run_command", wrong)
+    setup = LeRobotInstaller()
+    saved = MagicMock(return_value=None)
+    monkeypatch.setattr(setup, "_write_config", saved)
+    report = setup._register_external(
+        "core", MagicMock(checks=["lerobot-info"]), None, python=sys.executable, env={}
+    )
+    assert not report.ok
+    assert report.runtime.state == "error"
+    assert report.error_code == "lerobot_import_failed"
+    wrong.assert_not_called()
+    saved.assert_not_called()
+
+
+def test_postinstall_info_uses_only_selected_interpreter(monkeypatch, tmp_path):
+    from rosclaw.integrations.lerobot import installer
+
+    python = tmp_path / "venv" / "bin" / "python"
+    runtime = MagicMock(python_executable=python, lerobot_info_executable=None, mode="external")
+
+    def execute(command, **kwargs):
+        return CommandResult(command == ["lerobot-info"], 1, "", "missing", command)
+
+    run = MagicMock(side_effect=execute)
+    monkeypatch.setattr(installer, "run_command", run)
+    report = LeRobotInstaller()._run_post_install_checks(
+        MagicMock(checks=["lerobot-info"]), runtime, {}, {}
+    )
+    assert report and not report.ok
+    assert run.call_args.args[0] == [str(python), "-m", "lerobot.scripts.lerobot_info"]
+
+
+@pytest.mark.parametrize("upgrade", [True, False])
+def test_isolated_upgrade_honors_request_for_a_ready_environment(tmp_path, monkeypatch, upgrade):
+    from rosclaw.integrations.lerobot import installer
+
+    setup = LeRobotInstaller()
+    runtime = MagicMock(
+        state="ready", lerobot_version="0.6.0", python_executable=tmp_path / "bin" / "python"
+    )
+    manager = MagicMock()
+    manager.create_isolated_env.return_value = runtime
+    manager.install_lerobot.return_value = MagicMock(ok=True, details={}, runtime=runtime)
+    monkeypatch.setattr(setup, "env_manager", manager)
+    monkeypatch.setattr(setup, "_write_config", lambda *args: None)
+    monkeypatch.setattr(installer, "find_python312", lambda _: runtime.python_executable)
+    report = setup._install_isolated(
+        "core",
+        MagicMock(checks=[], pip=["lerobot>=0.6,<0.7"]),
+        None,
+        python=None,
+        runtime_path=tmp_path,
+        upgrade=upgrade,
+        force=False,
+        index_url=None,
+        extra_index_url=None,
+        env={},
+    )
+    assert report.ok
+    assert manager.install_lerobot.call_count == int(upgrade)
+    if upgrade:
+        assert manager.install_lerobot.call_args.kwargs["upgrade"] is True

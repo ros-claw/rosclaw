@@ -14,6 +14,7 @@ from rosclaw.integrations.lerobot.config import (
 from rosclaw.integrations.lerobot.env_manager import LeRobotEnvManager
 from rosclaw.integrations.lerobot.profiles import load_profile
 from rosclaw.integrations.lerobot.runtime import (
+    LEROBOT_INFO_MODULE,
     LeRobotRuntime,
     RuntimeMode,
     current_rosclaw_runtime,
@@ -335,9 +336,11 @@ class LeRobotInstaller:
                 details=details,
             )
 
-        if runtime.state in ("ready", "degraded") and runtime.lerobot_version is not None:
-            if not upgrade:
-                details["pip_install"] = {"skipped": True, "reason": "LeRobot already importable and --upgrade not set"}
+        if not upgrade and runtime.state in ("ready", "degraded") and runtime.lerobot_version:
+            details["pip_install"] = {
+                "skipped": True,
+                "reason": "LeRobot already importable and --upgrade not set",
+            }
         else:
             install_report = self.env_manager.install_lerobot(
                 runtime,
@@ -528,25 +531,12 @@ class LeRobotInstaller:
         for check in profile.checks:
             if check == "lerobot-info":
                 info_exe = runtime.lerobot_info_executable
-                if info_exe is not None:
-                    if info_exe == runtime.python_executable:
-                        result = run_command(
-                            [
-                                str(runtime.python_executable),
-                                "-m",
-                                "lerobot.scripts.lerobot_info",
-                            ],
-                            env=env,
-                            timeout=60.0,
-                        )
-                    else:
-                        result = run_command([str(info_exe)], env=env, timeout=60.0)
-                else:
-                    result = run_command(
-                        ["lerobot-info"],
-                        env=env,
-                        timeout=60.0,
-                    )
+                command = (
+                    [str(info_exe)]
+                    if info_exe is not None and info_exe != runtime.python_executable
+                    else [str(runtime.python_executable), "-m", LEROBOT_INFO_MODULE]
+                )
+                result = run_command(command, env=env, timeout=60.0)
             else:
                 check_path = which(check)
                 if check_path:
