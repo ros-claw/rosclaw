@@ -201,3 +201,73 @@ def test_interrupted_offline_to_online_binding_never_changes_the_target(stream, 
         monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
         assert fact_delivery.FactCursor(queue, target, cursor).destination(False) == url
         assert queue.stats()["pending"] == 1
+
+
+@pytest.mark.parametrize("command", ["receipt-facts", "practice-recordings"])
+def test_import_without_cursor_cannot_be_rebound(tmp_path, monkeypatch, capsys, command):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.fact_delivery import destination_binding
+
+    path = tmp_path / "private" / "outbox"
+    path.parent.mkdir(mode=0o700)
+    with closing(OutboxStore(str(path))) as queue:
+        queue.connect()
+    args = ["db", command, "--outbox", str(path)]
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/original")
+    assert _dispatch(args) == 0
+    destination_binding(path).unlink()
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/different")
+    assert _dispatch(args) == 1
+    assert "destination is incomplete" in capsys.readouterr().err
+    assert not destination_binding(path).exists()
+
+
+@pytest.mark.parametrize("command", ["receipt-facts", "practice-recordings"])
+def test_different_follower_cannot_claim_a_dedicated_queue(tmp_path, monkeypatch, capsys, command):
+    from rosclaw.entrypoint import _dispatch
+
+    path = tmp_path / "queue"
+    with closing(OutboxStore(str(path))) as queue:
+        queue.connect()
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/original")
+    other = "practice-recordings" if command == "receipt-facts" else "receipt-facts"
+    assert _dispatch(["db", command, "--outbox", str(path)]) == 0
+    assert _dispatch(["db", other, "--outbox", str(path)]) == 1
+    assert "dedicated" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("quarantined", [False, True])
+def test_claim_checks_old_rows_and_quarantine_before_creating_a_binding(
+    tmp_path, monkeypatch, capsys, quarantined
+):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.storage.fact_delivery import destination_binding
+    from rosclaw.storage.receipt_facts import TARGET
+
+    path = tmp_path / "queue"
+    with closing(OutboxStore(str(path))) as queue:
+        row = queue.enqueue(TARGET, {"id": "prior"})
+        if quarantined:
+            queue.mark_failed(row, "bad record", max_retries=1)
+            assert queue.stats()["dead_letters"] == 1
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://writer@localhost/robot")
+    assert _dispatch(["db", "practice-recordings", "--outbox", str(path)]) == 1
+    assert "dedicated" in capsys.readouterr().err
+    assert not destination_binding(path).exists()
+
+
+def test_offline_claim_allows_first_destination_and_credential_rotation(tmp_path, monkeypatch):
+    from rosclaw.storage.fact_delivery import FactCursor, destination_binding
+    from rosclaw.storage.receipt_facts import TARGET
+
+    path = tmp_path / "queue"
+    cursor = tmp_path / "queue.receipt-cursor"
+    with closing(OutboxStore(str(path))) as queue:
+        assert FactCursor(queue, TARGET, cursor).destination(True) is None
+        assert not destination_binding(path).exists()
+    for writer in ("first", "second"):
+        url = f"seekdb://{writer}@localhost/robot"
+        monkeypatch.setenv("ROSCLAW_SEEKDB_URL", url)
+        with closing(OutboxStore(str(path))) as queue:
+            assert FactCursor(queue, TARGET, cursor).destination(False) == url
+    assert not cursor.exists()

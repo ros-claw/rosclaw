@@ -105,8 +105,9 @@ class FactCursor:
         self.path = private_queue(path, create=True)
         self.saved: dict[str, Any] | None = None
         self._raw: str | None = None
+        queue_path = private_queue(outbox.path, create=True)
         outbox.connect()
-        info = private_queue(outbox.path, create=False).stat()
+        info = private_queue(queue_path, create=False).stat()
         self.queue = [info.st_dev, info.st_ino]
         row = outbox.checkpoint(target)
         external = None
@@ -148,9 +149,17 @@ class FactCursor:
         return binding.read_text(encoding="ascii")
 
     def destination(self, stage_only: bool) -> str | None:
+        # Validate the existing binding before bind_sql_destination can create a file.
+        existing = self._destination()
+        self.outbox.bind_delivery(self.target, existing)
         if stage_only:
             return None
         dsn = bind_sql_destination(self.outbox.path, os.getenv("ROSCLAW_SEEKDB_URL"))
+        if existing is None:
+            destination = self._destination()
+            if destination is None:
+                raise ValueError("fact outbox destination is incomplete")
+            self.outbox.bind_delivery(self.target, destination)
         if self.saved is not None and self.saved["destination"] is None:
             self.save(self.saved)
         return dsn

@@ -168,6 +168,30 @@ class OutboxStore:
     def path(self) -> Path:
         return Path(self._db_path).expanduser().absolute()
 
+    def bind_delivery(self, target: str, destination: str | None) -> None:
+        """Claim a dedicated spool, even when the import has no live feed cursor."""
+        with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS outbox_delivery ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), target TEXT NOT NULL, destination TEXT)"
+            )
+            row = db.execute("SELECT target, destination FROM outbox_delivery").fetchone()
+            if row is None:
+                # Pre-upgrade queues may already contain undelivered or quarantined facts.
+                for table in ("outbox_checkpoint", "outbox", "outbox_dead_letters"):
+                    if db.execute(
+                        f"SELECT 1 FROM {table} WHERE target != ? LIMIT 1", (target,)
+                    ).fetchone():
+                        raise ValueError("use a dedicated outbox for each fact type")
+                db.execute("INSERT INTO outbox_delivery VALUES (1, ?, ?)", (target, destination))
+            elif row["target"] != target:
+                raise ValueError("use a dedicated outbox for each fact type")
+            elif row["destination"] is None and destination is not None:
+                db.execute("UPDATE outbox_delivery SET destination = ?", (destination,))
+            elif row["destination"] != destination:
+                raise ValueError("fact outbox destination is incomplete or changed")
+
     def checkpoint(self, target: str) -> tuple[str, str | None] | None:
         """Latest committed cursor and digest of the preceding external cursor."""
         with self._lock:

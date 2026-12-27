@@ -272,6 +272,13 @@ rosclaw db receipt-facts --ledger ./backup/ledger.sqlite3 \
 rosclaw db receipt-facts --outbox ./private-receipts/outbox.sqlite
 ```
 
+Give receipt and recording imports separate outbox files, including one-time
+imports. Each queue remembers its fact type and the destination host, port
+and database as a digest. Writer credentials may rotate. Preserve the
+`.destination` file with the queue. For a legacy one-time import that has
+lost this file, verify its original target before upgrading. A queue that
+has never been bound can be assigned a destination on first delivery.
+
 The second command uses the SeekDB SQL DSN in `ROSCLAW_SEEKDB_URL`. It reports
 pending retries and dead letters. After a successful staging run, use the
 reported `last_sequence` with the same source and scope to resume scanning.

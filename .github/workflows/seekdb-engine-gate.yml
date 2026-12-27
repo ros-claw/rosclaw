@@ -88,7 +88,7 @@ jobs:
         env:
           ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
         run: |
-          python -m pytest -q tests/storage/test_seekdb_benchmark.py
+          python -m pytest -q tests/storage/test_seekdb_benchmark.py tests/storage/test_fact_checkpoints.py
           python -m pytest tests/storage/test_physical_backup.py \
             tests/integration/seekdb/test_sql_concurrency.py \
             tests/integration/seekdb/test_experiment_fork.py \
