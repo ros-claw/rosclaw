@@ -677,3 +677,66 @@ def test_unknown_commit_result_never_resends_feedback(reference_pack, monkeypatc
     assert s.tracker.stats["ledger_failed"] == 1
     assert not s.know.feedback
     assert s.ledger.aggregate()["unit_1"]["outcome_success_count"] == 1
+
+
+@pytest.mark.parametrize("bad", ["partial", "empty", "borrow", "wrong_snapshot", "duplicate"])
+def test_each_recommendation_must_support_all_its_units(reference_pack, monkeypatch, bad):
+    from rosclaw.knowledge.contracts import AdviceRecommendationV2
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+
+    s = setup_usage(reference_pack)
+    first = reference_pack.items[0]
+    first.knowledge_unit_ids = ["unit_1"]
+    second = first.model_copy(deep=True)
+    second.rank = 2
+    second.knowledge_unit_ids = ["unit_2"]
+    second.evidence_refs[0].evidence_id = "ev_2"
+    reference_pack.items.append(second)
+    ref = take(s)
+    events = []
+    s.bus.subscribe("how.advice.created", events.append)
+    how = s.facade.manager.how
+    advise = how.advise
+    request = {
+        "request_id": "r",
+        "mode": "consult",
+        "query": "q",
+        "context": {"runtime": {"task": "A"}},
+    }
+    both = AdviceRecommendationV2(
+        action_type="inspect",
+        description="d",
+        rationale="r",
+        knowledge_unit_ids=["unit_1", "unit_2", "unit_1"],
+        evidence_refs=first.evidence_refs + second.evidence_refs,
+    )
+    broken = both.model_copy(deep=True)
+    recommendations = [broken]
+    if bad == "empty":
+        broken.evidence_refs.clear()
+    elif bad == "wrong_snapshot":
+        broken.evidence_refs[1].snapshot_id = "other"
+    elif bad == "duplicate":
+        broken.evidence_refs.append(broken.evidence_refs[0].model_copy(update={"excerpt": "other"}))
+    else:
+        broken.evidence_refs.pop()
+        if bad == "borrow":
+            recommendations.insert(0, both)
+
+    def recommend(req):
+        bundle = advise(req)
+        bundle.recommendations = recommendations
+        return bundle
+
+    monkeypatch.setattr(how, "advise", recommend)
+    with pytest.raises(KnowUnavailableError):
+        s.facade.advise(request, usage=ref)
+    assert not events
+    assert all(row["advised_count"] == 0 for row in s.ledger.aggregate().values())
+    recommendations[:] = [both]
+    s.facade.advise(request, usage=ref)
+    assert len(events) == 1
+    assert {k: v["advised_count"] for k, v in s.ledger.aggregate().items()} == {
+        "unit_1": 1,
+        "unit_2": 1,
+    }

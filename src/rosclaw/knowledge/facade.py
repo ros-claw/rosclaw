@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from .contracts import (
@@ -23,18 +24,41 @@ from .usage_tracker import KnowledgeUsageTracker, UsageRef, pack_snapshot
 from .workspace import ActiveReferenceWorkspace
 
 
-def _evidence_for(pack: ReferencePackV2, unit_ids: list[str]) -> list[EvidenceRefV2]:
-    """A citation must come from an item contributing a selected knowledge unit."""
+def _check_citations(
+    pack: ReferencePackV2, unit_ids: list[str], citations: Sequence[EvidenceRefV2 | str]
+) -> None:
+    """Each claim must cover its own units and use only their evidence."""
     selected = set(unit_ids)
-    missing = selected.copy()
-    evidence: list[EvidenceRefV2] = []
+    if not citations:
+        # V2 allows a recommendation to name a single unit without a citation.
+        if not selected or (
+            len(selected) == 1
+            and any(selected.intersection(item.knowledge_unit_ids) for item in pack.items)
+        ):
+            return
+        raise KnowUnavailableError("missing evidence or unknown knowledge unit")
+
+    cited = {c if isinstance(c, str) else c.evidence_id for c in citations}
+    unmatched = cited.copy()
+    unsupported = selected.copy()
+    sources: dict[str, EvidenceRefV2] = {}
     for item in pack.items:
-        if not selected.isdisjoint(item.knowledge_unit_ids):
-            missing.difference_update(item.knowledge_unit_ids)
-            evidence.extend(item.evidence_refs)
-    if missing:
-        raise KnowUnavailableError("unknown knowledge unit")
-    return evidence
+        units = selected.intersection(item.knowledge_unit_ids)
+        for ref in item.evidence_refs:
+            key = ref.evidence_id
+            if key not in cited:
+                continue
+            # Explanations carry only IDs. A cited ID must resolve to the same
+            # source, snapshot and excerpt everywhere in the pack.
+            if sources.setdefault(key, ref) != ref:
+                raise KnowUnavailableError("ambiguous evidence identity")
+            if units:
+                unmatched.discard(key)
+                unsupported.difference_update(units)
+    if unsupported or unmatched:
+        raise KnowUnavailableError("incomplete knowledge and evidence binding")
+    if any(isinstance(c, EvidenceRefV2) and sources[c.evidence_id] != c for c in citations):
+        raise KnowUnavailableError("advice cites unavailable evidence")
 
 
 class KnowledgeFacade:
@@ -185,9 +209,7 @@ class KnowledgeFacade:
             displayed = self.workspace.checkpoint()
             pack = self._advice_source(advice.reference_pack_id)
             for suggestion in advice.recommendations:
-                citations = _evidence_for(pack, suggestion.knowledge_unit_ids)
-                if any(citation not in citations for citation in suggestion.evidence_refs):
-                    raise KnowUnavailableError("advice cites unavailable evidence")
+                _check_citations(pack, suggestion.knowledge_unit_ids, suggestion.evidence_refs)
             if advice.explanation is not None:
                 self._check_explanation(advice.advice_id, advice.explanation, pack, advice.mode)
             if not self.workspace.observe_pack(pack, through=displayed):
@@ -269,9 +291,7 @@ class KnowledgeFacade:
         ):
             raise KnowUnavailableError("explanation does not match its source")
         for decision in explanation.knowledge_used + explanation.knowledge_rejected:
-            ids = {e.evidence_id for e in _evidence_for(pack, decision.knowledge_unit_ids)}
-            if not ids.issuperset(decision.evidence_ids):
-                raise KnowUnavailableError("explanation cites unavailable evidence")
+            _check_citations(pack, decision.knowledge_unit_ids, decision.evidence_ids)
 
     def how_explain(self, advice_id: str) -> dict[str, Any]:
         explanation = HowExplanationV1.model_validate(self.manager.how.explain(advice_id))

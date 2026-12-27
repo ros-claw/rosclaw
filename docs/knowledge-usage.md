@@ -45,6 +45,22 @@ observations without an attempt. Historical rows remain intact. Each report
 summarizes units across the selected store. Keep tenant boundaries at the store.
 No feedback grants execution rights or changes active policy.
 
+## Advice citations
+
+Each recommendation and each accepted or rejected explanation decision
+stands on its own. For every named unit, cite at least one reference from
+an item containing that unit. Every citation must support a named unit.
+One reference can cover several units when the pack links it to all of
+them. Citations on another recommendation cannot supply missing support.
+
+A cited evidence ID must resolve to one identical reference throughout the
+pack, including its snapshot, location, content hash and excerpt. Advice
+supplies full references and explanations supply IDs. A V2 recommendation
+may still omit references for one known unit or make a general suggestion
+without naming a unit. A multi-unit claim needs explicit citations.
+If any claim fails, the facade withholds the entire response and records
+no advised units. The agent tool returns `unavailable`.
+
 ## Ledger failures
 
 The tracker commits all units of one presentation, recommendation or

@@ -678,3 +678,60 @@ def test_support_changes_while_reading_primary(service, monkeypatch, phase, faul
     assert finish(s, other)
     assert [json.loads(x)["receipt_ref"] for x in s.sent[-2:]] == ["r-independent"] * 2
     assert not s.tracker.tracked_count
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("binding", ["missing", "ambiguous", "shared", "repeated", "complete"])
+def test_decision_citations_are_checked_per_unit_on_both_paths(service, accepted, binding):
+    from rosclaw.knowledge.contracts import HowExplanationV1
+    from rosclaw.knowledge.know_client import KnowUnavailableError
+    from tests.knowledge.conftest import FakeHow
+
+    s = service
+    first = s.pack.items[0]
+    if binding != "shared":
+        first.knowledge_unit_ids = ["a"]
+        other = first.model_copy(deep=True)
+        other.rank = 2
+        other.knowledge_unit_ids = ["b"]
+        if binding == "ambiguous":
+            other.evidence_refs[0].snapshot_id = "elsewhere"
+        elif binding != "repeated":
+            other.evidence_refs[0].evidence_id = "ev_2"
+        s.pack.items.append(other)
+    decision = {
+        "knowledge_unit_ids": ["b", "a"],
+        "title": "combined",
+        "compatibility": "compatible" if accepted else "incompatible",
+        "accepted": accepted,
+        "reasons": ["scope"],
+        "evidence_ids": ["ev_2", "ev_1"] if binding == "complete" else ["ev_1"],
+    }
+    explanation = HowExplanationV1(
+        advice_id="advice_1",
+        mode="consult",
+        reference_pack_id="pack_1",
+        knowledge_used=[decision] if accepted else [],
+        knowledge_rejected=[] if accepted else [decision],
+    )
+    provider = FakeHow(s.pack, s.facade.manager.know)
+
+    def advise(request):
+        bundle = provider.advise(request)
+        bundle.explanation = explanation
+        return bundle
+
+    s.facade.manager.how = SimpleNamespace(
+        advise=advise, explain=lambda key: explanation.model_dump()
+    )
+    result = KnowledgeAgentTools(s.facade).call(
+        "rosclaw_how_advice",
+        {"request_id": "r", "mode": "consult", "query": "q", "context": {"runtime": {"task": "A"}}},
+    )
+    if binding in {"missing", "ambiguous"}:
+        with pytest.raises(KnowUnavailableError):
+            s.facade.how_explain("advice_1")
+        assert result == {"status": "unavailable"}
+        assert not s.facade.active_references()["reference_pack_ids"]
+    else:
+        assert result["explanation"] == s.facade.how_explain("advice_1")
