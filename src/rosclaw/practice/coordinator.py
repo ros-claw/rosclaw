@@ -23,7 +23,12 @@ from rosclaw.practice.ids import generate_episode_id, generate_session_id
 from rosclaw.practice.schemas import PracticeEventEnvelope, utc_from_ns
 from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor
 from rosclaw.practice.storage.catalog import PracticeCatalog
-from rosclaw.practice.storage.events import manifest_digest
+from rosclaw.practice.storage.events import (
+    RecordingIdentityError,
+    bind_recorded_event,
+    manifest_digest,
+    session_identity,
+)
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
 from rosclaw.practice.writers.jsonl_writer import JsonlWriter
 from rosclaw.runtime.bus import RuntimeBus
@@ -211,7 +216,11 @@ class PracticeCoordinator(LifecycleMixin):
         practice_id = generate_practice_id()
         session_id = generate_session_id()
         episode_id = generate_episode_id()
-        session_dir = self.layout.create_session_dirs(practice_id)
+        session_dir = (
+            self.layout.claim_recording(practice_id)
+            if self._recorder is None
+            else self.layout.session_dir(practice_id)
+        )
         self._session_start_monotonic_ns = time.monotonic_ns()
         start_ns = time.time_ns()
         start_utc = utc_from_ns(start_ns)
@@ -231,6 +240,7 @@ class PracticeCoordinator(LifecycleMixin):
         # The session owns its instance identity even if the next run is reconfigured.
         body_id = self.config.body_id
         self._session.metadata["evidence_domain"] = "FIXTURE" if self.config.mock else "UNKNOWN"
+        self._identity = session_identity(self._session)
         if body_id:
             self._session.metadata["body_id"] = body_id
         self._event_count = 0
@@ -243,7 +253,7 @@ class PracticeCoordinator(LifecycleMixin):
                 if self.config.recorder.jsonl_rotate_mb > 0
                 else None,
             )
-            self.catalog.insert_practice(
+            self.catalog.claim_practice(
                 {
                     "practice_id": practice_id,
                     "session_id": session_id,
@@ -287,6 +297,8 @@ class PracticeCoordinator(LifecycleMixin):
                     metadata={"trace_id": practice_id, "session_metadata": dict(self._session.metadata)},
                 )
             )
+            if not self._recorder.owns_recording(self._session):
+                raise RecordingIdentityError("recorder did not accept this session")
 
         for adapter in self._adapters:
             try:
@@ -602,6 +614,8 @@ class PracticeCoordinator(LifecycleMixin):
                             continue
                         self._dds_observed = True
                     self._emit(event)
+            except RecordingIdentityError:
+                self.record_failure(["recording_identity_mismatch"])
             except Exception as e:
                 if adapter.source_name == "dds":
                     self.record_failure(["dds_poll_failed"])
@@ -625,6 +639,8 @@ class PracticeCoordinator(LifecycleMixin):
 
     def emit_event(self, event: PracticeEventEnvelope) -> None:
         """Public entry for external callers to inject events."""
+        if not self.is_running or self._stop_event.is_set():
+            raise RuntimeError("Practice is not accepting events")
         self._emit(event)
 
     def record_failure(self, labels: list[str]) -> None:
@@ -636,14 +652,8 @@ class PracticeCoordinator(LifecycleMixin):
 
     def _emit(self, event: PracticeEventEnvelope) -> None:
         if self._session is not None:
-            if event.session_id is None:
-                event.session_id = self._session.session_id
-            if event.task_id is None:
-                event.task_id = self._session.task_id or self._session.task_name
-            if event.skill_id is None:
-                event.skill_id = self._session.skill_id
-            if event.episode_id is None:
-                event.episode_id = self._session.episode_id
+            with self._lock:
+                bind_recorded_event(self._identity, event)
             if event.trace_id is None:
                 event.trace_id = self._session.practice_id
             if event.body_id is None:

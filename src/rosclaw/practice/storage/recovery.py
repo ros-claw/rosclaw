@@ -15,6 +15,7 @@ import yaml
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.schemas import SCHEMA_VERSION, PracticeEventEnvelope
 from rosclaw.practice.storage.catalog import PracticeCatalog, validate_recording_commit
+from rosclaw.practice.storage.events import check_event_id, manifest_identity, recording_identity
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.snapshot_files import (
     _check_reference,
@@ -131,6 +132,7 @@ def save_recovery(layout: PracticeLayout, pid: str) -> str:
 def _verify_events(
     layout: PracticeLayout,
     data: dict[str, Any],
+    manifest: dict[str, Any],
     emit: Callable[[PracticeEventEnvelope, bytes, int], None] | None = None,
 ) -> list[list[Any]]:
     """Stream the same checks for archive import and optional local reconstruction."""
@@ -141,8 +143,11 @@ def _verify_events(
     count = size = 0
     checksum = hashlib.sha256()
 
+    identity = recording_identity(manifest_identity(manifest), [data, data["metadata"]])
+    seen: set[str] = set()
+
     def record(raw: bytes, log_time: int, sequence: int) -> None:
-        nonlocal count, size
+        nonlocal count, size, identity
         count += 1
         try:
             event = PracticeEventEnvelope.model_validate_json(raw, strict=True)
@@ -161,6 +166,10 @@ def _verify_events(
             or b"\n" in raw
         ):
             raise ValueError("recording event identity, time or sequence mismatch")
+        identity = recording_identity(identity, [vars(event)])
+        check_event_id(event.event_id, seen)
+        if count == 1 and data["body_id"] and event.body_id not in (None, data["body_id"]):
+            raise ValueError("mixed body_id in recording header")
         recording_domain(data["metadata"], event.quality)
         if emit:
             emit(event, raw, size)
@@ -305,9 +314,9 @@ def read_recording(
             raise ValueError("archive import requires a sessions-only snapshot without indexes")
         receipt = _receipt(layout, pid, expected, path)
     try:
-        data, _ = _verify_metadata(layout.data_root, receipt, pid)
+        data, manifest = _verify_metadata(layout.data_root, receipt, pid)
         if index_chunks or expected is not None:
-            return data, _verify_events(layout, data)
+            return data, _verify_events(layout, data, manifest)
         # Whole-file staging on Core does not require the optional MCAP reader.
         asset = data["files"]["events_mcap"]
         if _file_fingerprint(layout.data_root, layout.mcap_path(pid)) != (
@@ -413,7 +422,7 @@ def _rebuild(
                 output.write(raw)
                 output.write(b"\n")
 
-            _verify_events(stage, data, emit)
+            _verify_events(stage, data, manifest, emit)
             output.flush()
             os.fsync(output.fileno())
         if not catalog.flush_until(data["event_count"])["ok"]:

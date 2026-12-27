@@ -6,10 +6,7 @@ import tempfile
 from typing import Any
 
 from rosclaw.memory.seekdb_client import InMemoryKnowledgeStore
-from rosclaw.practice.config import PracticeConfig, SourceConfig
-from rosclaw.practice.coordinator import PracticeCoordinator
 from rosclaw.practice.query import PracticeQuery
-from rosclaw.practice.recorder import PracticeRecorder
 from rosclaw.practice.schemas import (
     CandidatePolicyPayload,
     FailureEventPayload,
@@ -19,33 +16,7 @@ from rosclaw.practice.schemas import (
     Sim2RealDeltaPayload,
 )
 from rosclaw.practice.seekdb_ingestor import SeekDBIngestor
-from rosclaw.runtime.bus import RuntimeBus
-
-
-def _run_session_with_events(tmp: str, events: list[dict[str, Any]]) -> str:
-    bus = RuntimeBus()
-    recorder = PracticeRecorder(bus, data_root=tmp, publish_to_event_bus=False)
-    recorder.initialize()
-    recorder.start()
-    cfg = PracticeConfig(
-        robot_id="test_bot",
-        task_name="ok_contact",
-        data_root=tmp,
-        sources=SourceConfig(agent=True, runtime=True),
-        mock=True,
-        publish_to_event_bus=False,
-    )
-    coord = PracticeCoordinator(cfg, runtime_bus=bus, recorder=recorder)
-    coord.initialize()
-    coord.start()
-    practice_id = coord._session.practice_id
-
-    for ev in events:
-        coord.emit_event(PracticeEventEnvelope(**ev))
-
-    coord.stop()
-    recorder.stop()
-    return practice_id
+from tests.practice.recording_fixtures import run_session_with_events as _run_session_with_events
 
 
 def _ingest_and_query(tmp: str, events: list[dict[str, Any]]) -> tuple[str, PracticeQuery]:

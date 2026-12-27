@@ -4,44 +4,15 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
-from typing import Any
 
-from rosclaw.practice.config import PracticeConfig, SourceConfig
-from rosclaw.practice.coordinator import PracticeCoordinator
 from rosclaw.practice.distiller import PracticeDistiller
-from rosclaw.practice.recorder import PracticeRecorder
 from rosclaw.practice.schemas import (
     FailureEventPayload,
     HowInterventionPayload,
     PhysicalFeedbackPayload,
     PracticeEventEnvelope,
 )
-from rosclaw.runtime.bus import RuntimeBus
-
-
-def _run_session_with_events(tmp: str, events: list[dict[str, Any]]):
-    bus = RuntimeBus()
-    recorder = PracticeRecorder(bus, data_root=tmp, publish_to_event_bus=False)
-    recorder.initialize()
-    recorder.start()
-    cfg = PracticeConfig(
-        robot_id="test_bot",
-        task_name="ok_contact",
-        data_root=tmp,
-        sources=SourceConfig(agent=True, runtime=True),
-        mock=True,
-        publish_to_event_bus=False,
-    )
-    coord = PracticeCoordinator(cfg, runtime_bus=bus, recorder=recorder)
-    coord.initialize()
-    coord.start()
-
-    for ev in events:
-        coord.emit_event(PracticeEventEnvelope(**ev))
-
-    coord.stop()
-    recorder.stop()
-    return coord.summary.practice_id
+from tests.practice.recording_fixtures import run_session_with_events as _run_session_with_events
 
 
 def test_distill_body_cognition_from_feedback_events():

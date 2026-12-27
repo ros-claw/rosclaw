@@ -6,7 +6,11 @@ import hashlib
 import json
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
+
+if TYPE_CHECKING:
+    from rosclaw.practice.config import PracticeSession
+    from rosclaw.practice.schemas import PracticeEventEnvelope
 
 
 def recording_lines(path: Path) -> Iterator[tuple[Path, int, str]]:
@@ -85,10 +89,64 @@ def recording_identity(
     return identity
 
 
+def session_identity(session: PracticeSession) -> dict[str, str | None]:
+    """Initialize the same sparse identity used when the closed recording is read."""
+    return recording_identity(
+        {
+            **vars(session),
+            "task_id": session.task_id or session.task_name,
+            "policy_id": session.metadata.get("policy_id"),
+        },
+        [],
+    )
+
+
+def bind_recorded_event(
+    identity: dict[str, str | None],
+    event: PracticeEventEnvelope,
+    *declarations: dict[str, Any],
+) -> None:
+    """Reject conflicting scope before assigning a sequence or changing the event."""
+    from rosclaw.practice.schemas import SCHEMA_VERSION
+
+    if event.schema_version != SCHEMA_VERSION:
+        raise RecordingIdentityError("invalid practice event schema")
+    resolved = recording_identity(identity, [*declarations, vars(event)])
+    for key in ("session_id", "episode_id", "task_id", "skill_id", "policy_id"):
+        if getattr(event, key) is None:
+            setattr(event, key, resolved[key])
+    identity.update(resolved)
+
+
 def manifest_digest(directory: Path) -> str:
     """Use the same exact bytes for practice close and every recovery path."""
     path = directory / "manifest.yaml"
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else ""
+
+
+def manifest_identity(manifest: dict[str, Any]) -> dict[str, str | None]:
+    """Interpret legacy nested task fields just once for JSONL and MCAP."""
+    task = manifest.get("task") or {}
+    if not isinstance(task, dict):
+        raise RecordingIdentityError("invalid task in recording manifest")
+    declared = dict(manifest)
+    for key in ("task_id", "skill_id"):
+        if task.get(key) is not None:
+            if declared.get(key) not in (None, task[key]):
+                raise RecordingIdentityError(f"mixed {key} in manifest")
+            declared[key] = task[key]
+    if declared.get("task_id") is None and task.get("task_name"):
+        name = task["task_name"]
+        if not isinstance(name, str) or not name.strip():
+            raise RecordingIdentityError("invalid task_name in recording")
+        declared["task_id"] = name
+    return recording_identity(declared, [])
+
+
+def check_event_id(value: Any, seen: set[str]) -> None:
+    if not isinstance(value, str) or not value.strip() or value in seen:
+        raise RecordingIdentityError("invalid or repeated event_id in recording")
+    seen.add(value)
 
 
 def read_session(directory: str | Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -108,24 +166,14 @@ def read_session(directory: str | Path) -> tuple[dict[str, Any], list[dict[str, 
             raise RecordingIdentityError("malformed recording manifest") from exc
         if not isinstance(manifest, dict):
             raise RecordingIdentityError("invalid recording manifest")
-    task = manifest.get("task") or {}
-    if not isinstance(task, dict):
-        raise RecordingIdentityError("invalid task in recording manifest")
     events = list(iter_recording_events(directory / "raw" / "events.jsonl"))
     if not events:
         raise RecordingIdentityError("no events in recording")
-    declared = dict(manifest)
-    for key in ("task_id", "skill_id"):
-        if task.get(key) is not None:
-            if declared.get(key) not in (None, task[key]):
-                raise RecordingIdentityError(f"mixed {key} in manifest")
-            declared[key] = task[key]
-    if declared.get("task_id") is None and task.get("task_name"):
-        name = task["task_name"]
-        if not isinstance(name, str) or not name.strip():
-            raise RecordingIdentityError("invalid task_name in recording")
-        declared["task_id"] = name
-    identity = recording_identity(declared, events)
+    seen: set[str] = set()
+    for event in events:
+        if "event_id" in event:
+            check_event_id(event["event_id"], seen)
+    identity = recording_identity(manifest_identity(manifest), events)
     # A composite recording can have telemetry from more than one body.
     body = manifest.get("body_id") or events[0].get("body_id")
     if manifest.get("body_id") and events[0].get("body_id") not in (None, body):

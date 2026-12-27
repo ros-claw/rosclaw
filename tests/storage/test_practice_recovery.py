@@ -323,3 +323,55 @@ def test_recovery_accepts_legacy_recording_without_new_references(tmp_path):
     layout = _record(tmp_path / "original")
     digest = _reseal_identity(layout, [(kind, key, None) for kind, key in _IDENTITY_FIELDS])
     assert _command(layout.data_root, tmp_path / "recovered", digest) == 0
+
+
+@pytest.mark.parametrize("field", ["robot_id", "task_id", "skill_id", "policy_id", "event_id", "header_body", "additional_body"])
+def test_resealed_recording_requires_consistent_observation_identities(tmp_path, field):
+    """Both files, offsets and the trusted receipt agree byte-for-byte on this input."""
+    layout = _record(tmp_path / "src", capture={"frame_id": "imu"})
+    shutil.rmtree(layout.indexes_dir)
+    seal = layout.session_dir(PID) / "recovery.json"
+    receipt = json.loads(seal.read_bytes())
+    source = layout.events_jsonl_path(PID)
+    rows = [json.loads(line) for line in source.read_text().splitlines()]
+    if field == "event_id":
+        rows[-1][field] = rows[0][field]
+    elif field in {"header_body", "additional_body"}:
+        rows[0 if field == "header_body" else -1]["body_id"] = "second"
+    else:
+        if field != "robot_id":
+            rows[0][field] = "first"
+        rows[-1][field] = "another"
+    archive = layout.mcap_path(PID)
+    writer = McapWriter(archive)
+    try:
+        for row in rows:
+            assert writer.write(row)
+    finally:
+        writer.close()
+    source.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+    for key, path in (("events_mcap", archive), ("events_jsonl", source)):
+        receipt["files"][key].update(sha256=_digest(path), size_bytes=path.stat().st_size)
+    seal.write_bytes(_json_bytes(receipt))
+    digest = _digest(seal)
+    source.unlink()
+    target = tmp_path / "destination"
+    queue = OutboxStore(str(tmp_path / "spool"))
+    try:
+
+        def stage():
+            return stage_practice_recording(
+                layout.data_root, PID, scope_id="lab", outbox=queue, recovery_sha256=digest
+            )
+
+        if field == "additional_body":
+            assert stage()
+            assert _command(layout.data_root, target, digest) == 0
+        else:
+            with pytest.raises(ValueError, match="recording|event"):
+                stage()
+            assert queue.stats()["total"] == 0
+            assert _command(layout.data_root, target, digest) == 1
+            assert not target.exists()
+    finally:
+        queue.close()

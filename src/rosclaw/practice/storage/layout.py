@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,8 @@ import yaml
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.config import PracticeSession, PracticeSummary
 from rosclaw.practice.storage.events import iter_recording_events
+from rosclaw.storage.snapshot_files import _token
+from rosclaw.utils.files import open_directory
 
 logger = logging.getLogger("rosclaw.practice.storage.layout")
 
@@ -90,7 +93,7 @@ class PracticeLayout:
             (self._data_root / sub).mkdir(parents=True, exist_ok=True)
 
     def session_dir(self, practice_id: str) -> Path:
-        return self.sessions_dir / practice_id
+        return self.sessions_dir / _token(practice_id, "practice ID")
 
     def raw_dir(self, practice_id: str) -> Path:
         return self.session_dir(practice_id) / "raw"
@@ -130,6 +133,13 @@ class PracticeLayout:
 
     def metrics_dir(self, practice_id: str) -> Path:
         return self.session_dir(practice_id) / "metrics"
+
+    def claim_recording(self, practice_id: str) -> Path:
+        """Reserve one fresh directory, including when an earlier writer crashed."""
+        path = self.session_dir(practice_id)
+        with open_directory(self.sessions_dir.absolute(), create=True) as parent:
+            os.mkdir(path.name, mode=0o700, dir_fd=parent)
+        return self.create_session_dirs(practice_id)
 
     def create_session_dirs(self, practice_id: str) -> Path:
         session = self.session_dir(practice_id)

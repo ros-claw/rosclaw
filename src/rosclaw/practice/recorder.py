@@ -19,6 +19,7 @@ import queue
 import threading
 import time
 from concurrent.futures import Future
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -40,12 +41,19 @@ from rosclaw.practice.schemas import (
     datetime_to_ns,
 )
 from rosclaw.practice.storage.catalog import PracticeCatalog
+from rosclaw.practice.storage.events import (
+    RecordingIdentityError,
+    bind_recorded_event,
+    recording_identity,
+    session_identity,
+)
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
 from rosclaw.practice.writers.jsonl_writer import JsonlWriter
 from rosclaw.practice.writers.mcap_writer import McapWriter
 from rosclaw.runtime.bus import RuntimeBus
 from rosclaw.runtime.component import RuntimeConsumer
 from rosclaw.runtime.event import RuntimeEvent
+from rosclaw.storage.snapshot_files import _token
 
 if TYPE_CHECKING:
     from rosclaw.data.flywheel import DataFlywheel, EventType
@@ -270,12 +278,14 @@ class PracticeRecorder(RuntimeConsumer):
         """
         if event.type in ("practice.start", "practice.stop"):
             raise ValueError("Expected an observation")
-        identity = self._consume(event, self._subscription)
+        identity = self._consume(event, self._subscription, direct=True)
         if identity is None:
             raise RuntimeError("No active recording accepted this observation")
         return identity
 
-    def _consume(self, event: RuntimeEvent, generation: object | None) -> str | None:
+    def _consume(
+        self, event: RuntimeEvent, generation: object | None, *, direct: bool = False
+    ) -> str | None:
         if event.type == "practice.event" and event.source.startswith("practice_recorder:"):
             return None
         with self._session_lock:
@@ -303,6 +313,16 @@ class PracticeRecorder(RuntimeConsumer):
             ):
                 self._auto_start_session_from_skill(event)
             if self._session is None:
+                return None
+            # A complete envelope on the shared bus can belong to another recorder.
+            # Conflicting declarations about *our* recording are not foreign traffic.
+            if (
+                not direct
+                and event.payload.get("schema_version") == SCHEMA_VERSION
+                and event.payload.get("practice_id")
+                and event.payload["practice_id"] != self._session.practice_id
+                and event.metadata.get("practice_id") in (None, event.payload["practice_id"])
+            ):
                 return None
             try:
                 envelope = self._record_event(event)
@@ -362,6 +382,17 @@ class PracticeRecorder(RuntimeConsumer):
             )
         )
 
+    def owns_recording(self, expected: PracticeSession) -> bool:
+        """Wait for a start already in progress, without trusting a bus delivery ACK."""
+        with self._session_lock:
+            active = self._session
+            return (
+                active is not None
+                and self._sealing is None
+                and active.session_dir.absolute() == expected.session_dir.absolute()
+                and session_identity(active) == session_identity(expected)
+            )
+
     def _on_practice_start(self, event: RuntimeEvent) -> None:
         if self._session is not None:
             logger.warning(
@@ -370,21 +401,47 @@ class PracticeRecorder(RuntimeConsumer):
             )
             return
 
+        try:
+            with ExitStack() as resources:
+                self._open_recording(event, resources)
+                resources.pop_all()
+        except BaseException:
+            self._session = None
+            self._writer = None
+            self._catalog = None
+            self._mcap_writer = None
+            self._artifact_store = None
+            self._mcap_path = None
+            raise
+
+    def _open_recording(self, event: RuntimeEvent, resources: ExitStack) -> None:
         payload = event.payload or {}
-        practice_id = payload.get("practice_id") or generate_practice_id()
+        practice_id = _token(payload.get("practice_id", generate_practice_id()), "practice ID")
         robot_id = payload.get("robot_id") or event.robot or self.robot_id
         robot_type = payload.get("robot_type") or event.metadata.get("robot_type")
         task_id = payload.get("task_id") or event.metadata.get("task_id")
         task_name = payload.get("task_name") or event.metadata.get("task_name")
         skill_id = payload.get("skill_id") or event.metadata.get("skill_id")
-        session_id = payload.get("session_id") or event.id
-        episode_id = payload.get("episode_id") or generate_episode_id()
-
-        session_dir = (
-            Path(payload["session_dir"])
-            if payload.get("session_dir")
-            else self.layout.create_session_dirs(practice_id)
+        session_id = _token(payload.get("session_id", event.id), "session ID")
+        episode_id = _token(payload.get("episode_id", generate_episode_id()), "episode ID")
+        recording_identity(
+            {
+                "practice_id": practice_id,
+                "robot_id": robot_id,
+                "session_id": session_id,
+                "episode_id": episode_id,
+                "task_id": task_id,
+                "skill_id": skill_id,
+            },
+            [payload, event.metadata, {"robot_id": event.robot}],
         )
+        session_dir = self.layout.session_dir(practice_id)
+        if "session_dir" in payload and (
+            not isinstance(payload["session_dir"], str)
+            or Path(payload["session_dir"]).absolute() != session_dir.absolute()
+        ):
+            raise RecordingIdentityError("unexpected session_dir for recording")
+        self.layout.claim_recording(practice_id)
         start_time_utc = _format_utc(event.timestamp)
         start_time_ns = datetime_to_ns(event.timestamp)
 
@@ -412,6 +469,7 @@ class PracticeRecorder(RuntimeConsumer):
             "FIXTURE" if self._session.metadata.get("evidence_domain") == "FIXTURE" else "UNKNOWN"
         )
         self._session.metadata["seekdb_enabled"] = payload.get("seekdb_enabled", False)
+        self._identity = session_identity(self._session)
 
         self._event_count = 0
         self._source_event_count = 0
@@ -427,7 +485,9 @@ class PracticeRecorder(RuntimeConsumer):
             failed_set.clear()
 
         self._writer = JsonlWriter(self.layout.events_jsonl_path(practice_id), rotate_mb=None)
+        resources.callback(self._writer.close)
         self._catalog = PracticeCatalog(self.layout.catalog_db_path)
+        resources.callback(self._catalog.close)
         self._artifact_store = ArtifactStore(self.layout.data_root, layout=self.layout)
 
         if self._config.mcap_enabled:
@@ -439,13 +499,20 @@ class PracticeRecorder(RuntimeConsumer):
                     chunk_size_bytes=self._config.mcap_chunk_size_bytes,
                     split_large_events=self._config.mcap_split_large_events,
                 )
+                resources.callback(self._mcap_writer.close)
                 logger.info("MCAP recording enabled: %s", self._mcap_path)
             except Exception as e:
                 logger.warning("Failed to enable MCAP recording: %s", e)
                 self._mcap_writer = None
                 self._mcap_path = None
 
-        self._catalog.insert_practice(
+        self.layout.write_manifest(
+            self._session,
+            sources=payload.get("sources", {}),
+            seekdb_enabled=payload.get("seekdb_enabled", False),
+        )
+
+        self._catalog.claim_practice(
             {
                 "practice_id": practice_id,
                 "session_id": session_id,
@@ -462,12 +529,6 @@ class PracticeRecorder(RuntimeConsumer):
             }
         )
 
-        self.layout.write_manifest(
-            self._session,
-            sources=payload.get("sources", {}),
-            seekdb_enabled=payload.get("seekdb_enabled", False),
-        )
-
         logger.info("PracticeRecorder started session: %s", practice_id)
 
     def _on_practice_stop(self, event: RuntimeEvent) -> None:
@@ -476,7 +537,9 @@ class PracticeRecorder(RuntimeConsumer):
             return
 
         payload = event.payload or {}
-        if payload.get("practice_id") not in (None, self._session.practice_id):
+        try:
+            recording_identity(self._identity, [payload, event.metadata, {"robot_id": event.robot}])
+        except RecordingIdentityError:
             logger.warning("Ignoring practice.stop for a different recording")
             return
         duration_ms = payload.get("duration_ms")
@@ -883,6 +946,7 @@ class PracticeRecorder(RuntimeConsumer):
     def _record_event(self, event: RuntimeEvent) -> PracticeEventEnvelope:
         envelope = self._runtime_to_envelope(event)
         assert self._session is not None
+        bind_recorded_event(self._identity, envelope, event.metadata, {"robot_id": event.robot})
         envelope.quality["evidence_domain"] = self._session.metadata["evidence_domain"]
 
         # Capture body_id from incoming events so the episode summary can be
@@ -960,8 +1024,24 @@ class PracticeRecorder(RuntimeConsumer):
         payload = event.payload or {}
 
         # If a producer already embedded a full PracticeEventEnvelope, reuse it.
-        if payload.get("schema_version") == SCHEMA_VERSION and "practice_id" in payload:
-            return PracticeEventEnvelope(**payload)
+        if "practice_id" in payload and "schema_version" in payload:
+            envelope = PracticeEventEnvelope(**payload)
+            if (
+                event.type not in ("practice.event", envelope.event_type)
+                or (event.body_id is not None and envelope.body_id not in (None, event.body_id))
+            ):
+                raise RecordingIdentityError("conflicting recording event and envelope")
+            for key in ("action_id", "frame_id", "parent_event_id"):
+                value = event.metadata.get(key)
+                if value is not None:
+                    if not isinstance(value, str) or getattr(envelope, key) not in (None, value):
+                        raise RecordingIdentityError(f"conflicting {key} on observation")
+                    setattr(envelope, key, value)
+            if envelope.body_id is None:
+                envelope.body_id = event.body_id
+            return envelope
+        if "practice_id" in payload:
+            recording_identity(self._identity, [payload])
 
         md = event.metadata or {}
         source = md.get("source", event.source)
@@ -972,8 +1052,6 @@ class PracticeRecorder(RuntimeConsumer):
         ts_utc = _format_utc(event.timestamp)
 
         body_id = event.body_id or self._session.metadata.get("body_id")
-        if event.body_id and "body_id" not in self._session.metadata:
-            self._session.metadata["body_id"] = event.body_id
 
         return PracticeEventEnvelope(
             practice_id=self._session.practice_id,

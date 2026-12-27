@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rosclaw.practice.storage.events import RecordingIdentityError
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -727,6 +729,25 @@ class PracticeCatalog:
 
     def insert_practice(self, record: dict[str, Any]) -> None:
         self._insert("practices", record)
+
+    def claim_practice(self, record: dict[str, Any]) -> None:
+        """Reserve all three live identities across processes before accepting samples."""
+        pid, sid, eid = record["practice_id"], record["session_id"], record["episode_id"]
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if self._conn.execute(
+                """SELECT 1 FROM practices WHERE practice_id=? OR session_id=? OR episode_id=?
+                   UNION ALL SELECT 1 FROM practice_sessions WHERE practice_id=? OR session_id=?
+                   UNION ALL SELECT 1 FROM practice_episodes WHERE session_id=? OR episode_id=?
+                   LIMIT 1""",
+                (pid, sid, eid, pid, sid, sid, eid),
+            ).fetchone():
+                raise RecordingIdentityError("recording identity already in use")
+            self._conn.execute(
+                f"INSERT INTO practices ({', '.join(record)}) "
+                f"VALUES ({', '.join('?' for _ in record)})",
+                tuple(record.values()),
+            )
 
     def insert_recorded_event(
         self,
