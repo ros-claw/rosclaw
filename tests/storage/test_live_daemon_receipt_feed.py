@@ -115,7 +115,9 @@ def test_legacy_page_hash_is_stable_and_new_faults_require_an_attested_primary_c
     assert primary_fault([{"code": [code]}]) is None
 
 
-def test_lost_enqueue_ack_replays_same_fact_and_scope_mismatch_does_not_advance(tmp_path, feed, monkeypatch):
+def test_lost_enqueue_ack_replays_same_fact_and_scope_mismatch_does_not_advance(
+    tmp_path, feed, monkeypatch
+):
     checkpoint = tmp_path / "queue" / "checkpoint"
     checkpoint.parent.mkdir(mode=0o700)
     queue = OutboxStore(str(checkpoint.parent / "outbox.db"))

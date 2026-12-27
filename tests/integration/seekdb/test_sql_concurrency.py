@@ -2691,9 +2691,10 @@ def test_live_fact_followers_recover_without_manual_flush(
     generated = 1
     restored = None
     end = time.monotonic() + 35
+    observed = None
 
     def observe(line, **kwargs):
-        nonlocal generated, restored
+        nonlocal generated, restored, observed
         status = json.loads(line)
         stats = status["outbox"]
         assert time.monotonic() < end, status
@@ -2716,7 +2717,8 @@ def test_live_fact_followers_recover_without_manual_flush(
                     restored = time.monotonic()
                     route_up.set()
         elif status["indexed_through"] is not None:
-            assert status["indexed_through"] == status["last_sequence"] == positions[-1]
+            observed = status["indexed_through"]
+            assert observed == status["last_sequence"] == positions[-1]
             assert stats["oldest_unacknowledged_sec"] is None
             assert stats["delivered"] == len(keys)
             raise KeyboardInterrupt
@@ -2728,7 +2730,7 @@ def test_live_fact_followers_recover_without_manual_flush(
         port = closed.getsockname()[1]
         fault.setattr(pymysql, "connect", route)
         assert _dispatch([*command, str(path)]) == 0
-    assert restored is not None
+    assert restored is not None and observed == positions[-1]
     record_property("recovery_s", round(time.monotonic() - restored, 3))
     with closing(OutboxStore(str(path))) as queue:
         expected = sorted((row.payload for row in queue.records()), key=lambda r: r[field])
@@ -2739,7 +2741,9 @@ def test_live_fact_followers_recover_without_manual_flush(
         rows = sorted(store.query(table), key=lambda r: r[field])
         assert rows == expected
     record_property("verified_unique_facts", len(rows))
-    record_property("indexed_through", positions[-1])
+    record_property("indexed_through", observed)
+    record_property("source_position", positions[-1])
     from rosclaw.storage.outbox import _canonical_sha256
 
+    record_property("staged_sha256", _canonical_sha256({"rows": expected}))
     record_property("sql_sha256", _canonical_sha256({"rows": rows}))

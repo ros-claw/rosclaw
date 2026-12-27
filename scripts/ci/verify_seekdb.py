@@ -1,5 +1,7 @@
 """Require a complete, passing set of critical engine tests in pytest JUnit output."""
 
+import math
+import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -7,12 +9,13 @@ from pathlib import Path
 
 SQL = "tests.integration.seekdb.test_sql_concurrency"
 ROLES = "tests.integration.seekdb.test_fact_roles"
+RECOVERY = {
+    (SQL, f"test_live_fact_followers_recover_without_manual_flush[{feed}]"): feed
+    for feed in ("receipt", "recording")
+}
 REQUIRED = {
     (SQL, "test_immutable_fact_conflict_rolls_back_sibling_writes"),
-    *(
-        (SQL, f"test_live_fact_followers_recover_without_manual_flush[{feed}]")
-        for feed in ("receipt", "recording")
-    ),
+    *RECOVERY,
     (
         "tests.storage.test_physical_backup",
         "test_recovery_aborts_on_destination_mismatch_and_after_full_disk",
@@ -44,6 +47,32 @@ REQUIRED = {
 }
 
 
+def _check_recovery(case: ET.Element, feed: str) -> None:
+    """The fixed three-fact outage must include measurable, consistent evidence."""
+    props = case.findall("properties/property")
+    data = {prop.get("name"): prop.get("value", "") for prop in props}
+    try:
+        age = float(data["outage_age_s"])
+        elapsed = float(data["recovery_s"])
+        cursor = int(data["indexed_through"])
+        valid = (
+            len(props) == len(data)
+            and data["backlog"] == data["verified_unique_facts"] == "3"
+            and str(cursor) == data["source_position"] == data["indexed_through"]
+            and (cursor >= 3 if feed == "receipt" else cursor == 3)
+            and math.isfinite(age)
+            and age > 0
+            and math.isfinite(elapsed)
+            and elapsed >= 0
+            and data["staged_sha256"] == data["sql_sha256"]
+            and re.fullmatch(r"[0-9a-f]{64}", data["sql_sha256"]) is not None
+        )
+    except (KeyError, ValueError):
+        valid = False
+    if not valid:
+        raise ValueError(f"missing or inconsistent {feed} recovery evidence")
+
+
 def verify(report: Path) -> None:
     cases = ET.parse(report).findall(".//testcase")
     counts = Counter((case.get("classname"), case.get("name")) for case in cases)
@@ -56,6 +85,10 @@ def verify(report: Path) -> None:
     ]
     if missing or repeated or incomplete:
         raise ValueError(f"SeekDB gate incomplete. {missing=}, {repeated=}, {incomplete=}")
+    for case in cases:
+        feed = RECOVERY.get((case.get("classname", ""), case.get("name", "")))
+        if feed:
+            _check_recovery(case, feed)
     print(f"SeekDB gate verified {len(cases)} cases including {len(REQUIRED)} required cases")
 
 

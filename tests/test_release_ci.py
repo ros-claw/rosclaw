@@ -151,17 +151,41 @@ def test_changes_during_job_collection(monkeypatch, tmp_path, changed):
     assert len(report["runs"]) == 4
 
 
-@pytest.mark.parametrize("mode", ["absent", "skipped", "repeat", "foreign", "renamed", "failed", "error"])
+def _passing_engine_report():
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import REQUIRED
+
+    root = ET.Element("testsuites")
+    suite = ET.SubElement(root, "testsuite")
+    for module, name in sorted(REQUIRED):
+        case = ET.SubElement(suite, "testcase", classname=module, name=name)
+        if name.startswith("test_live_fact_followers_recover_without_manual_flush["):
+            props = ET.SubElement(case, "properties")
+            for key, value in {
+                "backlog": "3",
+                "verified_unique_facts": "3",
+                "source_position": "4" if name.endswith("[receipt]") else "3",
+                "indexed_through": "4" if name.endswith("[receipt]") else "3",
+                "outage_age_s": "1.2",
+                "recovery_s": "0.5",
+                "sql_sha256": "a" * 64,
+                "staged_sha256": "a" * 64,
+            }.items():
+                ET.SubElement(props, "property", name=key, value=value)
+    return root, suite
+
+
+@pytest.mark.parametrize(
+    "mode", ["absent", "skipped", "repeat", "foreign", "renamed", "failed", "error"]
+)
 def test_seekdb_gate_requires_each_critical_case_once(tmp_path, mode):
     import xml.etree.ElementTree as ET
 
     from scripts.ci.verify_seekdb import REQUIRED, verify
 
     report = tmp_path / "exact-sql.xml"
-    root = ET.Element("testsuites")
-    suite = ET.SubElement(root, "testsuite")
-    for module, name in sorted(REQUIRED):
-        ET.SubElement(suite, "testcase", classname=module, name=name)
+    root, suite = _passing_engine_report()
     assert (
         "tests.integration.seekdb.test_sql_concurrency",
         "test_advice_citations_and_attempts_survive_reconnect",
@@ -205,4 +229,46 @@ def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
     assert "scripts/ci/verify_seekdb.py" in paths
     steps = spec["jobs"]["gate-h1-server"]["steps"]
     (run,) = (s["run"] for s in steps if "exact-sql.xml" in s.get("run", ""))
-    assert run.index("--junitxml=") < run.index('python scripts/ci/verify_seekdb.py "$RUNNER_TEMP/exact-sql.xml"')
+    assert run.index("--junitxml=") < run.index(
+        'python scripts/ci/verify_seekdb.py "$RUNNER_TEMP/exact-sql.xml"'
+    )
+
+
+@pytest.mark.parametrize(
+    "feed,metric,bad",
+    [
+        ("receipt", "backlog", ""),
+        ("recording", "backlog", "0"),
+        ("receipt", "indexed_through", "5"),
+        ("recording", "staged_sha256", "b" * 64),
+        ("receipt", "indexed_through", "2"),
+        ("recording", "indexed_through", "4"),
+        ("receipt", "outage_age_s", "0"),
+        ("recording", "recovery_s", "nan"),
+        ("receipt", "recovery_s", "-1"),
+        ("recording", "outage_age_s", "inf"),
+        ("receipt", "verified_unique_facts", "2"),
+        ("recording", "sql_sha256", "g" * 64),
+        ("receipt", "sql_sha256", "duplicate"),
+    ],
+)
+def test_seekdb_gate_rejects_incomplete_recovery_evidence(tmp_path, feed, metric, bad):
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import verify
+
+    report = tmp_path / "report.xml"
+    root, suite = _passing_engine_report()
+    name = f"test_live_fact_followers_recover_without_manual_flush[{feed}]"
+    case = next(case for case in suite if case.get("name") == name)
+    props = case.find("properties")
+    value = next(item for item in props if item.get("name") == metric)
+    if not bad:
+        props.remove(value)
+    elif bad == "duplicate":
+        props.append(deepcopy(value))
+    else:
+        value.set("value", bad)
+    ET.ElementTree(root).write(report)
+    with pytest.raises(ValueError, match="recovery evidence"):
+        verify(report)
