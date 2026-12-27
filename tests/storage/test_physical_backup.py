@@ -730,7 +730,7 @@ def test_domain_assets_must_follow_their_sql_references(source, tmp_path, target
         backup.restore_physical_facts(destination, bundle, target, manifest_sha256=expected)
         == report
     )
-    restored, = destination.query("memory_evidence", {"id": "scoped"})
+    (restored,) = destination.query("memory_evidence", {"id": "scoped"})
     assert restored["artifact_uri"] == practice_source_uri("p", "s")
     assert restored["source_event_id"] == "evt_0010"
     for name in ("rgb/frame.png", depth, "calib", "trajectory"):
@@ -873,9 +873,11 @@ def test_combined_backup_rejects_partial_destinations_and_drift(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("combined", [False, True])
-@pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
-def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase, target_db, combined):
-    """Stop the restorer before SQL commit or after commit with a lost reply."""
+@pytest.mark.parametrize("phase", ["before_commit", "before_ack", "after_commit"])
+def test_seekdb_restore_lock_dies_with_transaction(
+    source, tmp_path, phase, target_db, combined, record_property
+):
+    """Kill the restorer before COMMIT, with its reply unread or after receiving it."""
     import selectors
     import signal
     import subprocess
@@ -890,7 +892,16 @@ def test_seekdb_restore_lock_dies_with_transaction(source, tmp_path, phase, targ
         digest = _combined_backup(data, original, source_dsn, bundle)["manifest_sha256"]
     else:
         digest = backup_physical_facts(original, data, bundle)["manifest_sha256"]
+    inventory = json.loads((bundle / "manifest.json").read_bytes())["assets"]
+    expected_assets = {name: spec["sha256"] for name, spec in inventory.items()}
+
+    def asset_digests():
+        return {
+            name: hashlib.sha256((target / name).read_bytes()).hexdigest() for name in inventory
+        }
+
     child = """
+import select
 import sys
 from pathlib import Path
 from rosclaw.memory.seekdb_client import SeekDBSQLStore
@@ -900,12 +911,23 @@ connect = store._create_raw_connection
 def pause():
     connection = connect()
     commit = connection.commit
-    def interrupt():
-        if sys.argv[5] == "after_commit":
-            commit()
-        print("published", flush=True)
+    def pause_at_commit():
+        print(sys.argv[5], flush=True)
         sys.stdin.readline()
         raise AssertionError("unexpected resume")
+    def unread_reply():
+        # The socket has received the COMMIT reply. PyMySQL has not consumed it.
+        if not select.select([connection._sock], [], [], 15)[0]:
+            raise TimeoutError("no COMMIT reply")
+        pause_at_commit()
+    def interrupt():
+        if sys.argv[5] == "before_ack":
+            connection._read_ok_packet = unread_reply
+            commit()
+            raise AssertionError("missed the acknowledgement barrier")
+        if sys.argv[5] == "after_commit":
+            commit()
+        pause_at_commit()
     connection.commit = interrupt
     return connection
 store._create_raw_connection = pause
@@ -920,10 +942,11 @@ restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha
             with selectors.DefaultSelector() as ready:
                 ready.register(process.stdout, selectors.EVENT_READ)
                 assert ready.select(30)
-                assert process.stdout.readline() == b"published\n"
+                assert process.stdout.readline() == phase.encode() + b"\n"
             assert target.is_dir()
+            assert asset_digests() == expected_assets
             visible = destination.snapshot_physical_facts()
-            assert destination.count("artifacts") == int(combined and phase == "after_commit")
+            assert destination.count("artifacts") == int(combined and phase != "before_commit")
             if phase == "before_commit":
                 assert not any(visible.values())
                 with pytest.raises(ValueError, match="destination database lock"):
@@ -934,6 +957,86 @@ restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha
             process.kill()
             process.wait(timeout=10)
         assert process.returncode == -signal.SIGKILL
+    if phase == "before_commit":
+        recording = next(target.rglob("*.mcap"))
+        verified = recording.read_bytes()
+        recording.write_bytes(b"tampered after crash")
+        with pytest.raises(ValueError, match="restored asset digest"):
+            restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+        assert not any(destination.snapshot_physical_facts().values())
+        assert not destination.count("artifacts")
+        recording.write_bytes(verified)
     restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
-    assert destination.snapshot_physical_facts() == original.rows
+    recovered = destination.snapshot_physical_facts()
+    assert recovered == original.rows
     assert destination.count("artifacts") == int(combined)
+    restored_assets = asset_digests()
+    assert restored_assets == expected_assets
+    record_property("phase", phase)
+    record_property("exit_signal", -process.returncode)
+    record_property("visible_at_cut", sum(map(len, visible.values())))
+    record_property("rows", sum(map(len, recovered.values())))
+    record_property("assets", len(restored_assets))
+    record_property("source_sha256", _canonical_sha256(original.rows))
+    record_property("sql_sha256", _canonical_sha256(recovered))
+    record_property("expected_assets_sha256", _canonical_sha256(expected_assets))
+    record_property("restored_assets_sha256", _canonical_sha256(restored_assets))
+
+
+@pytest.mark.parametrize("fault", ["bytes", "marker", "extra_file", "file_mode", "dir_mode"])
+@pytest.mark.parametrize("phase", ["initial", "retry"])
+def test_restore_checks_published_tree_before_sql_ack(source, tmp_path, monkeypatch, fault, phase):
+    from rosclaw.storage import physical_backup as backup
+
+    root, store = source
+    bundle, target = tmp_path / "bundle", tmp_path / "recovered"
+    digest = backup.backup_physical_facts(store, root, bundle)["manifest_sha256"]
+    destination = FactStore({})
+
+    def alter():
+        recording = next(target.rglob("*.mcap"))
+        if fault == "bytes":
+            recording.write_bytes(b"not the verified bytes")
+        elif fault == "marker":
+            (target / backup._MARKER).write_bytes(b"a" * 64)
+        elif fault == "extra_file":
+            (target / "extra").touch()
+        elif fault == "file_mode":
+            recording.chmod(0o644)
+        else:
+            recording.parent.chmod(0o750)
+
+    if phase == "retry":
+        destination.fail_commit = True
+        with pytest.raises(RuntimeError, match="lost DB"):
+            backup.restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+        destination.fail_commit = False
+        alter()
+    else:
+        publish = backup._publish
+
+        def publish_then_change(stage, path):
+            publish(stage, path)
+            alter()
+
+        monkeypatch.setattr(backup, "_publish", publish_then_change)
+
+    with pytest.raises(ValueError):
+        backup.restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
+    assert destination.rows == {}
+
+
+def test_nested_asset_directories_stay_private_under_standard_umask(source, tmp_path):
+    from rosclaw.storage import physical_backup as backup
+
+    root, store = source
+    bundle, target = tmp_path / "bundle", tmp_path / "recovered"
+    original = os.umask(0o022)
+    try:
+        digest = backup.backup_physical_facts(store, root, bundle)["manifest_sha256"]
+        backup.restore_physical_facts(FactStore({}), bundle, target, manifest_sha256=digest)
+    finally:
+        os.umask(original)
+    for directory in (target, bundle):
+        for entry in directory.rglob("*"):
+            assert stat.S_IMODE(entry.stat().st_mode) == (0o700 if entry.is_dir() else 0o600), entry

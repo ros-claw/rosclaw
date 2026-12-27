@@ -152,13 +152,20 @@ the following as separate checkpoints in the same maintenance window.
    dedicated SeekDB SQL store, a [logical export](https://docs.seekdb.ai/seekdb/upgrading-via-mysqldump/)
    can preserve the plugin's tables. Check every table's schema, row count,
    scope and ordered digest. A private store can span multiple scopes.
+   PowerContext 1.6.2 names each sibling database after its plugin. A second
+   catalog on the same tenant can still reuse the original private store.
+   Verify on a separate instance or tenant and check that it is empty first.
    Never copy unrelated scopes into a less privileged deployment.
 4. Verify the files against hashes retained outside the bundle. Provision a
    new SeekDB target and restore the physical facts. Run PowerContext
    `server db-migrate` on the new server, install the matching plugin
    declarations and run `archive restore --dry-run` before `archive restore
-   --yes`. Check the bundle ID, totals and projection readiness. Restore
-   any private data offline to its matching schema with a separate role.
+   --yes`. This includes an empty embedded SeekDB target. Check the bundle
+   ID, totals and projection readiness. Restore any private data offline
+   to its matching schema with a separate role. Restart the target server
+   while isolated. Check database readiness, enforced access and the loaded
+   plugin digests. PowerContext 1.6.2 can report a ready archive on an
+   unmigrated embedded database whose server cannot start.
 5. Confirm a normal reader is denied before reinstating access. Recreate
    only reviewed, unexpired grants using the bindings API with stable
    idempotency keys. Compare the active bindings, exact Source IDs,

@@ -84,7 +84,15 @@ def _publish_file(path: Path, data: bytes) -> None:
 
 
 def _copy_asset(root: Path, name: str, digest: str, size: int | None, target: Path) -> int:
-    target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # Path.mkdir(parents=True) applies mode only to the final component.
+    # Each new directory is private even when the caller has a permissive umask.
+    missing = []
+    for parent in target.parents:
+        if parent.exists():
+            break
+        missing.append(parent)
+    for parent in reversed(missing):
+        parent.mkdir(mode=0o700)
     checksum = hashlib.sha256()
     total = 0
     with _file_at(root, root / name) as source, _private_file(target) as output:

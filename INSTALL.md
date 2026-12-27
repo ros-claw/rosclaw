@@ -708,8 +708,11 @@ rosclaw db physical-restore --bundle ./backup/facts --data-root ./recovered \
 If the process exits after publishing files or the commit response is lost,
 repeat the same restore with the same digest and paths. The transaction
 serializes restores. It compares a fresh canonical digest of the SQL rows
-with the trusted snapshot before publishing the files. The retry checks
-all asset bytes and rejects a destination with unexpected files or links.
+with the trusted snapshot before publishing the files. Before committing,
+both the first restore and every retry verify the published asset bytes
+and inventory. The restoring account must own the tree, with directories
+at mode 0700 and files at 0600. Unexpected entries, links and permission
+changes stop the restore. Keep all other writers offline during recovery.
 If a retry reports a conflict, keep the original offline and investigate
 the difference in a separate clean destination.
 Keep old restore clients offline during the upgrade because they use a

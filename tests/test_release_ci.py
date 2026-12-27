@@ -160,6 +160,21 @@ def _passing_engine_report():
     suite = ET.SubElement(root, "testsuite")
     for module, name in sorted(REQUIRED):
         case = ET.SubElement(suite, "testcase", classname=module, name=name)
+        if name.startswith("test_seekdb_restore_lock_dies_with_transaction["):
+            props = ET.SubElement(case, "properties")
+            phase = name.split("[")[1].split("-")[0]
+            for key, value in {
+                "phase": phase,
+                "exit_signal": "9",
+                "visible_at_cut": "0" if phase == "before_commit" else "2",
+                "rows": "2",
+                "assets": "2",
+                "source_sha256": "a" * 64,
+                "sql_sha256": "a" * 64,
+                "expected_assets_sha256": "b" * 64,
+                "restored_assets_sha256": "b" * 64,
+            }.items():
+                ET.SubElement(props, "property", name=key, value=value)
         if name.startswith("test_live_fact_followers_recover_without_manual_flush["):
             props = ET.SubElement(case, "properties")
             for key, value in {
@@ -271,4 +286,46 @@ def test_seekdb_gate_rejects_incomplete_recovery_evidence(tmp_path, feed, metric
         value.set("value", bad)
     ET.ElementTree(root).write(report)
     with pytest.raises(ValueError, match="recovery evidence"):
+        verify(report)
+
+
+@pytest.mark.parametrize(
+    "metric,bad",
+    [
+        ("phase", "before_commit"),
+        ("exit_signal", "0"),
+        ("visible_at_cut", "0"),
+        ("rows", "1"),
+        ("assets", "1"),
+        ("source_sha256", "b" * 64),
+        ("sql_sha256", ""),
+        ("restored_assets_sha256", "a" * 64),
+        ("expected_assets_sha256", "duplicate"),
+    ],
+)
+def test_seekdb_gate_requires_each_restore_cut_and_readback(tmp_path, metric, bad):
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import REQUIRED, verify
+
+    report = tmp_path / "restore.xml"
+    root, suite = _passing_engine_report()
+    for name in ("before_commit", "before_ack", "after_commit"):
+        for combined in (True, False):
+            assert (
+                "tests.storage.test_physical_backup",
+                f"test_seekdb_restore_lock_dies_with_transaction[{name}-{combined}]",
+            ) in REQUIRED
+    props = next(
+        case.find("properties") for case in suite if case.get("name").endswith("[before_ack-True]")
+    )
+    value = next(prop for prop in props if prop.get("name") == metric)
+    if not bad:
+        props.remove(value)
+    elif bad == "duplicate":
+        props.append(deepcopy(value))
+    else:
+        value.set("value", bad)
+    ET.ElementTree(root).write(report)
+    with pytest.raises(ValueError, match="restore evidence"):
         verify(report)

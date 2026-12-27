@@ -427,7 +427,7 @@ def restore_physical_facts(
                 mode = target.lstat()
             except FileNotFoundError:
                 _publish(stage, target)
-                return
+                mode = target.lstat()
             if (
                 not stat.S_ISDIR(mode.st_mode)
                 or mode.st_uid != os.geteuid()
@@ -437,8 +437,8 @@ def restore_physical_facts(
             if _read(target, _MARKER, limit=64) != digest.encode("ascii"):
                 raise ValueError("existing Practice destination belongs to a different snapshot")
 
-            # A replay must never adopt another recording, link or local index
-            # that appeared in the published tree after a lost SQL response.
+            # Check the published names on first restore as well as on replay.
+            # The staging copy alone cannot attest what the SQL rows will reference.
             expected = {target / _MARKER}
             for name in inventory:
                 path = target / name
@@ -446,8 +446,12 @@ def restore_physical_facts(
                     expected.add(path)
                     path = path.parent
             for entry in target.rglob("*"):
-                if entry.is_symlink() or entry not in expected:
+                info = entry.lstat()
+                if stat.S_ISLNK(info.st_mode) or entry not in expected:
                     raise ValueError("unexpected entry in existing Practice destination")
+                permissions = 0o700 if stat.S_ISDIR(info.st_mode) else 0o600
+                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != permissions:
+                    raise ValueError("non-private entry in existing Practice destination")
             for name, asset in inventory.items():
                 if _file_fingerprint(target, target / name) != (
                     asset["sha256"],
