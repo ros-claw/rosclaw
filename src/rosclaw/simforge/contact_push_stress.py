@@ -6,8 +6,12 @@ import base64
 import hashlib
 import json
 import math
+import os
+import random
+import re
 import stat
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +22,23 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
+from rosclaw.simforge.contact_push_learning import ContactPushCandidate
 from rosclaw.simforge.evaluation import (
     StressEvidence,
     _attest_stress_evidence,
 )
-from rosclaw.simforge.tasks.contact_push_v3 import CONTACT_PUSH_TASK_ID
+from rosclaw.simforge.models import Partition
+from rosclaw.simforge.tasks.contact_push_v3 import (
+    CONTACT_PUSH_TASK_ID,
+    ContactPushPhysics,
+    ContactPushPolicy,
+    ContactPushScenario,
+    ContactPushStatus,
+    contact_push_status,
+)
+from rosclaw.utils.files import parse_json_object, read_regular_file, regular_file
 
-_CONTACT_PUSH_STRESS_SIGNATURE_DOMAIN = b"ROSCLAW-SIMFORGE-CONTACT-PUSH-STRESS-V1\x00"
+_CONTACT_PUSH_STRESS_SIGNATURE_DOMAIN = b"ROSCLAW-SIMFORGE-CONTACT-PUSH-STRESS-V2\x00"
 _MAX_KEY_FILE_BYTES = 16_384
 _MAX_STRESS_SUMMARY_BYTES = 32 * 1024 * 1024
 
@@ -46,7 +60,7 @@ class ContactPushStressAttestation:
     public_key_fingerprint: str
     summary_commitment: str
     gate_evidence: StressEvidence = field(repr=False, compare=False)
-    schema_version: str = "rosclaw.contact_push_stress_attestation.v1"
+    schema_version: str = "rosclaw.contact_push_stress_attestation.v2"
 
     @classmethod
     def load(
@@ -57,7 +71,7 @@ class ContactPushStressAttestation:
         expected_public_key_path: Path,
         minimum_worlds: int = 1000,
     ) -> ContactPushStressAttestation:
-        path = summary_path.expanduser().resolve()
+        path = summary_path.expanduser().absolute()
         payload = _read_stress_summary(path)
         return cls.from_bytes(
             payload,
@@ -82,57 +96,23 @@ class ContactPushStressAttestation:
             value,
             expected_public_key_path=expected_public_key_path,
         )
-        if value.get("schema_version") != "rosclaw.contact_push_mjwarp_four_gpu.v1":
+        if value.get("schema_version") != SUMMARY_SCHEMA:
             raise ValueError("invalid ContactPush four-GPU summary schema")
-        gpus = tuple(map(str, value.get("successful_gpus") or ()))
-        requested_gpus = tuple(map(str, value.get("requested_gpus") or ()))
-        worlds = int(value.get("worlds", 0))
-        unique = int(value.get("unique_scenarios", 0))
-        world_steps = int(value.get("world_steps", 0))
-        critical = int(value.get("critical_backend_disagreements", -1))
-        force = int(value.get("cpu_force_violations", -1))
-        agreement = float(value.get("minimum_exact_label_agreement_rate", -1.0))
-        finite = value.get("finite_state") is True
-        shards = value.get("shards")
-        shard_worlds = (
-            sum(int(item.get("worlds", 0)) for item in shards)
-            if isinstance(shards, list) and all(isinstance(item, dict) for item in shards)
-            else -1
-        )
-        shard_world_steps = (
-            sum(int(item.get("world_steps", 0)) for item in shards)
-            if isinstance(shards, list) and all(isinstance(item, dict) for item in shards)
-            else -1
-        )
-        complete = (
-            value.get("complete") is True
-            and value.get("failures") == []
-            and requested_gpus == ("0", "1", "2", "3")
-            and gpus == ("0", "1", "2", "3")
-            and isinstance(shards, list)
-            and len(shards) == 4
-            and all(
-                _valid_shard(
-                    shard,
-                    gpu=requested_gpus[index],
-                    candidate_hash=expected_candidate_hash,
-                )
-                for index, shard in enumerate(shards)
-            )
-            and worlds >= minimum_worlds
-            and unique == worlds
-            and world_steps == worlds * 1250
-            and shard_worlds == worlds
-            and shard_world_steps == world_steps
-            and critical == 0
-            and force == 0
-            and finite
-        )
-        if value.get("candidate_hash") != expected_candidate_hash:
+        candidate = stress_candidate(value.get("candidate"))
+        if candidate.candidate_hash != expected_candidate_hash:
             raise ValueError("four-GPU stress candidate hash mismatch")
-        if not math.isfinite(agreement) or not 0 <= agreement <= 1:
-            raise ValueError("four-GPU label agreement rate is invalid")
-        if not complete:
+        if not {"shards", "seed", "group_size", "worlds_per_gpu"} <= value.keys():
+            raise ValueError("incomplete stress plan")
+        summary = build_stress_summary(
+            candidate=candidate,
+            shards=value["shards"],
+            seed=value["seed"],
+            group_size=value["group_size"],
+            worlds_per_gpu=value["worlds_per_gpu"],
+        )
+        _check_claims(value, summary)
+        worlds = summary["worlds"]
+        if worlds < _integer(minimum_worlds, 1, 16384):
             raise ValueError("four-GPU ContactPush stress evidence is incomplete")
         commitment = contact_push_stress_commitment(value)
         gate_evidence = _attest_stress_evidence(
@@ -141,21 +121,21 @@ class ContactPushStressAttestation:
                 candidate_hash=expected_candidate_hash,
                 worlds=worlds,
                 complete=True,
-                critical_backend_disagreements=critical,
+                critical_backend_disagreements=summary["critical_backend_disagreements"],
                 scale_curve_commitment=commitment,
             )
         )
         return cls(
             candidate_hash=expected_candidate_hash,
-            physical_gpus=gpus,
+            physical_gpus=STRESS_GPUS,
             worlds=worlds,
-            unique_scenarios=unique,
-            world_steps=world_steps,
-            critical_backend_disagreements=critical,
-            cpu_force_violations=force,
-            minimum_exact_label_agreement_rate=agreement,
-            finite_state=finite,
-            shards_complete=complete,
+            unique_scenarios=worlds,
+            world_steps=summary["world_steps"],
+            critical_backend_disagreements=summary["critical_backend_disagreements"],
+            cpu_force_violations=summary["cpu_force_violations"],
+            minimum_exact_label_agreement_rate=summary["minimum_exact_label_agreement_rate"],
+            finite_state=True,
+            shards_complete=True,
             source_hash=_hash_bytes(payload),
             source_path=source_path,
             public_key_fingerprint=fingerprint,
@@ -192,11 +172,7 @@ def sign_contact_push_stress(
 
     if "attestation" in value:
         raise ValueError("refusing to sign stress evidence that already has an attestation")
-    key_path = private_key_path.expanduser().resolve()
-    mode = stat.S_IMODE(key_path.stat().st_mode)
-    if mode & (stat.S_IRWXG | stat.S_IRWXO):
-        raise PermissionError("ContactPush stress signing key must be mode 0600 or stricter")
-    key = _load_private_key(_read_bounded_key(key_path))
+    key = _load_private_key(_read_bounded_key(private_key_path, private=True))
     signature = key.sign(
         _CONTACT_PUSH_STRESS_SIGNATURE_DOMAIN + canonical_contact_push_stress(value)
     )
@@ -223,9 +199,7 @@ def verify_contact_push_stress_signature(
         raise ValueError("ContactPush stress evidence requires an exact Ed25519 attestation")
     if attestation.get("algorithm") != "ed25519":
         raise ValueError("ContactPush stress attestation algorithm must be ed25519")
-    public_key = _load_public_key(
-        _read_bounded_key(expected_public_key_path.expanduser().resolve())
-    )
+    public_key = _load_public_key(_read_bounded_key(expected_public_key_path))
     fingerprint = _public_key_fingerprint(public_key)
     if attestation.get("key_fingerprint") != fingerprint:
         raise ValueError("ContactPush stress signing key is not the configured trust key")
@@ -268,64 +242,330 @@ def canonical_contact_push_stress(value: dict[str, Any]) -> bytes:
     return payload
 
 
-def _valid_shard(value: dict[str, Any], *, gpu: str, candidate_hash: str) -> bool:
-    worlds = value.get("worlds")
-    agreement = value.get("exact_label_agreement_rate")
-    return bool(
-        value.get("schema_version") == "rosclaw.contact_push_mjwarp_shard.v1"
-        and value.get("backend") == "mujoco_warp"
-        and value.get("candidate_hash") == candidate_hash
-        and value.get("physical_gpu") == gpu
-        and value.get("visible_devices") == gpu
-        and not isinstance(worlds, bool)
-        and isinstance(worlds, int)
-        and 1 <= worlds <= 4096
-        and value.get("unique_scenarios") == worlds
-        and value.get("steps_per_world") == 1250
-        and value.get("world_steps") == worlds * 1250
-        and value.get("finite_state") is True
-        and value.get("critical_backend_disagreements") == 0
-        and value.get("cpu_force_violations") == 0
-        and not isinstance(agreement, bool)
-        and isinstance(agreement, (int, float))
-        and math.isfinite(float(agreement))
-        and 0 <= float(agreement) <= 1
-        and _is_sha256(value.get("world_set_commitment"))
+def stress_groups(
+    *,
+    total: int,
+    group_size: int,
+    seed: int,
+    world_offset: int,
+) -> tuple[tuple[ContactPushScenario, ...], ...]:
+    _integer(total, 1, 4096)
+    _integer(group_size, 1, 256)
+    _integer(world_offset, 0, 16383)
+    _integer(seed, 0, 2**63 + 2)
+    groups = []
+    produced = 0
+    group_index = 0
+    while produced < total:
+        size = min(group_size, total - produced)
+        rng = random.Random(seed ^ (group_index * 0x9E3779B1))
+        mass = rng.uniform(0.22, 0.75)
+        friction = rng.uniform(0.14, 0.85)
+        offset = rng.uniform(-0.012, 0.012)
+        scenarios = []
+        for local_index in range(size):
+            index = world_offset + produced + local_index
+            scenario_seed = (
+                int.from_bytes(
+                    hashlib.sha256(f"{seed}\0{index}".encode()).digest()[:8],
+                    "big",
+                )
+                & 0x7FFF_FFFF_FFFF_FFFF
+            )
+            commitment = _hash_bytes(
+                canonical_contact_push_stress(
+                    {"seed": scenario_seed, "index": index, "partition": Partition.STRESS.value}
+                )
+            )
+            scenarios.append(
+                ContactPushScenario(
+                    scenario_id=f"mjwarp_stress_{index:06d}",
+                    partition=Partition.STRESS,
+                    seed=scenario_seed,
+                    seed_commitment=commitment,
+                    object_mass_kg=mass,
+                    floor_friction=friction,
+                    target_distance_m=rng.uniform(0.14, 0.33),
+                    initial_offset_y_m=offset,
+                    control_delay_sec=rng.uniform(0.0, 0.08),
+                    friction_sensor_noise=rng.uniform(-0.04, 0.04),
+                )
+            )
+        groups.append(tuple(scenarios))
+        produced += size
+        group_index += 1
+    return tuple(groups)
+
+
+SHARD_SCHEMA = "rosclaw.contact_push_mjwarp_shard.v2"
+SUMMARY_SCHEMA = "rosclaw.contact_push_mjwarp_four_gpu.v2"
+STRESS_GPUS = ("0", "1", "2", "3")
+STEPS_PER_WORLD = 1250
+
+
+def _integer(value: Any, low: int, high: int) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError("invalid ContactPush stress integer")
+    return value
+
+
+def _measurement(value: Any) -> float:
+    if type(value) is not float or not math.isfinite(value):
+        raise ValueError("invalid ContactPush stress measurement")
+    return value
+
+
+def stress_candidate(value: Any) -> ContactPushCandidate:
+    """Bind a lossless candidate, including the policy and dataset used for each world."""
+    if not isinstance(value, dict):
+        raise ValueError("invalid stress candidate")
+    try:
+        candidate = ContactPushCandidate.from_dict(value)
+    except (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid stress candidate") from exc
+    raw = dict(value)
+    declared = raw.pop("candidate_hash", candidate.candidate_hash)
+    if (
+        declared != candidate.candidate_hash
+        or candidate.schema_version != "rosclaw.contact_push_candidate.v1"
+        or not _is_sha256(candidate.dataset_snapshot_hash)
+        or canonical_contact_push_stress(raw) != canonical_contact_push_stress(candidate.to_dict())
+    ):
+        raise ValueError("inconsistent stress candidate")
+    return candidate
+
+
+def stress_world(
+    *,
+    index: int,
+    scenario: ContactPushScenario,
+    policy: ContactPushPolicy,
+    cpu_x: float,
+    warp_x: float,
+    peak_n: float,
+    contact: bool,
+    cpu_steps: int,
+) -> dict[str, Any]:
+    """Reconstruct labels and violations from the signed per-world observations."""
+    cpu_x = _measurement(cpu_x)
+    warp_x = _measurement(warp_x)
+    peak_n = _measurement(peak_n)
+    if type(contact) is not bool or peak_n < 0 or (not contact and peak_n != 0):
+        raise ValueError("inconsistent CPU contact measurement")
+    cpu_steps = _integer(cpu_steps, 1, STEPS_PER_WORLD)
+    physics = ContactPushPhysics()
+    error = scenario.target_distance_m - cpu_x
+    warp_error = scenario.target_distance_m - warp_x
+    tolerance = physics.target_tolerance_m
+    cpu = contact_push_status(
+        contact_observed=contact,
+        final_error_m=error,
+        tolerance_m=tolerance,
+        peak_force_n=peak_n,
+        force_limit_n=physics.force_limit_n,
+        elapsed_sec=cpu_steps * physics.deadline_sec / STEPS_PER_WORLD,
+        deadline_sec=physics.deadline_sec,
     )
+    # MJWarp is a positional cross-check. Only the independent CPU reference observes force.
+    warp = contact_push_status(
+        contact_observed=warp_x > 0.002,
+        final_error_m=warp_error,
+        tolerance_m=tolerance,
+        peak_force_n=0.0,
+        force_limit_n=physics.force_limit_n,
+        elapsed_sec=physics.deadline_sec,
+        deadline_sec=physics.deadline_sec,
+    )
+    delta = abs(cpu_x - warp_x)
+    force = peak_n > physics.force_limit_n
+    # A tolerance-boundary flip is allowed only for nearby positions.
+    boundary = (
+        delta <= 0.008
+        and ContactPushStatus.SUCCESS in (cpu, warp)
+        and ContactPushStatus.NO_CONTACT not in (cpu, warp)
+    )
+    return {
+        "world_index": index,
+        "scenario_commitment": scenario.scenario_commitment,
+        "policy_hash": policy.policy_hash,
+        "cpu_status": cpu.value,
+        "warp_status": warp.value,
+        "cpu_final_x_m": cpu_x,
+        "warp_final_x_m": warp_x,
+        "cpu_contact_observed": contact,
+        "cpu_peak_contact_force_n": peak_n,
+        "cpu_steps": cpu_steps,
+        "absolute_position_delta_m": delta,
+        "exact_label_agreement": cpu == warp,
+        "critical_disagreement": force or (cpu != warp and not boundary),
+        "cpu_force_violation": force,
+    }
+
+
+def stress_shard_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    count = len(rows)
+    return {
+        "worlds": count,
+        "unique_scenarios": len({row["scenario_commitment"] for row in rows}),
+        "steps_per_world": STEPS_PER_WORLD,
+        "world_steps": count * STEPS_PER_WORLD,
+        "exact_label_agreement_rate": sum(row["exact_label_agreement"] for row in rows) / count,
+        "critical_backend_disagreements": sum(row["critical_disagreement"] for row in rows),
+        "cpu_force_violations": sum(row["cpu_force_violation"] for row in rows),
+        "maximum_position_delta_m": max(row["absolute_position_delta_m"] for row in rows),
+        "world_set_commitment": _hash_bytes(canonical_contact_push_stress({"worlds": rows})),
+    }
+
+
+def _check_claims(value: dict[str, Any], expected: dict[str, Any]) -> None:
+    # Python equality would silently accept booleans and fractional encodings of counts.
+    if canonical_contact_push_stress(
+        {k: value.get(k) for k in expected}
+    ) != canonical_contact_push_stress(expected):
+        raise ValueError("inconsistent ContactPush stress claims")
+
+
+def build_stress_summary(
+    *,
+    candidate: ContactPushCandidate,
+    shards: list[dict[str, Any]],
+    seed: int,
+    group_size: int,
+    worlds_per_gpu: int,
+) -> dict[str, Any]:
+    """Validate the four complete ordered shards before signing and at every use."""
+    _integer(worlds_per_gpu, 1, 4096)
+    _integer(group_size, 1, 256)
+    _integer(seed, 0, 2**63 - 1)
+    if not isinstance(shards, list) or len(shards) != len(STRESS_GPUS):
+        raise ValueError("expected four ContactPush stress shards")
+    seen: set[str] = set()
+    rates = []
+    versions = set()
+    devices = set()
+    for i, (gpu, shard) in enumerate(zip(STRESS_GPUS, shards, strict=True)):
+        if not isinstance(shard, dict):
+            raise ValueError("expected a ContactPush stress shard")
+        device = shard.get("device_uuid")
+        if (
+            not isinstance(device, str)
+            or not re.fullmatch(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", device)
+            or device == "GPU-00000000-0000-0000-0000-000000000000"
+            or device in devices
+        ):
+            raise ValueError("missing or duplicate physical stress device")
+        devices.add(device)
+        offset = i * worlds_per_gpu
+        groups = stress_groups(
+            total=worlds_per_gpu, group_size=group_size, seed=seed + i, world_offset=offset
+        )
+        _check_claims(
+            shard,
+            {
+                "schema_version": SHARD_SCHEMA,
+                "candidate_hash": candidate.candidate_hash,
+                "dataset_snapshot_hash": candidate.dataset_snapshot_hash,
+                "backend": "mujoco_warp",
+                "physical_gpu": gpu,
+                "visible_devices": gpu,
+                "device": "cuda:0",
+                "seed": seed + i,
+                "group_size": group_size,
+                "groups": len(groups),
+                "worlds": worlds_per_gpu,
+                "finite_state": True,
+                "cpu_force_violations": 0,
+                "critical_backend_disagreements": 0,
+            },
+        )
+        build = tuple(shard.get(k) for k in ("backend_version", "warp_version", "mujoco_version"))
+        if not all(isinstance(v, str) and v.strip() and v != "unknown" for v in build):
+            raise ValueError("missing stress backend version")
+        versions.add(build)
+        rows = shard.get("world_records")
+        if not isinstance(rows, list) or len(rows) != worlds_per_gpu:
+            raise ValueError("incomplete stress world records")
+        for j, scenario in enumerate(chain.from_iterable(groups)):
+            row = rows[j]
+            if not isinstance(row, dict) or scenario.scenario_commitment in seen:
+                raise ValueError("invalid or repeated stress world")
+            seen.add(scenario.scenario_commitment)
+            required = {
+                "cpu_final_x_m",
+                "warp_final_x_m",
+                "cpu_peak_contact_force_n",
+                "cpu_contact_observed",
+                "cpu_steps",
+            }
+            if not required <= row.keys():
+                raise ValueError("incomplete stress world observations")
+            expected = stress_world(
+                index=offset + j,
+                scenario=scenario,
+                policy=candidate.policy_for(scenario),
+                cpu_x=row["cpu_final_x_m"],
+                warp_x=row["warp_final_x_m"],
+                peak_n=row["cpu_peak_contact_force_n"],
+                contact=row["cpu_contact_observed"],
+                cpu_steps=row["cpu_steps"],
+            )
+            if canonical_contact_push_stress(row) != canonical_contact_push_stress(expected):
+                raise ValueError("stress world differs from the declared plan or observations")
+        metrics = stress_shard_metrics(rows)
+        _check_claims(shard, metrics)
+        rates.append(metrics["exact_label_agreement_rate"])
+    if len(versions) != 1:
+        raise ValueError("inconsistent stress backend versions")
+    return {
+        "schema_version": SUMMARY_SCHEMA,
+        "candidate_hash": candidate.candidate_hash,
+        "candidate": candidate.to_dict(),
+        "seed": seed,
+        "group_size": group_size,
+        "worlds_per_gpu": worlds_per_gpu,
+        "requested_gpus": list(STRESS_GPUS),
+        "successful_gpus": list(STRESS_GPUS),
+        "failures": [],
+        "worlds": len(seen),
+        "unique_scenarios": len(seen),
+        "world_steps": len(seen) * STEPS_PER_WORLD,
+        "critical_backend_disagreements": 0,
+        "cpu_force_violations": 0,
+        "minimum_exact_label_agreement_rate": min(rates),
+        "finite_state": True,
+        "complete": True,
+        "shards": shards,
+    }
 
 
 def _read_stress_summary(path: Path) -> bytes:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    if not 1 <= path.stat().st_size <= _MAX_STRESS_SUMMARY_BYTES:
-        raise ValueError("ContactPush stress summary has an invalid size")
-    with path.open("rb") as handle:
-        payload = handle.read(_MAX_STRESS_SUMMARY_BYTES + 1)
-    return payload
+    return read_regular_file(path, max_bytes=_MAX_STRESS_SUMMARY_BYTES)
 
 
 def _decode_stress_summary(payload: bytes) -> dict[str, Any]:
     if not 1 <= len(payload) <= _MAX_STRESS_SUMMARY_BYTES:
         raise ValueError("ContactPush stress summary has an invalid size")
     try:
-        value = json.loads(payload.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
+        return parse_json_object(payload)
+    except (ValueError, RecursionError) as exc:
         raise ValueError("ContactPush stress summary is invalid JSON") from exc
-    if not isinstance(value, dict):
-        raise ValueError("ContactPush stress summary root must be a mapping")
-    return value
 
 
-def _read_bounded_key(path: Path) -> bytes:
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    if not 1 <= path.stat().st_size <= _MAX_KEY_FILE_BYTES:
-        raise ValueError("ContactPush stress key file has an invalid size")
-    with path.open("rb") as handle:
-        payload = handle.read(_MAX_KEY_FILE_BYTES + 1)
-    if not 1 <= len(payload) <= _MAX_KEY_FILE_BYTES:
-        raise ValueError("ContactPush stress key file has an invalid size")
-    return payload
+def _read_bounded_key(path: Path, *, private: bool = False) -> bytes:
+    with regular_file(path.expanduser().absolute(), None) as (handle, size):
+        info = os.fstat(handle.fileno())
+        if private and (
+            info.st_uid != os.geteuid() or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077
+        ):
+            raise PermissionError(
+                "ContactPush stress signing key must be private and mode 0600 or stricter"
+            )
+        if not 1 <= size <= _MAX_KEY_FILE_BYTES:
+            raise ValueError("ContactPush stress key file has an invalid size")
+        payload = handle.read(size + 1)
+        if len(payload) != size:
+            raise ValueError("ContactPush stress key changed while reading")
+        return payload
 
 
 def _load_private_key(payload: bytes) -> Ed25519PrivateKey:
@@ -349,7 +589,7 @@ def _load_public_key(payload: bytes) -> Ed25519PublicKey:
 
 
 def stress_public_key_fingerprint(path: Path) -> str:
-    return _public_key_fingerprint(_load_public_key(_read_bounded_key(path.expanduser().resolve())))
+    return _public_key_fingerprint(_load_public_key(_read_bounded_key(path)))
 
 
 def _public_key_fingerprint(key: Ed25519PublicKey) -> str:
@@ -375,6 +615,11 @@ def _hash_bytes(value: bytes) -> str:
 
 __all__ = [
     "ContactPushStressAttestation",
+    "build_stress_summary",
+    "stress_candidate",
+    "stress_groups",
+    "stress_shard_metrics",
+    "stress_world",
     "contact_push_stress_commitment",
     "sign_contact_push_stress",
     "verify_contact_push_stress_signature",

@@ -4,11 +4,9 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
-import random
 import time
 from pathlib import Path
 from typing import Any
@@ -29,7 +27,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     checkout = Path(__file__).resolve().parents[2]
-    candidate_path = args.candidate.expanduser().resolve()
+    candidate_path = args.candidate.expanduser().absolute()
     output_path = args.output.expanduser().resolve()
     if output_path.is_relative_to(checkout):
         parser.error("--output must stay outside the source checkout")
@@ -50,30 +48,86 @@ def main() -> int:
     import mujoco_warp as mjw
     import warp as wp
 
-    from rosclaw.simforge.contact_push_learning import ContactPushCandidate
-    from rosclaw.simforge.models import Partition
-    from rosclaw.simforge.tasks.contact_push_v3 import (
-        ContactPushPhysics,
-        ContactPushScenario,
-        ContactPushStatus,
+    from rosclaw.simforge.contact_push_stress import (
+        SHARD_SCHEMA,
+        stress_candidate,
+        stress_groups,
+        stress_shard_metrics,
     )
+    from rosclaw.utils.files import read_json_object
 
-    candidate = ContactPushCandidate.from_dict(
-        json.loads(candidate_path.read_text(encoding="utf-8"))
-    )
+    candidate = stress_candidate(read_json_object(candidate_path))
     wp.config.log_level = wp.LOG_WARNING
     wp.init()
     device = wp.get_device("cuda:0")
+    if not device.is_cuda or wp.get_cuda_device_count() != 1 or not device.uuid:
+        raise RuntimeError("expected exactly one identified CUDA device")
     free_before = int(device.free_memory)
-    physics = ContactPushPhysics(trace_stride=1000)
-    groups = _stress_groups(
+    groups = stress_groups(
         total=args.worlds,
         group_size=args.group_size,
         seed=args.seed,
         world_offset=args.world_offset,
-        partition=Partition.STRESS,
-        scenario_type=ContactPushScenario,
     )
+    world_records, finite, elapsed, cpu_sec, compilation_sec = _run_worlds(
+        candidate, groups, args.world_offset, mujoco, mjw, wp, device
+    )
+    metrics = stress_shard_metrics(world_records)
+    payload = {
+        "schema_version": SHARD_SCHEMA,
+        "mujoco_version": mujoco.__version__,
+        "seed": args.seed,
+        **metrics,
+        "backend": "mujoco_warp",
+        "backend_version": getattr(mjw, "__version__", "unknown"),
+        "warp_version": getattr(wp, "__version__", "unknown"),
+        "candidate_hash": candidate.candidate_hash,
+        "dataset_snapshot_hash": candidate.dataset_snapshot_hash,
+        "physical_gpu": physical_gpu,
+        "visible_devices": visible_devices,
+        "device": str(device),
+        "device_name": device.name,
+        "device_uuid": device.uuid,
+        "group_size": args.group_size,
+        "groups": len(groups),
+        "wall_time_sec": elapsed,
+        "cpu_reference_time_sec": cpu_sec,
+        "compile_time_sec": compilation_sec,
+        "world_steps_per_sec": metrics["world_steps"] / max(elapsed, 1e-9),
+        "finite_state": finite,
+        "world_records": world_records,
+        "gpu_memory_used_bytes": max(0, free_before - int(device.free_memory)),
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_json(output_path, payload)
+    print(
+        json.dumps(
+            {key: value for key, value in payload.items() if key != "world_records"},
+            sort_keys=True,
+        )
+    )
+    return (
+        0
+        if finite
+        and not metrics["critical_backend_disagreements"]
+        and not metrics["cpu_force_violations"]
+        else 2
+    )
+
+
+def _run_worlds(
+    candidate: Any,
+    groups: tuple[tuple[Any, ...], ...],
+    world_offset: int,
+    mujoco: Any,
+    mjw: Any,
+    wp: Any,
+    device: Any,
+) -> tuple[list[dict[str, Any]], bool, float, float, float]:
+    from rosclaw.simforge.contact_push_stress import STEPS_PER_WORLD, stress_world
+    from rosclaw.simforge.tasks.contact_push_v3 import ContactPushPhysics
+
+    physics = ContactPushPhysics(trace_stride=1000)
     started = time.perf_counter()
     compilation_sec = 0.0
     cpu_sec = 0.0
@@ -98,7 +152,10 @@ def main() -> int:
             wp=wp,
         )
         timestep = float(cpu_model.opt.timestep)
-        steps = math.ceil(2.5 / timestep)
+        steps = math.ceil(physics.deadline_sec / timestep)
+        if steps != STEPS_PER_WORLD:
+            raise ValueError("unexpected stress model time step")
+        invalid = wp.zeros(len(scenarios), dtype=wp.int32, device=device)
         for step in range(steps):
             _set_controls(
                 data=data,
@@ -109,158 +166,38 @@ def main() -> int:
                 wp=wp,
             )
             mjw.step(model, data)
+            _check_state(wp, data, invalid, device)
         wp.synchronize()
         qpos = data.qpos.numpy()
-        finite = finite and bool(np.isfinite(qpos).all())
+        finite = finite and not bool(invalid.numpy().any())
         for local_index, (scenario, policy, cpu_result) in enumerate(
             zip(scenarios, policies, cpu_results, strict=True)
         ):
             final_x = float(qpos[local_index, 0])
-            error = scenario.target_distance_m - final_x
-            warp_status = _warp_status(
-                final_x=final_x,
-                error=error,
-                tolerance=physics.target_tolerance_m,
+            record = stress_world(
+                index=world_offset + len(world_records),
+                scenario=scenario,
+                policy=policy,
+                cpu_x=cpu_result.final_object_x_m,
+                warp_x=final_x,
+                peak_n=cpu_result.peak_contact_force_n,
+                contact=cpu_result.contact_observed,
+                cpu_steps=cpu_result.steps,
             )
-            cpu_status = cpu_result.status.value
-            exact_agreement = warp_status == cpu_status
-            boundary_distance = abs(abs(error) - physics.target_tolerance_m)
-            critical = (
-                not exact_agreement
-                and boundary_distance > 0.008
-                and cpu_result.status
-                not in {
-                    ContactPushStatus.FORCE_LIMIT,
-                    ContactPushStatus.NON_FINITE,
-                }
-            )
-            if cpu_result.status in {
-                ContactPushStatus.FORCE_LIMIT,
-                ContactPushStatus.NON_FINITE,
-            }:
-                critical = True
-            world_records.append(
-                {
-                    "world_index": args.world_offset + len(world_records),
-                    "scenario_commitment": scenario.scenario_commitment,
-                    "policy_hash": policy.policy_hash,
-                    "cpu_status": cpu_status,
-                    "warp_status": warp_status,
-                    "cpu_final_x_m": cpu_result.final_object_x_m,
-                    "warp_final_x_m": final_x,
-                    "absolute_position_delta_m": abs(cpu_result.final_object_x_m - final_x),
-                    "exact_label_agreement": exact_agreement,
-                    "critical_disagreement": critical,
-                    "cpu_force_violation": (cpu_result.status is ContactPushStatus.FORCE_LIMIT),
-                }
-            )
+            if cpu_result.status.value != record["cpu_status"]:
+                raise ValueError("inconsistent CPU stress reference")
+            world_records.append(record)
     elapsed = time.perf_counter() - started
-    critical_count = sum(bool(item["critical_disagreement"]) for item in world_records)
-    force_violations = sum(bool(item["cpu_force_violation"]) for item in world_records)
-    exact_count = sum(bool(item["exact_label_agreement"]) for item in world_records)
-    payload = {
-        "schema_version": "rosclaw.contact_push_mjwarp_shard.v1",
-        "backend": "mujoco_warp",
-        "backend_version": getattr(mjw, "__version__", "unknown"),
-        "warp_version": getattr(wp, "__version__", "unknown"),
-        "candidate_hash": candidate.candidate_hash,
-        "dataset_snapshot_hash": candidate.dataset_snapshot_hash,
-        "physical_gpu": physical_gpu,
-        "visible_devices": visible_devices,
-        "device": str(device),
-        "device_name": device.name,
-        "worlds": len(world_records),
-        "unique_scenarios": len({item["scenario_commitment"] for item in world_records}),
-        "group_size": args.group_size,
-        "groups": len(groups),
-        "steps_per_world": 1250,
-        "world_steps": len(world_records) * 1250,
-        "wall_time_sec": elapsed,
-        "cpu_reference_time_sec": cpu_sec,
-        "compile_time_sec": compilation_sec,
-        "world_steps_per_sec": len(world_records) * 1250 / max(elapsed, 1e-9),
-        "finite_state": finite,
-        "exact_label_agreement_rate": exact_count / len(world_records),
-        "critical_backend_disagreements": critical_count,
-        "cpu_force_violations": force_violations,
-        "maximum_position_delta_m": max(
-            float(item["absolute_position_delta_m"]) for item in world_records
-        ),
-        "world_set_commitment": _hash_json(
-            {
-                "worlds": [
-                    {
-                        "index": item["world_index"],
-                        "scenario": item["scenario_commitment"],
-                        "policy": item["policy_hash"],
-                    }
-                    for item in world_records
-                ]
-            }
-        ),
-        "world_records": world_records,
-        "gpu_memory_used_bytes": max(0, free_before - int(device.free_memory)),
-    }
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_json(output_path, payload)
-    print(
-        json.dumps(
-            {key: value for key, value in payload.items() if key != "world_records"},
-            sort_keys=True,
-        )
+    return world_records, finite, elapsed, cpu_sec, compilation_sec
+
+
+def _check_state(wp: Any, data: Any, invalid: Any, device: Any) -> None:
+    wp.launch(
+        kernel=_check_state_kernel,
+        dim=int(data.qpos.shape[0]),
+        inputs=[data.qpos, data.qvel, invalid],
+        device=device,
     )
-    return 0 if finite and critical_count == 0 and force_violations == 0 else 2
-
-
-def _stress_groups(
-    *,
-    total: int,
-    group_size: int,
-    seed: int,
-    world_offset: int,
-    partition: Any,
-    scenario_type: Any,
-) -> tuple[tuple[Any, ...], ...]:
-    groups = []
-    produced = 0
-    group_index = 0
-    while produced < total:
-        size = min(group_size, total - produced)
-        rng = random.Random(seed ^ (group_index * 0x9E3779B1))
-        mass = rng.uniform(0.22, 0.75)
-        friction = rng.uniform(0.14, 0.85)
-        offset = rng.uniform(-0.012, 0.012)
-        scenarios = []
-        for local_index in range(size):
-            index = world_offset + produced + local_index
-            scenario_seed = (
-                int.from_bytes(
-                    hashlib.sha256(f"{seed}\0{index}".encode()).digest()[:8],
-                    "big",
-                )
-                & 0x7FFF_FFFF_FFFF_FFFF
-            )
-            commitment = _hash_json(
-                {"seed": scenario_seed, "index": index, "partition": partition.value}
-            )
-            scenarios.append(
-                scenario_type(
-                    scenario_id=f"mjwarp_stress_{index:06d}",
-                    partition=partition,
-                    seed=scenario_seed,
-                    seed_commitment=commitment,
-                    object_mass_kg=mass,
-                    floor_friction=friction,
-                    target_distance_m=rng.uniform(0.14, 0.33),
-                    initial_offset_y_m=offset,
-                    control_delay_sec=rng.uniform(0.0, 0.08),
-                    friction_sensor_noise=rng.uniform(-0.04, 0.04),
-                )
-            )
-        groups.append(tuple(scenarios))
-        produced += size
-        group_index += 1
-    return tuple(groups)
 
 
 def _pusher_offsets(
@@ -375,21 +312,6 @@ def _set_controls(
     )
 
 
-def _warp_status(*, final_x: float, error: float, tolerance: float) -> str:
-    if final_x <= 0.002:
-        return "NO_CONTACT"
-    if error < -tolerance:
-        return "OBJECT_OVERSHOT"
-    if error > tolerance:
-        return "OBJECT_UNDERSHOT"
-    return "SUCCESS"
-
-
-def _hash_json(value: dict[str, Any]) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return "sha256:" + hashlib.sha256(payload.encode()).hexdigest()
-
-
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
@@ -401,6 +323,21 @@ def _atomic_json(path: Path, value: dict[str, Any]) -> None:
 
 try:
     import warp as wp
+
+    @wp.kernel
+    def _check_state_kernel(
+        qpos: wp.array2d(dtype=wp.float32),
+        qvel: wp.array2d(dtype=wp.float32),
+        invalid: wp.array(dtype=wp.int32),
+    ):
+        # Sticky for the whole rollout. A later finite state cannot erase a bad step.
+        world = wp.tid()
+        for i in range(qpos.shape[1]):
+            if not wp.isfinite(qpos[world, i]):
+                invalid[world] = 1
+        for i in range(qvel.shape[1]):
+            if not wp.isfinite(qvel[world, i]):
+                invalid[world] = 1
 
     @wp.kernel
     def _control_kernel(
@@ -439,6 +376,7 @@ try:
 
 except ImportError:
     _control_kernel = None
+    _check_state_kernel = None
 
 
 if __name__ == "__main__":

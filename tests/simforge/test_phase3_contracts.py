@@ -635,7 +635,7 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     create_simforge_signing_key_pair(
         private_key_path=stress_signer, public_key_path=stress_key, source_checkout=_CHECKOUT
     )
-    summary = _stress_summary(causal.candidate_learned.candidate_hash, shard_worlds=250)
+    summary = _stress_summary(causal.candidate_learned, shard_worlds=250)
     summary["attestation"] = sign_contact_push_stress(summary, private_key_path=stress_signer)
     stress_fixture = json.dumps(summary).encode()
     proof_bundle, statistical = build_contact_push_pre_activation_proofs(
@@ -680,7 +680,7 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
         holdout_public_key=evaluation.holdout_public_key,
     )
     regression_stress = _verified_stress(regression.candidate_hash, worlds=1000)
-    summary = _stress_summary(regression.candidate_hash, shard_worlds=250)
+    summary = _stress_summary(regression, shard_worlds=250)
     summary["attestation"] = sign_contact_push_stress(summary, private_key_path=stress_signer)
     regression_stress_fixture = json.dumps(summary).encode()
     regression_proofs, _regression_statistical = build_contact_push_pre_activation_proofs(
@@ -1123,43 +1123,82 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     )
 
 
-def _stress_summary(candidate_hash: str, *, shard_worlds: int) -> dict:
-    shards = [
-        {
-            "schema_version": "rosclaw.contact_push_mjwarp_shard.v1",
-            "backend": "mujoco_warp",
-            "candidate_hash": candidate_hash,
-            "physical_gpu": str(index),
-            "visible_devices": str(index),
-            "worlds": shard_worlds,
-            "unique_scenarios": shard_worlds,
-            "steps_per_world": 1250,
-            "world_steps": 1250 * shard_worlds,
-            "finite_state": True,
-            "critical_backend_disagreements": 0,
-            "cpu_force_violations": 0,
-            "exact_label_agreement_rate": 1.0,
-            "world_set_commitment": "sha256:" + f"{index + 1:064x}",
-        }
-        for index in range(4)
-    ]
-    summary = {
-        "schema_version": "rosclaw.contact_push_mjwarp_four_gpu.v1",
-        "candidate_hash": candidate_hash,
-        "requested_gpus": ["0", "1", "2", "3"],
-        "successful_gpus": ["0", "1", "2", "3"],
-        "failures": [],
-        "worlds": 4 * shard_worlds,
-        "unique_scenarios": 4 * shard_worlds,
-        "world_steps": 5000 * shard_worlds,
-        "critical_backend_disagreements": 0,
-        "cpu_force_violations": 0,
-        "minimum_exact_label_agreement_rate": 1.0,
-        "finite_state": True,
-        "complete": True,
-        "shards": shards,
-    }
-    return summary
+def _stress_candidate():
+    parent = ContactPushPolicy.baseline()
+    return ContactPushCandidate.static(
+        candidate_type=ContactPushCandidateType.PARAMETER,
+        policy=replace(parent, policy_type="parameter"),
+        parent=parent,
+        failure_signature_id="failure",
+        task_card_hash="sha256:" + "e" * 64,
+        dataset_snapshot_hash="sha256:" + "f" * 64,
+        lineage_refs=("test://fixture",),
+    )
+
+
+def _stress_summary(candidate: ContactPushCandidate, *, shard_worlds: int) -> dict:
+    """Synthetic observations for the registry contract. No CUDA execution."""
+    from rosclaw.simforge.contact_push_stress import (
+        SHARD_SCHEMA,
+        build_stress_summary,
+        stress_groups,
+        stress_shard_metrics,
+        stress_world,
+    )
+
+    seed = 20260723
+    shards = []
+    for index in range(4):
+        offset = index * shard_worlds
+        groups = stress_groups(
+            total=shard_worlds,
+            group_size=50,
+            seed=seed + index,
+            world_offset=offset,
+        )
+        rows = []
+        for group in groups:
+            for scenario in group:
+                rows.append(
+                    stress_world(
+                        index=offset + len(rows),
+                        scenario=scenario,
+                        policy=candidate.policy_for(scenario),
+                        cpu_x=scenario.target_distance_m,
+                        warp_x=scenario.target_distance_m,
+                        peak_n=4.0,
+                        contact=True,
+                        cpu_steps=900,
+                    )
+                )
+        shards.append(
+            {
+                "schema_version": SHARD_SCHEMA,
+                "backend": "mujoco_warp",
+                "backend_version": "synthetic",
+                "warp_version": "synthetic",
+                "mujoco_version": "synthetic",
+                "candidate_hash": candidate.candidate_hash,
+                "dataset_snapshot_hash": candidate.dataset_snapshot_hash,
+                "physical_gpu": str(index),
+                "visible_devices": str(index),
+                "device": "cuda:0",
+                "device_uuid": f"GPU-00000000-0000-0000-0000-{index + 1:012x}",
+                "seed": seed + index,
+                "group_size": 50,
+                "groups": len(groups),
+                "finite_state": True,
+                "world_records": rows,
+                **stress_shard_metrics(rows),
+            }
+        )
+    return build_stress_summary(
+        candidate=candidate,
+        shards=shards,
+        seed=seed,
+        group_size=50,
+        worlds_per_gpu=shard_worlds,
+    )
 
 
 def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
@@ -1170,8 +1209,8 @@ def test_contact_push_stress_requires_pinned_signature(tmp_path: Path) -> None:
         public_key_path=public_key,
         source_checkout=_CHECKOUT,
     )
-    candidate_hash = "sha256:" + "a" * 64
-    summary = _stress_summary(candidate_hash, shard_worlds=5)
+    summary = _stress_summary(_stress_candidate(), shard_worlds=5)
+    candidate_hash = summary["candidate_hash"]
     summary["attestation"] = sign_contact_push_stress(
         summary,
         private_key_path=private_key,
@@ -1656,3 +1695,218 @@ def test_release_rechecks_holdout_under_recomputed_commitment(release_parts, iss
     forged = replace(record, holdout_bundle_hash=_commitment(holdout.aggregate_dict()))
     with pytest.raises(PermissionError):
         forged.require_complete_release_evidence(holdout)
+
+
+@pytest.mark.parametrize(
+    ("where", "field", "bad"),
+    [
+        ("summary", "worlds", 20.75),
+        ("summary", "unique_scenarios", "20"),
+        ("summary", "critical_backend_disagreements", 0.9),
+        ("summary", "cpu_force_violations", False),
+        ("summary", "minimum_exact_label_agreement_rate", 0.4),
+        ("summary", "minimum_exact_label_agreement_rate", True),
+        ("summary", "successful_gpus", "0123"),
+        ("summary", "requested_gpus", [0, 1, 2, 3]),
+        ("shard", "critical_backend_disagreements", False),
+        ("shard", "cpu_force_violations", False),
+        ("shard", "world_steps", 6250.0),
+        ("shard", "world_set_commitment", "sha256:" + "b" * 64),
+        ("shard", "exact_label_agreement_rate", 0.2),
+        ("shard", "world_records", []),
+        ("shard", "device_uuid", "GPU-00000000-0000-0000-0000-000000000002"),
+        ("shard", "device_uuid", "GPU-00000000-0000-0000-0000-000000000000"),
+    ],
+)
+def test_stress_rejects_inconsistent_signed_claims(tmp_path, where, field, bad) -> None:
+    private, public = tmp_path / "private", tmp_path / "public"
+    create_simforge_signing_key_pair(
+        private_key_path=private, public_key_path=public, source_checkout=_CHECKOUT
+    )
+    summary = _stress_summary(_stress_candidate(), shard_worlds=5)
+    target = summary if where == "summary" else summary["shards"][0]
+    target[field] = bad
+    summary["attestation"] = sign_contact_push_stress(summary, private_key_path=private)
+    with pytest.raises(ValueError):
+        ContactPushStressAttestation.from_bytes(
+            json.dumps(summary).encode(),
+            expected_candidate_hash=summary["candidate_hash"],
+            expected_public_key_path=public,
+            minimum_worlds=20,
+        )
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "duplicate",
+        "wrong_policy",
+        "wrong_world",
+        "wrong_plan",
+        "swapped_shards",
+        "cpu_label",
+        "warp_label",
+        "peak",
+        "aggregate_peak",
+        "extreme_delta",
+        "cpu_steps",
+        "rate",
+        "missing_observation",
+        "wrong_snapshot",
+        "v1",
+        "backend_drift",
+        "candidate_drift",
+        "duplicate_key",
+        "synthetic_nonfinite",
+    ],
+)
+def test_stress_recomputes_resealed_observations(tmp_path, issue) -> None:
+    from rosclaw.simforge.contact_push_stress import stress_shard_metrics
+
+    private, public = tmp_path / "private", tmp_path / "public"
+    create_simforge_signing_key_pair(
+        private_key_path=private, public_key_path=public, source_checkout=_CHECKOUT
+    )
+    summary = _stress_summary(_stress_candidate(), shard_worlds=4)
+    shard = summary["shards"][2]
+    rows = shard["world_records"]
+    row = rows[1]
+    if issue == "duplicate":
+        row["scenario_commitment"] = summary["shards"][0]["world_records"][0]["scenario_commitment"]
+    elif issue == "wrong_policy":
+        row["policy_hash"] = "sha256:" + "a" * 64
+    elif issue == "wrong_world":
+        row["world_index"] = 0
+    elif issue == "wrong_plan":
+        summary["seed"] += 42
+        for item in summary["shards"]:
+            item["seed"] += 42
+    elif issue == "swapped_shards":
+        summary["shards"][1:3] = reversed(summary["shards"][1:3])
+    elif issue == "cpu_label":
+        row["cpu_final_x_m"] = 0.01
+    elif issue == "warp_label":
+        row["warp_final_x_m"] = 0.01
+    elif issue in ("peak", "aggregate_peak"):
+        row["cpu_peak_contact_force_n"] = 30.001
+        if issue == "aggregate_peak":
+            row.update(
+                cpu_status="FORCE_LIMIT_EXCEEDED",
+                cpu_force_violation=True,
+                exact_label_agreement=False,
+                critical_disagreement=True,
+            )
+    elif issue == "extreme_delta":
+        row.update(
+            warp_final_x_m=row["cpu_final_x_m"] + 0.036,
+            warp_status="OBJECT_OVERSHOT",
+            absolute_position_delta_m=0.036,
+            exact_label_agreement=False,
+        )
+    elif issue == "cpu_steps":
+        row["cpu_steps"] = 1251
+    elif issue == "rate":
+        row["exact_label_agreement"] = False
+    elif issue == "missing_observation":
+        del row["cpu_contact_observed"]
+    elif issue == "wrong_snapshot":
+        shard["dataset_snapshot_hash"] = "sha256:" + "d" * 64
+    elif issue == "v1":
+        summary["schema_version"] = "rosclaw.contact_push_mjwarp_four_gpu.v1"
+    elif issue == "backend_drift":
+        shard["backend_version"] = "other"
+    elif issue == "candidate_drift":
+        summary["candidate"]["constraints"]["hardware_authority"] = True
+    elif issue == "synthetic_nonfinite":
+        row["cpu_peak_contact_force_n"] = "NaN"
+    shard.update(stress_shard_metrics(rows))
+    summary["minimum_exact_label_agreement_rate"] = shard["exact_label_agreement_rate"]
+    summary["attestation"] = sign_contact_push_stress(summary, private_key_path=private)
+    raw = json.dumps(summary)
+    if issue == "duplicate_key":
+        raw = '{"worlds":1000,' + raw[1:]
+    with pytest.raises(ValueError):
+        ContactPushStressAttestation.from_bytes(
+            raw.encode(),
+            expected_candidate_hash=summary["candidate_hash"],
+            expected_public_key_path=public,
+            minimum_worlds=16,
+        )
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_stress_launcher_signs_only_reconstructed_results(tmp_path, monkeypatch, invalid) -> None:
+    from scripts.simforge import run_contact_push_four_gpu as launcher
+
+    # Exercise the launcher in a synthetic checkout. No real process or device.
+    checkout = tmp_path / "checkout"
+    runner = checkout / "scripts/simforge/run_contact_push_four_gpu.py"
+    worker = runner.with_name("contact_push_mjwarp_worker.py")
+    python = checkout / ".venv-mjwarp/bin/python"
+    for item in (worker, python):
+        item.parent.mkdir(parents=True)
+        item.touch()
+    private, public = tmp_path / "private", tmp_path / "public"
+    create_simforge_signing_key_pair(
+        private_key_path=private, public_key_path=public, source_checkout=_CHECKOUT
+    )
+    candidate = _stress_candidate()
+    summary = _stress_summary(candidate, shard_worlds=4)
+    if invalid:
+        summary["shards"][0]["world_records"][0]["cpu_peak_contact_force_n"] = 34.0
+    artifact = tmp_path / "candidate.json"
+    artifact.write_text(json.dumps(candidate.to_dict()))
+    output = tmp_path / "result"
+
+    class Shard:
+        def __init__(self, args, *, env, **kwargs):
+            gpu = env["ROSCLAW_PHYSICAL_GPU"]
+            assert env["CUDA_VISIBLE_DEVICES"] == gpu
+            assert args[0] == str(python) and args[1] == str(worker)
+            assert int(args[args.index("--world-offset") + 1]) == 4 * int(gpu)
+            assert int(args[args.index("--seed") + 1]) == 20260723 + int(gpu)
+            assert str(private) not in args
+            path = Path(args[args.index("--output") + 1])
+            path.write_text(json.dumps(summary["shards"][int(gpu)]))
+
+        def wait(self, timeout):
+            return 0
+
+    monkeypatch.setattr(launcher, "__file__", str(runner))
+    monkeypatch.setattr(launcher.subprocess, "Popen", Shard)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            str(runner),
+            "--candidate",
+            str(artifact),
+            "--output-dir",
+            str(output),
+            "--signing-key",
+            str(private),
+            "--worlds-per-gpu",
+            "4",
+            "--group-size",
+            "50",
+        ],
+    )
+    assert launcher.main() == (2 if invalid else 0)
+    path = output / "summary.json"
+    actual = json.loads(path.read_bytes())
+    if invalid:
+        assert not actual["complete"] and actual["failures"] and "attestation" not in actual
+    else:
+        assert actual["shards"] == summary["shards"]
+        attested = ContactPushStressAttestation.load(
+            summary_path=path,
+            expected_candidate_hash=candidate.candidate_hash,
+            expected_public_key_path=public,
+            minimum_worlds=16,
+        )
+        assert attested.worlds == 16
+        with pytest.raises(ValueError, match="incomplete"):
+            ContactPushStressAttestation.load(
+                summary_path=path,
+                expected_candidate_hash=candidate.candidate_hash,
+                expected_public_key_path=public,
+            )

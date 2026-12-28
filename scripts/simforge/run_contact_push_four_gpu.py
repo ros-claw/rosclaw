@@ -7,13 +7,19 @@ import argparse
 import json
 import math
 import os
-import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
-from rosclaw.simforge.contact_push_stress import sign_contact_push_stress
+from rosclaw.simforge.contact_push_stress import (
+    STRESS_GPUS,
+    SUMMARY_SCHEMA,
+    build_stress_summary,
+    sign_contact_push_stress,
+    stress_candidate,
+)
+from rosclaw.utils.files import read_json_object
 
 
 def main() -> int:
@@ -29,19 +35,19 @@ def main() -> int:
     args = parser.parse_args()
     checkout = Path(__file__).resolve().parents[2]
     output = args.output_dir.expanduser().resolve()
-    candidate = args.candidate.expanduser().resolve()
-    signing_key = args.signing_key.expanduser().resolve()
+    candidate = args.candidate.expanduser().absolute()
+    signing_key = args.signing_key.expanduser().absolute()
     if output.is_relative_to(checkout):
         parser.error("--output-dir must stay outside the source checkout")
     if signing_key.is_relative_to(checkout):
         parser.error("--signing-key must stay outside the source checkout")
     if not candidate.is_file():
         parser.error("--candidate must identify an existing artifact")
-    gpus = [value.strip() for value in args.gpus.split(",") if value.strip()]
-    if len(gpus) != 4 or len(set(gpus)) != 4:
-        parser.error("--gpus must contain exactly four distinct devices")
-    if not all(re.fullmatch(r"[0-9]+", gpu) for gpu in gpus):
-        parser.error("--gpus accepts numeric CUDA device indices only")
+    gpus = [value.strip() for value in args.gpus.split(",")]
+    if tuple(gpus) != STRESS_GPUS:
+        parser.error("--gpus must be 0,1,2,3 in qualification order")
+    if not 0 <= args.seed < 2**63:
+        parser.error("--seed must be in [0, 2**63)")
     if not 1 <= args.worlds_per_gpu <= 4096:
         parser.error("--worlds-per-gpu must be in [1, 4096]")
     if not 1 <= args.group_size <= 256:
@@ -52,8 +58,7 @@ def main() -> int:
     worker = Path(__file__).with_name("contact_push_mjwarp_worker.py")
     if not python.is_file() or not worker.is_file():
         parser.error("MJWarp Python environment or worker is missing")
-    candidate_value = json.loads(candidate.read_text(encoding="utf-8"))
-    expected_candidate_hash = _candidate_hash(candidate_value)
+    proposal = stress_candidate(read_json_object(candidate))
     output.mkdir(parents=True, exist_ok=False)
     processes = []
     started = time.perf_counter()
@@ -121,64 +126,37 @@ def main() -> int:
             )
             continue
         try:
-            shard = json.loads(path.read_text(encoding="utf-8"))
-            error = _shard_error(
-                shard,
-                gpu=gpu,
-                worlds=args.worlds_per_gpu,
-                candidate_hash=expected_candidate_hash,
-            )
-        except (OSError, json.JSONDecodeError) as exc:
-            failures.append({"gpu": gpu, "error": f"{type(exc).__name__}: {exc}"})
-            continue
-        if error is not None:
-            failures.append({"gpu": gpu, "error": error})
-        else:
-            shards.append(shard)
-    worlds = sum(int(shard["worlds"]) for shard in shards)
-    unique = sum(int(shard["unique_scenarios"]) for shard in shards)
-    critical = sum(int(shard["critical_backend_disagreements"]) for shard in shards)
-    force_violations = sum(int(shard["cpu_force_violations"]) for shard in shards)
-    complete = (
-        len(shards) == 4
-        and worlds == args.worlds_per_gpu * 4
-        and unique == worlds
-        and critical == 0
-        and force_violations == 0
-        and all(shard["finite_state"] is True for shard in shards)
-    )
-    summary = {
-        "schema_version": "rosclaw.contact_push_mjwarp_four_gpu.v1",
-        "candidate_hash": expected_candidate_hash,
-        "requested_gpus": gpus,
-        "successful_gpus": [shard["physical_gpu"] for shard in shards],
-        "failures": failures,
-        "worlds": worlds,
-        "unique_scenarios": unique,
-        "world_steps": sum(int(shard["world_steps"]) for shard in shards),
-        "aggregate_world_steps_per_sec": sum(
-            float(shard["world_steps_per_sec"]) for shard in shards
-        ),
-        "wall_time_sec": time.perf_counter() - started,
-        "critical_backend_disagreements": critical,
-        "cpu_force_violations": force_violations,
-        "minimum_exact_label_agreement_rate": (
-            min(float(shard["exact_label_agreement_rate"]) for shard in shards) if shards else 0.0
-        ),
-        "finite_state": bool(shards) and all(shard["finite_state"] is True for shard in shards),
-        "complete": complete,
-        "shards": [
-            {key: value for key, value in shard.items() if key != "world_records"}
-            for shard in shards
-        ],
-    }
-    summary["attestation"] = sign_contact_push_stress(
-        summary,
-        private_key_path=signing_key,
-    )
+            shards.append(read_json_object(path))
+        except (OSError, ValueError, RecursionError) as exc:
+            failures.append({"gpu": gpu, "error": type(exc).__name__})
+    try:
+        if failures:
+            raise ValueError("one or more ContactPush shards failed")
+        summary = build_stress_summary(
+            candidate=proposal,
+            shards=shards,
+            seed=args.seed,
+            group_size=args.group_size,
+            worlds_per_gpu=args.worlds_per_gpu,
+        )
+        summary["wall_time_sec"] = time.perf_counter() - started
+        summary["aggregate_world_steps_per_sec"] = summary["world_steps"] / summary["wall_time_sec"]
+        summary["attestation"] = sign_contact_push_stress(summary, private_key_path=signing_key)
+    except (OSError, ValueError) as exc:
+        summary = {
+            "schema_version": SUMMARY_SCHEMA,
+            "candidate_hash": proposal.candidate_hash,
+            "requested_gpus": gpus,
+            "failures": failures or [{"error": str(exc)}],
+            "complete": False,
+        }
     _atomic_json(output / "summary.json", summary)
-    print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0 if complete else 2
+    print(
+        json.dumps(
+            {k: v for k, v in summary.items() if k not in {"candidate", "shards"}}, sort_keys=True
+        )
+    )
+    return 0 if summary["complete"] else 2
 
 
 def _terminate(processes: list[tuple[str, Path, Any, subprocess.Popen[Any]]]) -> None:
@@ -194,50 +172,12 @@ def _terminate(processes: list[tuple[str, Path, Any, subprocess.Popen[Any]]]) ->
                 process.wait()
 
 
-def _shard_error(
-    value: Any,
-    *,
-    gpu: str,
-    worlds: int,
-    candidate_hash: str,
-) -> str | None:
-    if not isinstance(value, dict):
-        return "shard_not_mapping"
-    expected = {
-        "schema_version": "rosclaw.contact_push_mjwarp_shard.v1",
-        "candidate_hash": candidate_hash,
-        "physical_gpu": gpu,
-        "visible_devices": gpu,
-        "worlds": worlds,
-        "unique_scenarios": worlds,
-    }
-    if any(value.get(key) != expected_value for key, expected_value in expected.items()):
-        return "shard_contract_mismatch"
-    if value.get("finite_state") is not True:
-        return "non_finite_state"
-    if value.get("critical_backend_disagreements") != 0:
-        return "critical_backend_disagreement"
-    if value.get("cpu_force_violations") != 0:
-        return "candidate_force_violation"
-    return None
-
-
-def _candidate_hash(value: dict[str, Any]) -> str:
-    normalized = dict(value)
-    normalized.pop("candidate_hash", None)
-    payload = json.dumps(
-        normalized,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return "sha256:" + __import__("hashlib").sha256(payload.encode()).hexdigest()
-
-
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
-        json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False),
+        json.dumps(
+            value, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False
+        ),
         encoding="utf-8",
     )
     temporary.replace(path)

@@ -417,7 +417,7 @@ class ContactPushPhysics:
         final_velocity = float(data.cvel[object_body][3])
         error = target_x - final_x
         elapsed = (last_step + 1) * timestep
-        status = _status(
+        status = contact_push_status(
             contact_observed=contact_observed,
             final_error_m=error,
             tolerance_m=self.target_tolerance_m,
@@ -685,7 +685,7 @@ def _command_velocity(
     return 0.0
 
 
-def _status(
+def contact_push_status(
     *,
     contact_observed: bool,
     final_error_m: float,

@@ -157,10 +157,9 @@ def _simulation_release(args: argparse.Namespace) -> int:
         elif args.operation in {"prepare-activation", "activate"}:
             candidate = ContactPushCandidate.from_dict(_read_json(args.candidate))
             promotion = ContactPushPromotionRecord.from_dict(_read_json(args.promotion))
-            with args.stress.open("rb") as handle:
-                stress = handle.read(_MAX_CONFIG_BYTES + 1)
-            if len(stress) > _MAX_CONFIG_BYTES:
-                raise ValueError("stress evidence is larger than 32 MiB")
+            from rosclaw.utils.files import read_regular_file
+
+            stress = read_regular_file(args.stress.absolute(), max_bytes=_MAX_CONFIG_BYTES)
             evidence = SimulationReleaseEvidence(
                 holdout=SignedHoldoutResult.from_dict(_read_json(args.holdout)),
                 validation=_read_json(args.validation),

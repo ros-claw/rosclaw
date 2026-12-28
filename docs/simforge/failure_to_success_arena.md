@@ -28,7 +28,14 @@ A full run performs these steps without human candidate selection:
    Holdout pairs, Counterexample Regression, and 1,000 worlds sharded across
    exactly four physical GPUs. Physics-receipt bundles and the independently
    signed Holdout are process-sealed; the four-GPU aggregate must carry a
-   valid Ed25519 signature bound to the run trust key.
+   valid Ed25519 signature bound to the run trust key. The v2 report binds
+   the policy, seed, grouping and four distinct device UUIDs. The verifier
+   regenerates each scenario and its policy, checks every measured row,
+   then recomputes the labels, peak-force violations and aggregate counts.
+   Reports containing counts alone cannot qualify. Force is measured by
+   the MuJoCo CPU reference. MJWarp cross-checks position. CPU-only Warp
+   runs and test signatures can exercise the checks but cannot qualify a
+   four-GPU deployment.
 9. Require Statistical G1-G14 and the Phase 3 causal gates before producing
    `SIM_CHAMPION`.
 10. Rehearse activation in a body-scoped simulation slot, run an ordinary

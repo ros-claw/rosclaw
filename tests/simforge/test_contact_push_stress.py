@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from rosclaw.simforge.contact_push_stress import stress_groups
 from rosclaw.simforge.models import Partition
 from rosclaw.simforge.tasks.contact_push_v3 import (
     ContactPushPolicy,
@@ -17,13 +18,11 @@ from scripts.simforge import contact_push_mjwarp_worker as worker
 
 
 def _groups(shard: int, worlds: int):
-    return worker._stress_groups(
+    return stress_groups(
         total=worlds,
         group_size=10,
         seed=20260723 + shard,
         world_offset=shard * worlds,
-        partition=Partition.STRESS,
-        scenario_type=ContactPushScenario,
     )
 
 
@@ -131,3 +130,19 @@ def test_warp_cpu_micro_push_matches_delayed_reference() -> None:
             tolerance=0.035,
         )
         np.testing.assert_allclose(data.ctrl.numpy()[0, 0], reference, atol=1e-6)
+
+
+def test_warp_cpu_nonfinite_state_remains_visible_after_recovery() -> None:
+    wp = pytest.importorskip("warp")
+    with wp.ScopedDevice("cpu"):
+        invalid = wp.zeros(2, dtype=wp.int32)
+        data = SimpleNamespace(qpos=wp.zeros((2, 8)), qvel=wp.zeros((2, 7)))
+        for field, index in (("qpos", 0), ("qvel", 1)):
+            array = getattr(data, field)
+            raw = array.numpy().copy()
+            raw[index, -1] = np.nan
+            array.assign(raw)
+            worker._check_state(wp, data, invalid, "cpu")
+            array.zero_()
+        worker._check_state(wp, data, invalid, "cpu")
+        assert invalid.numpy().tolist() == [1, 1]
