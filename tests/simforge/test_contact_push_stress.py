@@ -87,6 +87,10 @@ def test_warp_cpu_per_world_geometry_matches_mujoco() -> None:
         expected.append(data.xpos.copy())
     with wp.ScopedDevice("cpu"):
         _, model, data = worker._put_batch(scenarios, policies, mujoco, mjw)
+        assert model.opt.solver == mjw.SolverType.CG
+        assert model.opt.iterations == 2048
+        assert model.opt.ls_iterations == 50
+        assert data.overflow.numpy().tolist() == [0, 0, 0]
         mjw.kinematics(model, data)
         np.testing.assert_allclose(data.xpos.numpy(), expected, atol=1e-7)
 
@@ -146,3 +150,53 @@ def test_warp_cpu_nonfinite_state_remains_visible_after_recovery() -> None:
             array.zero_()
         worker._check_state(wp, data, invalid, "cpu")
         assert invalid.numpy().tolist() == [1, 1]
+
+
+def test_stress_retains_solver_overflow_in_exact_match() -> None:
+    from rosclaw.simforge.contact_push_stress import stress_shard_metrics, stress_world
+
+    scenario = _scenario()
+    rows = [
+        stress_world(
+            index=i,
+            scenario=scenario,
+            policy=ContactPushPolicy.baseline(),
+            cpu_x=scenario.target_distance_m,
+            warp_x=scenario.target_distance_m,
+            peak_n=3.0,
+            contact=True,
+            cpu_steps=721,
+            warp_overflow=mask,
+        )
+        for i, mask in enumerate([0, 1024, 512 | 16])
+    ]
+    assert all(row["exact_label_agreement"] for row in rows)
+    assert [row["warp_overflow"] for row in rows] == [0, 1024, 528]
+    assert stress_shard_metrics(rows)["warp_overflow_worlds"] == 2
+
+
+def test_stress_rejects_key_entering_checkout_via_parent(tmp_path, monkeypatch, capsys) -> None:
+    from scripts.simforge import run_contact_push_four_gpu as launcher
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    (tmp_path / "keys").mkdir()
+    private = tmp_path / "keys" / ".." / "checkout" / "private"
+    private.touch(mode=0o600)
+    runner = checkout / "scripts/simforge/run_contact_push_four_gpu.py"
+    monkeypatch.setattr(launcher, "__file__", str(runner))
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            str(runner),
+            "--candidate",
+            str(tmp_path / "unused.json"),
+            "--output-dir",
+            str(tmp_path / "output"),
+            "--signing-key",
+            str(private),
+        ],
+    )
+    with pytest.raises(SystemExit):
+        launcher.main()
+    assert "--signing-key must stay outside" in capsys.readouterr().err

@@ -1144,6 +1144,7 @@ def _stress_summary(candidate: ContactPushCandidate, *, shard_worlds: int) -> di
         stress_groups,
         stress_shard_metrics,
         stress_world,
+        warp_solver_profile,
     )
 
     seed = 20260723
@@ -1169,6 +1170,7 @@ def _stress_summary(candidate: ContactPushCandidate, *, shard_worlds: int) -> di
                         peak_n=4.0,
                         contact=True,
                         cpu_steps=900,
+                        warp_overflow=0,
                     )
                 )
         shards.append(
@@ -1176,6 +1178,7 @@ def _stress_summary(candidate: ContactPushCandidate, *, shard_worlds: int) -> di
                 "schema_version": SHARD_SCHEMA,
                 "backend": "mujoco_warp",
                 "backend_version": "synthetic",
+                "warp_solver": warp_solver_profile(),
                 "warp_version": "synthetic",
                 "mujoco_version": "synthetic",
                 "candidate_hash": candidate.candidate_hash,
@@ -1748,6 +1751,10 @@ def test_stress_rejects_inconsistent_signed_claims(tmp_path, where, field, bad) 
         "warp_label",
         "peak",
         "aggregate_peak",
+        "overflow",
+        "missing_overflow",
+        "wrong_solver",
+        "bad_overflow",
         "extreme_delta",
         "cpu_steps",
         "rate",
@@ -1803,6 +1810,14 @@ def test_stress_recomputes_resealed_observations(tmp_path, issue) -> None:
             absolute_position_delta_m=0.036,
             exact_label_agreement=False,
         )
+    elif issue == "overflow":
+        row["warp_overflow"] = 1024
+    elif issue == "bad_overflow":
+        row["warp_overflow"] = False
+    elif issue == "missing_overflow":
+        row.pop("warp_overflow", None)
+    elif issue == "wrong_solver":
+        shard["warp_solver"] = "unspecified"
     elif issue == "cpu_steps":
         row["cpu_steps"] = 1251
     elif issue == "rate":
@@ -1819,7 +1834,13 @@ def test_stress_recomputes_resealed_observations(tmp_path, issue) -> None:
         summary["candidate"]["constraints"]["hardware_authority"] = True
     elif issue == "synthetic_nonfinite":
         row["cpu_peak_contact_force_n"] = "NaN"
-    shard.update(stress_shard_metrics(rows))
+    if issue != "missing_overflow":
+        shard.update(stress_shard_metrics(rows))
+    else:
+        from rosclaw.simforge.contact_push_stress import canonical_contact_push_stress
+        shard["world_set_commitment"] = "sha256:" + hashlib.sha256(
+            canonical_contact_push_stress({"worlds": rows})
+        ).hexdigest()
     summary["minimum_exact_label_agreement_rate"] = shard["exact_label_agreement_rate"]
     summary["attestation"] = sign_contact_push_stress(summary, private_key_path=private)
     raw = json.dumps(summary)

@@ -33,7 +33,10 @@ A full run performs these steps without human candidate selection:
    regenerates each scenario and its policy, checks every measured row,
    then recomputes the labels, peak-force violations and aggregate counts.
    Reports containing counts alone cannot qualify. Force is measured by
-   the MuJoCo CPU reference. MJWarp cross-checks position. CPU-only Warp
+   the MuJoCo CPU reference. MJWarp cross-checks position using the CG
+   solver with at most 2,048 iterations and 50 line-search iterations.
+   Missing overflow records and any nonzero solver or collision overflow
+   invalidate the run, even on matching final labels. CPU-only Warp
    runs and test signatures can exercise the checks but cannot qualify a
    four-GPU deployment.
 9. Require Statistical G1-G14 and the Phase 3 causal gates before producing

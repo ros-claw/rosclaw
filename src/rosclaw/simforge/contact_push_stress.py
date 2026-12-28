@@ -52,6 +52,7 @@ class ContactPushStressAttestation:
     world_steps: int
     critical_backend_disagreements: int
     cpu_force_violations: int
+    warp_overflow_worlds: int
     minimum_exact_label_agreement_rate: float
     finite_state: bool
     shards_complete: bool
@@ -133,6 +134,7 @@ class ContactPushStressAttestation:
             world_steps=summary["world_steps"],
             critical_backend_disagreements=summary["critical_backend_disagreements"],
             cpu_force_violations=summary["cpu_force_violations"],
+            warp_overflow_worlds=summary["warp_overflow_worlds"],
             minimum_exact_label_agreement_rate=summary["minimum_exact_label_agreement_rate"],
             finite_state=True,
             shards_complete=True,
@@ -153,6 +155,7 @@ class ContactPushStressAttestation:
             "world_steps": self.world_steps,
             "critical_backend_disagreements": self.critical_backend_disagreements,
             "cpu_force_violations": self.cpu_force_violations,
+            "warp_overflow_worlds": self.warp_overflow_worlds,
             "minimum_exact_label_agreement_rate": (self.minimum_exact_label_agreement_rate),
             "finite_state": self.finite_state,
             "shards_complete": self.shards_complete,
@@ -301,6 +304,16 @@ SHARD_SCHEMA = "rosclaw.contact_push_mjwarp_shard.v2"
 SUMMARY_SCHEMA = "rosclaw.contact_push_mjwarp_four_gpu.v2"
 STRESS_GPUS = ("0", "1", "2", "3")
 STEPS_PER_WORLD = 1250
+WARP_CG_ITERATIONS = 2048
+WARP_LINE_SEARCH_ITERATIONS = 50
+
+
+def warp_solver_profile() -> dict[str, Any]:
+    return {
+        "solver": "CG",
+        "iterations": WARP_CG_ITERATIONS,
+        "ls_iterations": WARP_LINE_SEARCH_ITERATIONS,
+    }
 
 
 def _integer(value: Any, low: int, high: int) -> int:
@@ -345,6 +358,7 @@ def stress_world(
     peak_n: float,
     contact: bool,
     cpu_steps: int,
+    warp_overflow: int,
 ) -> dict[str, Any]:
     """Reconstruct labels and violations from the signed per-world observations."""
     cpu_x = _measurement(cpu_x)
@@ -395,6 +409,7 @@ def stress_world(
         "cpu_contact_observed": contact,
         "cpu_peak_contact_force_n": peak_n,
         "cpu_steps": cpu_steps,
+        "warp_overflow": _integer(warp_overflow, 0, 2**31 - 1),
         "absolute_position_delta_m": delta,
         "exact_label_agreement": cpu == warp,
         "critical_disagreement": force or (cpu != warp and not boundary),
@@ -411,6 +426,7 @@ def stress_shard_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "world_steps": count * STEPS_PER_WORLD,
         "exact_label_agreement_rate": sum(row["exact_label_agreement"] for row in rows) / count,
         "critical_backend_disagreements": sum(row["critical_disagreement"] for row in rows),
+        "warp_overflow_worlds": sum(row["warp_overflow"] != 0 for row in rows),
         "cpu_force_violations": sum(row["cpu_force_violation"] for row in rows),
         "maximum_position_delta_m": max(row["absolute_position_delta_m"] for row in rows),
         "world_set_commitment": _hash_bytes(canonical_contact_push_stress({"worlds": rows})),
@@ -466,6 +482,8 @@ def build_stress_summary(
                 "candidate_hash": candidate.candidate_hash,
                 "dataset_snapshot_hash": candidate.dataset_snapshot_hash,
                 "backend": "mujoco_warp",
+                "warp_solver": warp_solver_profile(),
+                "warp_overflow_worlds": 0,
                 "physical_gpu": gpu,
                 "visible_devices": gpu,
                 "device": "cuda:0",
@@ -496,6 +514,7 @@ def build_stress_summary(
                 "cpu_peak_contact_force_n",
                 "cpu_contact_observed",
                 "cpu_steps",
+                "warp_overflow",
             }
             if not required <= row.keys():
                 raise ValueError("incomplete stress world observations")
@@ -508,6 +527,7 @@ def build_stress_summary(
                 peak_n=row["cpu_peak_contact_force_n"],
                 contact=row["cpu_contact_observed"],
                 cpu_steps=row["cpu_steps"],
+                warp_overflow=row["warp_overflow"],
             )
             if canonical_contact_push_stress(row) != canonical_contact_push_stress(expected):
                 raise ValueError("stress world differs from the declared plan or observations")
@@ -531,6 +551,7 @@ def build_stress_summary(
         "world_steps": len(seen) * STEPS_PER_WORLD,
         "critical_backend_disagreements": 0,
         "cpu_force_violations": 0,
+        "warp_overflow_worlds": 0,
         "minimum_exact_label_agreement_rate": min(rates),
         "finite_state": True,
         "complete": True,

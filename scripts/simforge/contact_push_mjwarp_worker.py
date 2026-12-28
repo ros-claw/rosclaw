@@ -53,6 +53,7 @@ def main() -> int:
         stress_candidate,
         stress_groups,
         stress_shard_metrics,
+        warp_solver_profile,
     )
     from rosclaw.utils.files import read_json_object
 
@@ -79,6 +80,7 @@ def main() -> int:
         "seed": args.seed,
         **metrics,
         "backend": "mujoco_warp",
+        "warp_solver": warp_solver_profile(),
         "backend_version": getattr(mjw, "__version__", "unknown"),
         "warp_version": getattr(wp, "__version__", "unknown"),
         "candidate_hash": candidate.candidate_hash,
@@ -109,6 +111,7 @@ def main() -> int:
     return (
         0
         if finite
+        and not metrics["warp_overflow_worlds"]
         and not metrics["critical_backend_disagreements"]
         and not metrics["cpu_force_violations"]
         else 2
@@ -170,6 +173,9 @@ def _run_worlds(
         wp.synchronize()
         qpos = data.qpos.numpy()
         finite = finite and not bool(invalid.numpy().any())
+        # MJWarp accumulates collision and solver overflow bits until data reset.
+        # This batch owns fresh data and is never reset between steps.
+        overflow = data.overflow.numpy()
         for local_index, (scenario, policy, cpu_result) in enumerate(
             zip(scenarios, policies, cpu_results, strict=True)
         ):
@@ -183,6 +189,7 @@ def _run_worlds(
                 peak_n=cpu_result.peak_contact_force_n,
                 contact=cpu_result.contact_observed,
                 cpu_steps=cpu_result.steps,
+                warp_overflow=int(overflow[local_index]),
             )
             if cpu_result.status.value != record["cpu_status"]:
                 raise ValueError("inconsistent CPU stress reference")
@@ -225,6 +232,10 @@ def _put_batch(
     mujoco: Any,
     mjw: Any,
 ) -> tuple[Any, Any, Any]:
+    from rosclaw.simforge.contact_push_stress import (
+        WARP_CG_ITERATIONS,
+        WARP_LINE_SEARCH_ITERATIONS,
+    )
     from rosclaw.simforge.tasks.contact_push_v3 import build_contact_push_model_xml
 
     offsets = _pusher_offsets(scenarios, policies)
@@ -233,8 +244,13 @@ def _put_batch(
     )
     cpu_data = mujoco.MjData(cpu_model)
     mujoco.mj_forward(cpu_model, cpu_data)
-    # The learned policy can choose a different pusher y for every world.
+    # Only change the cross-check solver. The CPU reference keeps the canonical model.
+    # Default float32 Newton can exhaust its line search even on matching labels.
     model = mjw.put_model(cpu_model, batch_sizes={"body_pos": len(scenarios)})
+    model.opt.solver = mjw.SolverType.CG
+    model.opt.iterations = WARP_CG_ITERATIONS
+    model.opt.ls_iterations = WARP_LINE_SEARCH_ITERATIONS
+    # The learned policy can choose a different pusher y for every world.
     positions = np.repeat(cpu_model.body_pos[None, ...], len(scenarios), axis=0).astype(np.float32)
     positions[:, cpu_model.body("pusher").id, 1] = offsets
     model.body_pos.assign(positions)

@@ -39,7 +39,7 @@ def main() -> int:
     signing_key = args.signing_key.expanduser().absolute()
     if output.is_relative_to(checkout):
         parser.error("--output-dir must stay outside the source checkout")
-    if signing_key.is_relative_to(checkout):
+    if signing_key.resolve().is_relative_to(checkout):
         parser.error("--signing-key must stay outside the source checkout")
     if not candidate.is_file():
         parser.error("--candidate must identify an existing artifact")
