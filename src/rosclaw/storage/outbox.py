@@ -49,6 +49,9 @@ from rosclaw.utils.files import check_json_fields, parse_json_object
 
 logger = logging.getLogger("rosclaw.storage.outbox")
 
+_ROUTE_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS outbox_routes (target TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+)
 _ACTIVE_STATUSES = ("pending", "retry", "inflight")
 _ACTIVE_PLACEHOLDERS = ", ".join("?" for _ in _ACTIVE_STATUSES)
 
@@ -115,6 +118,45 @@ class OutboxRecord:
         }
 
 
+def _has_unsettled_lease(db: sqlite3.Connection) -> bool:
+    """An expired, well-formed claim can be recovered by the ordinary claim path."""
+    return db.execute(
+        "SELECT 1 FROM outbox WHERE status='inflight' AND ("
+        "typeof(lease_expires_at) NOT IN ('real', 'integer') OR lease_expires_at <= 0 "
+        "OR lease_expires_at >= ? OR typeof(lease_owner) != 'text' OR trim(lease_owner) = '') LIMIT 1",
+        (time.time(),),
+    ).fetchone() is not None
+
+
+def _route_digest(workspace: Path, destination: str) -> str:
+    return fact_digest({"workspace": str(workspace.resolve()), "destination": destination})
+
+
+def _review_record(row: sqlite3.Row, payload: dict[str, Any]) -> None:
+    """Keep producer, payload and transport identity consistent for each bound route."""
+    entity = row["entity_id"]
+    key = row["idempotency_key"]
+    if not isinstance(entity, str) or not entity.strip() or not isinstance(key, str):
+        raise ValueError("Missing event identity")
+    if row["target"] == "active_projection" and row["entity_type"] == "memory":
+        prefix = f"memory:{entity}:active_projection:"
+        suffix = key.removeprefix(prefix)
+        if (
+            key.startswith(prefix)
+            and len(suffix) == 64 and all(c in "0123456789abcdef" for c in suffix)
+            and payload.get("id", payload.get("memory_id")) == entity
+            and payload.get("memory_id", entity) == entity
+        ):
+            return
+    elif (
+        row["target"] == "seekdb_http" and row["entity_type"] == "praxis_event"
+        and key == f"praxis_event:{entity}" and payload.get("practice_id") == entity
+        and payload.get("idempotency_key", key) == key
+    ):
+        return
+    raise ValueError("Runtime event identity mismatch")
+
+
 class OutboxStore:
     """SQLite-backed durable outbox for upstream events.
 
@@ -147,6 +189,8 @@ class OutboxStore:
         db_path: str = "~/.rosclaw/storage/outbox.sqlite",
         max_records: int = 100_000,
         delivered_retention_sec: float = 3600.0,
+        *,
+        workspace: Path | None = None,
     ):
         if max_records < 1:
             raise ValueError("max_records must be at least 1")
@@ -155,6 +199,8 @@ class OutboxStore:
         self._delivered_retention_sec = delivered_retention_sec
         self._conn: sqlite3.Connection | None = None
         self._delivery: tuple[str, str | None] | None = None
+        self._workspace = workspace
+        self._routes: dict[str, str] = {}
         self._lock = threading.RLock()
 
     def connect(self) -> None:
@@ -186,6 +232,32 @@ class OutboxStore:
     def path(self) -> Path:
         return Path(self._db_path).expanduser().absolute()
 
+    def bind_route(self, target: str, destination: str) -> None:
+        """Pin one runtime consumer without adopting unidentified past events."""
+        if not target.strip() or not destination.strip():
+            raise ValueError("invalid outbox route")
+        digest = _route_digest(self._workspace or self.path.parent, destination)
+        with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM outbox_delivery").fetchone() or db.execute(
+                "SELECT 1 FROM outbox_checkpoint LIMIT 1"
+            ).fetchone():
+                raise ValueError("use a dedicated outbox for each fact type")
+            saved = db.execute(
+                "SELECT digest FROM outbox_routes WHERE target=?", (target,)
+            ).fetchone()
+            if saved is None:
+                for table in ("outbox", "outbox_dead_letters"):
+                    if db.execute(
+                        f"SELECT 1 FROM {table} WHERE target NOT IN "
+                        "(SELECT target FROM outbox_routes) LIMIT 1"
+                    ).fetchone():
+                        raise ValueError("unbound outbox records require destination reconciliation")
+                db.execute("INSERT INTO outbox_routes VALUES (?, ?)", (target, digest))
+            elif saved["digest"] != digest:
+                raise ValueError("runtime outbox destination changed")
+            self._routes[target] = digest
+
     def bind_delivery(self, target: str, destination: str | None) -> None:
         """Claim a dedicated spool, even when the import has no live feed cursor."""
         if not target.strip() or (destination is not None and (
@@ -194,6 +266,8 @@ class OutboxStore:
             raise ValueError("invalid fact destination binding")
         with self._lock, self._connection as db:
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM outbox_routes LIMIT 1").fetchone():
+                raise ValueError("use a dedicated outbox for each fact type")
             row = db.execute("SELECT target, destination FROM outbox_delivery").fetchone()
             if row is None:
                 # Pre-upgrade queues may already contain undelivered or quarantined facts.
@@ -202,10 +276,7 @@ class OutboxStore:
                         f"SELECT 1 FROM {table} WHERE target != ? LIMIT 1", (target,)
                     ).fetchone():
                         raise ValueError("use a dedicated outbox for each fact type")
-                if db.execute(
-                    "SELECT 1 FROM outbox WHERE status='inflight' AND lease_expires_at >= ? LIMIT 1",
-                    (time.time(),),
-                ).fetchone():
+                if _has_unsettled_lease(db):
                     raise ValueError("cannot bind a fact outbox with an active lease")
                 db.execute("INSERT INTO outbox_delivery VALUES (1, ?, ?)", (target, destination))
             elif row["target"] != target:
@@ -225,6 +296,12 @@ class OutboxStore:
         if binding is None:
             if self._delivery is not None:
                 raise ValueError("fact outbox destination is missing")
+            routes = dict(db.execute("SELECT target, digest FROM outbox_routes"))
+            if routes or self._routes:
+                if target is None or target not in routes:
+                    raise ValueError("explicit bound outbox route required")
+                if routes[target] != self._routes.get(target):
+                    raise ValueError("runtime outbox destination is incomplete or changed")
             return
         if target != binding["target"]:
             raise ValueError("use a dedicated outbox for each fact type")
@@ -255,6 +332,7 @@ class OutboxStore:
 
     def _create_tables(self) -> None:
         with self._lock:
+            self._connection.execute(_ROUTE_SCHEMA)
             self._connection.execute(
                 "CREATE TABLE IF NOT EXISTS outbox_delivery ("
                 "id INTEGER PRIMARY KEY CHECK (id = 1), target TEXT NOT NULL, destination TEXT)"
@@ -515,15 +593,18 @@ class OutboxStore:
                 candidate_ids,
             ).fetchall()
 
+            runtime_route = target is not None and target in self._routes
         records: list[OutboxRecord] = []
         for row in rows:
             try:
+                reason = "payload checksum mismatch"
                 payload = _checked_payload(row)
+                if runtime_route:
+                    reason = "event identity mismatch"
+                    _review_record(row, payload)
             except ValueError:
-                logger.error("Outbox record %s payload checksum mismatch", row["id"])
-                self._move_to_dead_letters(
-                    row, retry_count=row["retry_count"], error="payload checksum mismatch"
-                )
+                logger.error("Outbox record %s: %s", row["id"], reason)
+                self._move_to_dead_letters(row, retry_count=row["retry_count"], error=reason)
             else:
                 records.append(self._row_to_record(row, payload))
         return records
@@ -705,7 +786,10 @@ class OutboxStore:
                 return False
             if not row["payload_sha256"]:
                 raise ValueError("Cannot requeue a dead letter with missing checksum")
-            _checked_payload(row)
+            payload = _checked_payload(row)
+            if db.execute("SELECT 1 FROM outbox_routes LIMIT 1").fetchone():
+                self._require_delivery(db, row["target"])
+                _review_record(row, payload)
             self._check_capacity()
             try:
                 db.execute(
@@ -730,6 +814,75 @@ class OutboxStore:
     # ------------------------------------------------------------------
     # Inspection
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def runtime_status(
+        db_path: str | Path,
+        workspace: Path,
+        destinations: dict[str, str],
+        *,
+        review: bool = False,
+        bind_existing: str | None = None,
+    ) -> dict[str, Any]:
+        """Inspect without creating a database. Adoption requires an unchanged reviewed snapshot."""
+        path = Path(db_path).expanduser().absolute()
+        if path.is_symlink():
+            raise ValueError("Use the original runtime queue")
+        if not path.exists() and bind_existing is None:
+            return {**OutboxStore.inspect(path), "routing": "empty"}
+        mode = "rw" if bind_existing is not None else "ro"
+        expected = {k: _route_digest(workspace, v) for k, v in destinations.items()}
+        with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE" if bind_existing is not None else "BEGIN")
+            info = path.stat()
+            stats = OutboxStore._stats(db)
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            records = {r[0] for r in db.execute(
+                "SELECT DISTINCT target FROM outbox UNION SELECT target FROM outbox_dead_letters"
+            )}
+            saved = dict(db.execute("SELECT target, digest FROM outbox_routes")) if (
+                "outbox_routes" in tables
+            ) else {}
+            if any(
+                name in tables and db.execute(f"SELECT 1 FROM {name} LIMIT 1").fetchone()
+                for name in ("outbox_delivery", "outbox_checkpoint")
+            ):
+                stats["routing"] = "dedicated"
+            elif records - expected.keys() or any(
+                target in expected and expected[target] != value for target, value in saved.items()
+            ):
+                stats["routing"] = "mismatch"
+            elif records - saved.keys():
+                stats["routing"] = "unbound"
+                if review or bind_existing is not None:
+                    try:
+                        if saved or _has_unsettled_lease(db):
+                            raise ValueError("Queue already in use")
+                        digest = hashlib.sha256(fact_json({
+                            "device": info.st_dev, "inode": info.st_ino,
+                            "routes": {k: expected[k] for k in records},
+                        }).encode())
+                        for name in ("outbox", "outbox_dead_letters"):
+                            digest.update(name.encode())
+                            for row in db.execute(f"SELECT * FROM {name} ORDER BY id"):
+                                _review_record(row, _checked_payload(row))
+                                digest.update(fact_json(dict(row)).encode())
+                        stats["review_sha256"] = digest.hexdigest()
+                    except (TypeError, ValueError, IndexError):
+                        stats["routing"] = "blocked"
+            else:
+                stats["routing"] = "matched" if saved else "empty"
+            if bind_existing is not None:
+                if stats.get("review_sha256") != bind_existing:
+                    raise ValueError("Runtime outbox review changed or unavailable")
+                db.execute(_ROUTE_SCHEMA)
+                db.executemany(
+                    "INSERT INTO outbox_routes VALUES (?, ?)", [(k, expected[k]) for k in records]
+                )
+                stats["routing"] = "matched"
+                del stats["review_sha256"]
+            return stats
 
     @staticmethod
     def inspect(db_path: str | Path, *, include_quarantine: bool = False) -> dict[str, Any]:
@@ -866,6 +1019,7 @@ class OutboxStore:
                 self._conn.close()
                 self._conn = None
                 self._delivery = None
+                self._routes.clear()
 
 
 class OutboxWorker:
@@ -919,6 +1073,9 @@ class OutboxWorker:
     @property
     def owner_id(self) -> str:
         return self._owner_id
+
+    def routes_to(self, store: OutboxStore, target: str, committer: Any) -> bool:
+        return self._outbox is store and self._target == target and self._committer == committer
 
     def _commit_error(self, exc: Exception) -> str:
         # A legacy mixed queue may also deliver through a SQL driver.

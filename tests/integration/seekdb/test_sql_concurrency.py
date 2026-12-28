@@ -2953,8 +2953,10 @@ def test_knowledge_usage_proof_survives_upgrade_and_restore(store, tmp_path):
     assert {r["task_id"]: r["evidence_sha256"] for r in rows} == {"new": "b" * 64, "old": None}
 
 
-def test_sql_projection_recovers_unprovisioned_index(store, tmp_path, monkeypatch, record_property):
-    """No index at startup. SQL serves queries and a queued revision survives provisioning."""
+def test_sql_projection_recovers_unprovisioned_index(store, migration_target, tmp_path, monkeypatch, record_property):
+    """Index outage, wrong server database, then recovery against the original source."""
+    from contextlib import closing
+
     from rosclaw.config.models import OutboxConfig
     from rosclaw.memory.models import MemoryItem
     from rosclaw.memory.repository import MemoryRepository
@@ -2998,6 +3000,27 @@ def test_sql_projection_recovers_unprovisioned_index(store, tmp_path, monkeypatc
         assert before.fallback and before.candidates[0].memory_id == key
         record_property("offline_mode", before.retrieval_mode)
         assert store.retrieval is None
+
+        # A service restarted on the same host and port with an overlapping memory ID.
+        # Source queries remain available. Its writer must not drain the first queue.
+        assert store._database != migration_target._database
+        with closing(OutboxStore(str(tmp_path / "outbox"))) as reopened:
+            other = DataPlaneContext(structured_store=migration_target, outbox=reopened)
+            assert other.configure_retrieval(enabled=True, outbox_config=OutboxConfig(enabled=True)) is None
+            assert other.memory_projection is None
+            alternate = MemoryRepository(migration_target, projection=other.memory_projection)
+            assert alternate.store(MemoryItem(
+                "body", "sim", "different site", "different site", evidence_refs=["e2"],
+                memory_id=key, event_time=1797342722.0419757,
+            )) == key
+            second = other.memory_retrieval.retrieve(MemoryQuery(text="different site", limit=1))
+            assert second.fallback and second.candidates[0].memory_id == key
+            assert alternate.get(key).document == "different site"
+            assert repo.get(key).document == "cold startup"
+            with pytest.raises(ValueError, match="destination"):
+                reopened.claim(owner="other", target=ACTIVE_PROJECTION_TARGET)
+            assert reopened.stats()["retry"] == reopened.stats()["total"] == 1
+            record_property("other_database", "rejected")
 
         native = admin.open_retrieval(provision=True)
         queue.wake_retries(ACTIVE_PROJECTION_TARGET, {pending.id})

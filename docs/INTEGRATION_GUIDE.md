@@ -45,7 +45,7 @@ runtime.initialize()
 | `enable_practice` | bool | True | Enable practice recording |
 | `seekdb_backend` | str | "memory" | "memory" or "sqlite" |
 | `seekdb_path` | str | "./seekdb.sqlite" | SQLite file path |
-| `seekdb_url` | str \| None | `ROSCLAW_SEEKDB_URL` env var | Optional legacy HTTP adapter endpoint for live event forwarding |
+| `seekdb_url` | str \| None | `ROSCLAW_SEEKDB_URL` env var | SeekDB SQL connection string for the structured store |
 | `seekdb_fallback_dir` | str | `ROSCLAW_SEEKDB_FALLBACK_DIR` or `/data/rosclaw/fallback` | Local JSON fallback when SeekDB is unreachable |
 
 ---
@@ -87,54 +87,38 @@ rosclaw practice query failures \
 
 Port `2881` is the native MySQL-compatible SQL protocol, not an HTTP API.
 
-### Legacy HTTP event bridge
+### Optional Practice HTTP adapter
 
-When `enable_practice=True` and `seekdb_url` is configured, `Runtime` automatically
-assembles a `SeekDBBridge` and passes it to `EpisodeRecorder`. Every finalized
-practice episode is then forwarded to a separately deployed HTTP adapter in
-addition to the local artifact directory.
-
-### Minimal configuration
-
-```python
-config = RuntimeConfig(
-    robot_id="my_robot",
-    enable_practice=True,
-    seekdb_url="http://seekdb-adapter.example:8080",
-    seekdb_fallback_dir="/data/rosclaw/fallback",
-)
-runtime = Runtime(config)
-runtime.initialize()
-```
-
-Or via environment variables:
+An existing deployment can forward finalized Practice events to a separate
+HTTP service implementing `POST /api/v1/insert`. Install the separately
+distributed `rosclaw-practice` schemas in the runtime environment. The
+compatibility extra `rosclaw[practice]` installs no packages. Enable Practice
+and set `RuntimeConfig.seekdb_http_url` or the dedicated environment variable.
 
 ```bash
-export ROSCLAW_SEEKDB_URL=http://seekdb-adapter.example:8080
+export ROSCLAW_PRACTICE_HTTP_ADAPTER_URL=https://practice.example/site-a
 export ROSCLAW_SEEKDB_FALLBACK_DIR=/data/rosclaw/fallback
 ```
 
-### Requirements
+Leave the HTTP URL unset for local recording. A SQL DSN in
+`ROSCLAW_SEEKDB_URL` never enables HTTP export. For compatibility, an HTTP
+value in that variable still enables the adapter. Migrate such deployments to
+the dedicated setting. URLs containing user credentials, query strings or
+fragments are rejected.
 
-Install the optional `rosclaw[practice]` extra so that `SeekDBBridge` can import
-`rosclaw_practice`:
+The adapter must deduplicate `Idempotency-Key` and return a final HTTP 200,
+201 or 204 after storage. Send an empty body or a JSON object with
+`"success": true`. If present, `practice_id` and `idempotency_key` must match
+the submitted event. Redirects, 202, errors and malformed replies leave the
+record outstanding. A response records the adapter's acknowledgement.
+Confirm persistence in the destination separately.
 
-```bash
-pip install -e ".[practice]"
-```
-
-### Behavior notes
-
-- If `seekdb_url` is unset, no bridge is created and `EpisodeRecorder` behavior is unchanged.
-- If `rosclaw_practice` is not installed, `Runtime` logs an info message and disables SeekDB forwarding; initialization continues normally.
-- The bridge URL must expose `POST /api/v1/insert`; native SeekDB port 2881 does not.
-- SeekDB submission failures are non-fatal: local artifact writes and `praxis.recorded` publication always complete.
-- Failed submissions are written as JSON files to `seekdb_fallback_dir`.
-
-See `docs/practice/SEEKDB_INTEGRATION.md` for the full data-mapping table and
-offline verification steps.
-
----
+With `storage.outbox.enabled`, delivery uses the [workspace queue](../INSTALL.md#review-a-runtime-queue).
+Otherwise an unsuccessful HTTP call stages a local JSON file for
+`rosclaw practice sync-fallback`. Keep old fallback files with their original
+adapter. New filenames bind a file to its destination and content. Protect
+this directory as it contains the event payload. See the
+[Practice integration guide](practice/SEEKDB_INTEGRATION.md) for field mapping.
 
 ## Adding Knowledge Graph Entries
 

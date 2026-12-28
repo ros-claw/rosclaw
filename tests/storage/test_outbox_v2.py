@@ -605,3 +605,71 @@ def test_concurrent_drains_cannot_mix_targets_or_confirm_another_batch(tmp_path)
         assert {r.id: r.remote_revision for r in store.records()} == {
             key: route for (route, _), key in entries.items()
         }
+
+
+@pytest.mark.parametrize("first", ["facts", "runtime"])
+def test_dedicated_facts_and_shared_runtime_cannot_adopt_each_other(outbox, first):
+    def facts():
+        outbox.bind_delivery("receipt", "a" * 64)
+
+    def runtime():
+        outbox.bind_route("active_projection", "same index")
+
+    before, after = (facts, runtime) if first == "facts" else (runtime, facts)
+    before()
+    with pytest.raises(ValueError, match="dedicated"):
+        after()
+
+
+def test_shared_outbox_routes_are_independent_and_explicit(tmp_path):
+    path = str(tmp_path / "queue")
+    http, sql = "seekdb_http", "active_projection"
+    with closing(OutboxStore(path)) as owner, closing(OutboxStore(path)) as stale:
+        stale.connect()
+        owner.bind_route(http, "http-site-a")
+        owner.bind_route(sql, "sql-site-b")
+        owner.enqueue(
+            http, {"practice_id": "1"}, idempotency_key="praxis_event:1",
+            entity_type="praxis_event", entity_id="1",
+        )
+        owner.enqueue(
+            sql, {"id": "1"}, idempotency_key="memory:1:active_projection:" + "a" * 64,
+            entity_type="memory", entity_id="1",
+        )
+        with pytest.raises(ValueError, match="destination"):
+            stale.bind_route(sql, "sql-site-other")
+        with pytest.raises(ValueError, match="destination"):
+            stale.enqueue(sql, {"id": "2"})
+        with pytest.raises(ValueError, match="destination"):
+            stale.claim(owner="stale", target=sql)
+        with pytest.raises(ValueError, match="route"):
+            owner.claim(owner="all")
+        with pytest.raises(ValueError, match="route"):
+            stale.enqueue("other", {"id": "new"})
+        stale.bind_route(http, "http-site-a")
+        [job] = stale.claim(owner="http", target=http)
+        assert job.target == http and owner.stats()["pending"] == 1
+        owner.mark_delivered(job.id, owner="http")
+        with pytest.raises(ValueError, match="route"):
+            stale.purge_delivered(retention_sec=0)
+        with pytest.raises(ValueError, match="destination"):
+            owner.bind_route(http, "http-site-b")
+        assert [r.target for r in owner.claim(owner="sql", target=sql)] == [sql]
+        assert owner.stats()["delivered"] == 1
+    assert b"http-site-a" not in Path(path).read_bytes()
+
+
+@pytest.mark.parametrize("state", ["pending", "dead_letter", "delivered"])
+def test_unidentified_runtime_queue_requires_deliberate_upgrade(outbox, state):
+    target = "active_projection"
+    job = outbox.enqueue(target, {"id": "memory"})
+    if state == "dead_letter":
+        outbox.mark_failed(job, max_retries=1)
+    elif state == "delivered":
+        outbox.mark_delivered(job)
+    before = outbox.stats()
+    with pytest.raises(ValueError, match="unbound"):
+        outbox.bind_route(target, "new")
+    assert outbox.stats()["total"] == before["total"]
+    assert outbox.stats()["dead_letters"] == before["dead_letters"]
+    assert outbox.stats()["delivered"] == before["delivered"]

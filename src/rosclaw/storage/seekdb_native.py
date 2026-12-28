@@ -33,7 +33,7 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.memory.seekdb_client import StructuredStore
+from rosclaw.memory.seekdb_client import StructuredStore, projection_destination
 from rosclaw.storage.seekdb_compat import detect_capabilities, log_capabilities
 
 if TYPE_CHECKING:
@@ -239,6 +239,13 @@ class SeekDBRetrievalStore(StructuredStore):
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    def projection_destination(self) -> str:
+        """Direct native writes carry payloads, never SQL change notifications."""
+        return "index:" + projection_destination(
+            host=self._host, port=self._port, database=self._database,
+            unix_socket=self._unix_socket, path=self._path,
+        )
 
     def connect(self) -> None:
         if self._client is not None:

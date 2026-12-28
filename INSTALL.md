@@ -538,6 +538,48 @@ excludes CLI startup and retry sleeps. A missing or retired artifact,
 access denial or evidence mismatch stops the check. It cannot write,
 reactivate an artifact, or approve execution.
 
+### Review a runtime queue
+
+Memory indexing and the optional Practice HTTP adapter can share the runtime
+outbox within a workspace. Each target has its own destination binding.
+Changing a database, port, Unix socket, adapter path or workspace requires a
+separate queue. Rotating the SQL password or account on the same database
+preserves the binding. The database server still enforces access.
+
+Run `rosclaw db runtime-outbox` in the original workspace. This reads the
+configured queue and computes a report locally. It opens no server connection.
+Use `rosclaw db doctor --json` to check the configured services separately.
+
+| Routing result | Recovery |
+| --- | --- |
+| `empty` or `matched` | No binding changes are needed. Inspect retry counts and dead letters separately. |
+| `unbound` | An older queue has no saved destination. Review it before enabling a consumer. |
+| `mismatch` | Restore the original workspace and destination settings. For a new destination, set a new `storage.outbox.path`. |
+| `dedicated` | This file belongs to a fact follower. Keep the runtime queue separate. |
+| `blocked` | Verify the queue backup, identities and outstanding leases. Preserve the pending and quarantined records. |
+
+For an unbound queue, stop the previous writers, back up the queue and its
+journal files and check the original settings against the deployment record.
+A review digest proves only that the inventory and proposed destinations
+remain unchanged. It cannot identify the original destination. If you can
+verify that the proposed destinations are correct, use the `review_sha256`
+from the report in the same workspace.
+
+```bash
+rosclaw db runtime-outbox --bind-existing "$review_sha256"
+rosclaw db runtime-outbox
+```
+
+The binding transaction preserves the records, counters and dead letters.
+An active or malformed lease, changed inventory, inconsistent identity or
+invalid payload prevents adoption. Never clear a lease by hand. After a
+worker crash wait for its lease to expire, check whether the original
+destination already received the write and verify it supports idempotent
+replay before binding. The next consumer retries with the existing key.
+If the destination is unknown, keep the old queue offline, configure
+a new queue and rebuild the index from the verified SQL source. The new
+queue cannot recover outstanding HTTP events from the old one.
+
 ### Inspect a fact queue
 
 Use the private queue path from the receipt, recording or PowerContext

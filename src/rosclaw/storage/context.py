@@ -79,6 +79,16 @@ class DataPlaneContext:
         if native is None and (not enabled or self.outbox is None):
             return None
 
+        if self.outbox is not None:
+            try:
+                destination = source if source is not None else native
+                self.outbox.bind_route(ACTIVE_PROJECTION_TARGET, destination.projection_destination())
+            except ValueError:
+                logging.getLogger(__name__).warning(
+                    "Memory projection disabled. Check outbox destination and workspace. "
+                    "Keep old records intact and use a separate queue for a new destination."
+                )
+                return None
         self.memory_projection = ActiveProjection(native, outbox=self.outbox, source_store=source)
         if self.outbox is None:
             return None

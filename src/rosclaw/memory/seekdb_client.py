@@ -15,6 +15,7 @@ from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, field
 from itertools import groupby
 from operator import itemgetter
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
@@ -1325,6 +1326,21 @@ class SeekDBAddress:
         return cls(host, port or 2881, user, password, parsed.path.lstrip("/"))
 
 
+def projection_destination(
+    *, host: str | None, port: int, database: str, unix_socket: str | None, path: str | None = None
+) -> str:
+    """Resolve a physical index address without retaining credentials."""
+    if path:
+        endpoint = {"embedded": str(Path(path).expanduser().resolve())}
+    elif unix_socket:
+        endpoint = {"socket": str(Path(unix_socket).resolve())}
+    else:
+        if not host:
+            raise ValueError("Missing projection endpoint")
+        endpoint = {"host": host.lower(), "port": str(port)}
+    return fact_digest({**endpoint, "database": database})
+
+
 class RestoreBusyError(ValueError):
     """The destination transaction is still active. No restore has started."""
 
@@ -1503,6 +1519,12 @@ class SeekDBSQLStore(StructuredStore):
 
     def is_connected(self) -> bool:
         return self._initialized and not self._pool._closed
+
+    def projection_destination(self) -> str:
+        """SQL notifications reload by ID from this source before indexing."""
+        return "source:" + projection_destination(
+            host=self._host, port=self._port, database=self._database, unix_socket=self._unix_socket
+        )
 
     def open_retrieval(self, *, provision: bool = False) -> Any:
         """A rebuildable index on the same server, separate from SQL table names."""

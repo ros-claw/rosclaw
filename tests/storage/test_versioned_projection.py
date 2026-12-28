@@ -657,6 +657,7 @@ def test_sql_projection_survives_cold_index_and_recovers_in_place(store, tmp_pat
     facts = InMemoryStructuredStore()
     source = MagicMock(spec=SeekDBSQLStore, wraps=facts)
     source.memory_candidates = MagicMock(side_effect=lambda q, **kw: facts.query("memory_items"))
+    source.projection_destination = lambda: "fixture-index"
     source.open_retrieval = MagicMock(
         side_effect=[ConnectionError("PRIVATE"), ConnectionError("PRIVATE"), store]
     )

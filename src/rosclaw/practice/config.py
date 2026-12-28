@@ -15,6 +15,35 @@ if TYPE_CHECKING:
 PRACTICE_DATA_ROOT_ENV = "ROSCLAW_PRACTICE_DATA_ROOT"
 
 
+def practice_http_endpoint() -> str | None:
+    """A SQL DSN must never enable an HTTP export."""
+    dedicated = os.getenv("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
+    legacy = os.getenv("ROSCLAW_SEEKDB_URL", "")
+    return dedicated or (legacy if legacy.lower().startswith(("http://", "https://")) else None)
+
+
+def practice_http_destination(url: str) -> str:
+    """Bind host, port and adapter path without putting request credentials into a queue."""
+    from urllib.parse import urlsplit
+
+    from rosclaw.contracts.common import fact_digest
+
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.port == 0
+            or any(c.isspace() or ord(c) < 32 or c in "?#\\@" for c in url)
+        ):
+            raise ValueError
+        return fact_digest({
+            "scheme": parsed.scheme, "host": parsed.hostname,
+            "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+            "path": parsed.path.rstrip("/"),
+        })
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Use an HTTP adapter URL without userinfo, query or fragment") from None
+
+
 def practice_sql_url(*, url: str | None = None, path: str | None = None) -> str:
     """Pin the fact destination before recording. Index-only stores cannot commit facts."""
     from rosclaw.firstboot.config import load_rosclaw_yaml

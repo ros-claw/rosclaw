@@ -46,13 +46,9 @@ logger = logging.getLogger("rosclaw.core.runtime")
 
 def _seekdb_http_url_from_env() -> str | None:
     """Resolve the HTTP bridge URL without treating SQL DSNs as HTTP endpoints."""
-    dedicated = os.environ.get("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
-    if dedicated:
-        return dedicated
-    legacy = os.environ.get("ROSCLAW_SEEKDB_URL")
-    if legacy and legacy.lower().startswith(("http://", "https://")):
-        return legacy
-    return None
+    from rosclaw.practice.config import practice_http_endpoint
+
+    return practice_http_endpoint()
 
 
 @dataclass
@@ -881,7 +877,7 @@ class Runtime(LifecycleMixin):
         try:
             ctx.structured_store = self._create_seekdb_client()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Data plane: structured store unavailable: %s", exc)
+            logger.warning("Data plane: structured store unavailable (%s)", type(exc).__name__)
         store = ctx.structured_store
         retrieval_cfg = self.config.storage.retrieval
         outbox_cfg = self.config.storage.outbox
@@ -891,13 +887,15 @@ class Runtime(LifecycleMixin):
 
             path = outbox_cfg.path or str(workspace_home / "storage" / "outbox.sqlite")
             try:
-                ctx.outbox = OutboxStore(db_path=path, max_records=outbox_cfg.max_records)
+                ctx.outbox = OutboxStore(
+                    db_path=path, max_records=outbox_cfg.max_records, workspace=workspace_home
+                )
                 ctx.outbox.connect()
             except Exception as exc:  # noqa: BLE001
                 if ctx.outbox is not None:
                     ctx.outbox.close()
                     ctx.outbox = None
-                logger.warning("Data plane: configured outbox unavailable: %s", exc)
+                logger.warning("Data plane: configured outbox unavailable (%s)", type(exc).__name__)
         if store is not None:
             try:
                 self._projection_worker = ctx.configure_retrieval(
@@ -918,7 +916,7 @@ class Runtime(LifecycleMixin):
                 )
                 self._receipt_projector.subscribe()
         except Exception as exc:  # noqa: BLE001
-            logger.info("Receipt projection unavailable: %s", exc)
+            logger.info("Receipt projection unavailable (%s)", type(exc).__name__)
         if http_url and (not outbox_cfg.enabled or ctx.outbox is not None):
             try:
                 from rosclaw.practice.seekdb_bridge import SeekDBBridge
@@ -930,11 +928,11 @@ class Runtime(LifecycleMixin):
                     outbox_interval_sec=outbox_cfg.flush_interval_sec,
                     outbox_batch_size=outbox_cfg.batch_size,
                 )
-                logger.info("SeekDBBridge initialized at %s", http_url)
-            except ImportError as e:
-                logger.info(f"rosclaw_practice not installed, SeekDB integration disabled: {e}")
+                logger.info("SeekDBBridge initialized")
+            except ImportError:
+                logger.info("Practice HTTP bridge unavailable. Check rosclaw-practice installation.")
             except Exception as e:
-                logger.warning(f"SeekDBBridge initialization failed: {e}")
+                logger.warning("SeekDBBridge initialization failed (%s)", type(e).__name__)
         return ctx
 
     def _create_seekdb_client(self) -> Any:

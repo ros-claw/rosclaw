@@ -684,6 +684,9 @@ provider leaves notifications in retry. The writer reloads the latest SQL row
 and checks the indexed text, metadata or removal before acknowledging it.
 SQL search can still return a memory while the index catches up. If queue
 creation or enqueue fails, repair the queue and sync the index from SQL.
+Run [`rosclaw db runtime-outbox`](INSTALL.md#review-a-runtime-queue)
+before upgrading a nonempty queue. The read-only report distinguishes an
+unbound queue, changed destinations and a matching workspace.
 
 Hybrid, BM25 and source-only searches reread selected records by ID before
 returning results. This check also runs when the optional ranking worker is

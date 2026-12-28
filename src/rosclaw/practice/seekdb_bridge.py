@@ -1,10 +1,4 @@
-"""Bridge from ROSClaw core PraxisEvent to rosclaw_practice SeekDB committer.
-
-This module lets the main ROSClaw runtime persist its native
-`rosclaw.core.types.PraxisEvent` records to SeekDB using the well-tested
-`rosclaw_practice` package.  It is an optional integration: importing it
-requires ``rosclaw-practice`` to be installed (``pip install rosclaw[practice]``).
-"""
+"""Map optional rosclaw-practice event schemas onto the explicit HTTP adapter."""
 
 from __future__ import annotations
 
@@ -12,16 +6,17 @@ import asyncio
 import logging
 import os
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rosclaw.practice.config import get_default_data_root
+from rosclaw.practice.config import get_default_data_root, practice_http_endpoint
+from rosclaw.practice.storage.fallback_sync import PracticeHTTPWriter
 
 if TYPE_CHECKING:
     from rosclaw.core.types import PraxisEvent as RosclawPraxisEvent
     from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 
 try:
-    from rosclaw_practice.committer import ExperienceCommitter
     from rosclaw_practice.schemas import (
         CognitiveContext,
         DataPointers,
@@ -33,7 +28,7 @@ try:
 except ImportError as exc:  # pragma: no cover - exercised by optional-deps tests
     raise ImportError(
         "rosclaw-practice is required for SeekDB integration. "
-        "Install it with: pip install rosclaw[practice]"
+        "Install the separately distributed rosclaw-practice package."
     ) from exc
 
 logger = logging.getLogger("rosclaw.practice.seekdb_bridge")
@@ -61,26 +56,28 @@ class SeekDBBridge:
         :param outbox: Optional durable outbox. When provided, ``commit()``
             writes to the local outbox instead of performing a blocking HTTP
             request. A background worker must drain the outbox.
-        :param outbox_worker: Optional worker that drains *outbox*. If omitted
+        :param outbox_worker: Optional worker for the exact same queue, target and HTTP writer. If omitted
             but *outbox* is provided, the bridge creates and starts its own
             worker using the internal committer.
         :param outbox_interval_sec: Drain interval for a bridge-owned worker.
         :param outbox_batch_size: Batch size for a bridge-owned worker.
         """
-        seekdb_url = seekdb_url or os.environ.get(
-            "ROSCLAW_PRACTICE_HTTP_ADAPTER_URL", "http://localhost:2882"
-        )
-        fallback_dir = fallback_dir or os.environ.get(
-            "ROSCLAW_SEEKDB_FALLBACK_DIR", str(get_default_data_root() / "fallback")
-        )
-        self._committer = ExperienceCommitter(
-            seekdb_url=seekdb_url,
-            fallback_dir=fallback_dir,
-        )
+        self._committer = PracticeHTTPWriter(seekdb_url or practice_http_endpoint() or "http://localhost:2882")
+        destination = self._committer.destination
+        self._fallback = Path(
+            fallback_dir or os.environ.get(
+                "ROSCLAW_SEEKDB_FALLBACK_DIR", str(get_default_data_root() / "fallback")
+            )
+        ).expanduser().absolute()
+        if outbox_worker is not None and (
+            outbox is None or not outbox_worker.routes_to(outbox, "seekdb_http", self._committer)
+        ):
+            raise ValueError("Practice worker requires the same queue, HTTP writer and target")
         self._outbox = outbox
         self._owned_worker: OutboxWorker | None = None
         self._outbox_worker = outbox_worker
-
+        if outbox is not None:
+            outbox.bind_route("seekdb_http", destination)
         if self._outbox is not None and self._outbox_worker is None:
             from rosclaw.storage.outbox import OutboxWorker
 
@@ -99,7 +96,7 @@ class SeekDBBridge:
 
         When an outbox is configured, this method only writes to the local
         outbox and returns immediately; the background worker handles the
-        upstream HTTP call.  Without an outbox, ``ExperienceCommitter`` performs
+        upstream HTTP call.  Without an outbox, this method performs
         a blocking HTTP request.  Use :meth:`commit_async` from async code to
         avoid blocking the event loop.
         """
@@ -114,7 +111,11 @@ class SeekDBBridge:
                 entity_id=event.event_id,
             )
             return
-        self._committer.save_to_seekdb(payload)
+        try:
+            self._committer.save_to_seekdb(payload)
+        except (OSError, ValueError, RecursionError) as exc:
+            self._committer.stage(self._fallback, payload)
+            logger.warning("Practice event staged for recovery (%s)", type(exc).__name__)
 
     async def commit_async(self, event: RosclawPraxisEvent) -> None:
         """Async wrapper around :meth:`commit`."""

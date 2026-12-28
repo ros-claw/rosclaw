@@ -18,6 +18,12 @@ on:
       - "scripts/seekdb/**"
       - "src/rosclaw/storage/**"
       - "src/rosclaw/practice/**"
+      - "tests/practice/**"
+      - "src/rosclaw/cli.py"
+      - "src/rosclaw/core/runtime.py"
+      - "src/rosclaw/contracts/common.py"
+      - "src/rosclaw/utils/files.py"
+      - "src/rosclaw/memory/repository.py"
       - "src/rosclaw/knowledge/**"
       - "tests/knowledge/**"
       - "src/rosclaw/embedding/**"
@@ -89,6 +95,9 @@ jobs:
         env:
           ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
         run: |
+          python -m pytest -q tests/storage/test_runtime_routes.py tests/storage/test_outbox_v2.py \
+            tests/practice/test_fallback_sync.py tests/storage/test_retrieval_projection.py \
+            tests/storage/test_versioned_projection.py tests/storage/test_data_plane_context.py
           python -m pytest -q tests/storage/test_seekdb_benchmark.py tests/storage/test_fact_checkpoints.py \
             tests/storage/test_powercontext_handoff.py tests/storage/test_powercontext_receipt_delivery.py
           python -m pytest tests/storage/test_physical_backup.py tests/storage/test_practice_legacy.py \

@@ -17,7 +17,11 @@ from typing import Any
 from rosclaw.firstboot.config import load_rosclaw_yaml
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.memory.seekdb_client import SeekDBSQLStore
-from rosclaw.practice.config import get_default_data_root
+from rosclaw.practice.config import (
+    get_default_data_root,
+    practice_http_destination,
+    practice_http_endpoint,
+)
 from rosclaw.practice.storage.catalog import PracticeCatalog, reconcile_catalog_path
 from rosclaw.practice.storage.events import iter_recording_events, recording_lines
 from rosclaw.storage.factory import (
@@ -134,14 +138,43 @@ def _migration_status(client: Any, backend: str) -> dict[str, Any]:
         return {"pending": None, "error": storage_error(exc)}
 
 
-def _outbox_status(cfg: dict[str, Any]) -> dict[str, Any] | None:
-    """Return outbox stats, or None if the outbox is disabled."""
+def _runtime_routes(cfg: dict[str, Any], client: Any) -> dict[str, str]:
+    routes = {}
+    if cfg["retrieval_enabled"] and hasattr(client, "projection_destination"):
+        routes["active_projection"] = client.projection_destination()
+    if url := practice_http_endpoint():
+        routes["seekdb_http"] = practice_http_destination(url)
+    return routes
+
+
+def _outbox_status(cfg: dict[str, Any], client: Any) -> dict[str, Any] | None:
     if not cfg["outbox_enabled"]:
         return None
     try:
-        return OutboxStore.inspect(cfg["outbox_path"])
-    except Exception as exc:  # noqa: BLE001
-        return {"error": str(exc)}
+        return OutboxStore.runtime_status(cfg["outbox_path"], cfg["home"], _runtime_routes(cfg, client))
+    except Exception as exc:
+        return {"error": storage_error(exc)}
+
+
+def cmd_runtime_outbox(args: argparse.Namespace) -> int:
+    """Review or explicitly pin an old queue to this workspace. Never start the writer."""
+    import sqlite3
+
+    cfg = _load_storage_config(args)
+    if not cfg["outbox_enabled"]:
+        print("Enable the runtime outbox in this workspace first.", file=sys.stderr)
+        return 1
+    try:
+        client = _create_client(cfg) if cfg["retrieval_enabled"] else None
+        report = OutboxStore.runtime_status(
+            cfg["outbox_path"], cfg["home"], _runtime_routes(cfg, client),
+            review=True, bind_existing=args.bind_existing,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"Runtime outbox review unavailable or changed ({storage_error(exc)}).", file=sys.stderr)
+        return 1
+    print(json.dumps(report))
+    return 0
 
 
 def _vector_status(client: Any) -> dict[str, Any]:
@@ -325,7 +358,7 @@ def cmd_db_status(args: argparse.Namespace) -> int:
         extras: dict[str, Any] = {}
         if ping.get("connected") and cfg["backend"] == "mysql":
             extras["migrations"] = _migration_status(client, cfg["backend"])
-        outbox_stats = _outbox_status(cfg)
+        outbox_stats = _outbox_status(cfg, client)
         if outbox_stats is not None:
             extras["outbox"] = outbox_stats
         extras["practice"] = _practice_status(cfg)
@@ -380,6 +413,7 @@ def cmd_db_status(args: argparse.Namespace) -> int:
         print("  Outbox:")
         print(f"    total:      {ob.get('total')}")
         print(f"    pending:    {ob.get('pending')}")
+        print(f"    routing:    {ob.get('routing', 'unknown')}")
     if extras.get("vector"):
         vec = extras["vector"]
         print("  Vector:")
@@ -806,14 +840,19 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
     # 6. Outbox check
     if cfg["outbox_enabled"]:
         try:
-            stats = OutboxStore.inspect(cfg["outbox_path"])
+            stats = OutboxStore.runtime_status(
+                cfg["outbox_path"], cfg["home"], _runtime_routes(cfg, client)
+            )
+            route_ok = stats["routing"] in ("matched", "empty")
+            if not route_ok:
+                issues.append("Outbox destination requires review. Run rosclaw db runtime-outbox.")
             oldest_sec = stats.get("oldest_pending_sec")
             oldest_str = f"oldest={oldest_sec}s" if oldest_sec is not None else "oldest=n/a"
             checks.append(
                 (
                     "outbox",
                     f"{stats['total']} total / {stats['pending']} pending / {stats.get('dead_letters', 0)} dead ({oldest_str})",
-                    not stats["failed"] and not stats["dead_letters"],
+                    route_ok and not stats["failed"] and not stats["dead_letters"],
                 )
             )
             if stats["failed"]:
@@ -822,7 +861,7 @@ def cmd_db_doctor(args: argparse.Namespace) -> int:
                 issues.append(f"Outbox has {stats['dead_letters']} dead-letter records.")
             result["outbox"] = stats
         except Exception as exc:  # noqa: BLE001
-            issues.append(f"Outbox check failed: {exc}")
+            issues.append(f"Outbox check failed ({storage_error(exc)}).")
             checks.append(("outbox", "failed", False))
 
     # 7. Practice catalog check
@@ -1554,6 +1593,14 @@ def add_db_subparser(subparsers: Any) -> Any:
     add_physical_backup_parsers(db_subparsers)
     add_legacy_parsers(db_subparsers)
 
+    runtime_queue = db_subparsers.add_parser(
+        "runtime-outbox", help="Inspect runtime queue destinations without starting a writer"
+    )
+    runtime_queue.add_argument(
+        "--bind-existing", metavar="REVIEW_SHA256",
+        help="Bind a reviewed legacy queue to the current workspace and original destinations",
+    )
+    runtime_queue.set_defaults(func=cmd_runtime_outbox)
     queue = db_subparsers.add_parser("fact-outbox", help="Inspect or requeue quarantined facts")
     queue.add_argument("--outbox", required=True, type=Path, help="Existing private fact queue")
     queue.add_argument("--requeue", metavar="ID", help="Return one verified dead letter to pending")

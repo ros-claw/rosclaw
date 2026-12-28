@@ -147,6 +147,7 @@ def verify(report: Path) -> None:
                 or values.get("offline_mode") != "source_memory_v2_lexical"
                 or values.get("online_mode") != "active_bm25_metadata"
                 or values.get("readback") != "current revision"
+                or values.get("other_database") != "rejected"
                 or values.get("confirmed") != "2"
             ):
                 raise ValueError("missing or inconsistent projection recovery evidence")

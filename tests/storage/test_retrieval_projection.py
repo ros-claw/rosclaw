@@ -53,6 +53,7 @@ def _sql_source(native):
     from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
 
     source = MagicMock(spec=SeekDBSQLStore, wraps=InMemoryStructuredStore())
+    source.projection_destination = lambda: "fixture-index"
     source.open_retrieval = MagicMock(return_value=native)
     return source
 
@@ -214,3 +215,81 @@ def test_runtime_projection_disabled_by_default(tmp_path, monkeypatch):
     source.open_retrieval.assert_not_called()
     assert rt._data_plane.memory_projection is None
     rt.stop()
+
+
+@pytest.mark.parametrize("change", ["db", "port", "socket", "workspace", "rotation"])
+def test_restart_cannot_project_another_workspaces_queue(tmp_path, monkeypatch, caplog, change):
+    from rosclaw.core.runtime import Runtime, RuntimeConfig
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+    from rosclaw.storage.outbox import OutboxWorker
+
+    monkeypatch.setattr(OutboxWorker, "start", lambda self: None)
+    monkeypatch.setattr(SeekDBSQLStore, "open_retrieval", lambda self: None)
+    path = tmp_path / "queue"
+    dsn = "seekdb://first:private_password@localhost/robot"
+
+    def assemble(home, url, unix_socket=None):
+        cfg = RuntimeConfig(
+            seekdb_backend="mysql",
+            seekdb_url=url,
+            seekdb_http_url=None,
+            storage={
+                "retrieval": {"enabled": True},
+                "outbox": {"enabled": True, "path": str(path)},
+            },
+        )
+        runtime = Runtime(cfg)
+        source = SeekDBSQLStore(url, unix_socket=unix_socket)
+        monkeypatch.setattr(runtime, "_create_seekdb_client", lambda: source)
+        return runtime, runtime._create_data_plane(home)
+
+    runtime, ctx = assemble(tmp_path, dsn)
+    try:
+        ctx.memory_projection.project({"id": "memory-1", "text": "old"})
+        [job] = ctx.outbox.pending()
+    finally:
+        ctx.outbox.close()
+        ctx.structured_store.disconnect()
+    home = tmp_path / "next" if change == "workspace" else tmp_path
+    second_url = "mysql://second:another_password@LOCALHOST:2881/robot"
+    if change == "db":
+        second_url += "_test"
+    if change == "port":
+        second_url = second_url.replace("2881", "2883")
+    runtime, ctx = assemble(home, second_url, str(tmp_path / "socket") if change == "socket" else None)
+    try:
+        assert ctx.memory_retrieval is not None
+        assert [r.id for r in ctx.outbox.pending()] == [job.id]
+        if change == "rotation":
+            assert ctx.memory_projection is not None and runtime._projection_worker is not None
+            assert runtime._projection_worker.flush() == 1
+        else:
+            assert ctx.memory_projection is None and runtime._projection_worker is None
+            assert "outbox" in caplog.text.lower() and "destination" in caplog.text.lower()
+            assert ctx.outbox.stats()["retry"] == 0
+        for secret in ("private_password", "another_password", str(tmp_path)):
+            assert secret not in caplog.text and secret.encode() not in path.read_bytes()
+    finally:
+        ctx.outbox.close()
+        ctx.structured_store.disconnect()
+
+
+def test_runtime_data_plane_errors_never_log_endpoint_userinfo(tmp_path, monkeypatch, caplog):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rosclaw.core.runtime import Runtime, RuntimeConfig
+
+    url = "https://user:private_password@host.invalid/private_route"
+    config = RuntimeConfig(seekdb_http_url=url)
+    runtime = Runtime(config)
+    monkeypatch.setattr(runtime, "_create_seekdb_client", Mock(side_effect=ValueError(url)))
+    monkeypatch.setitem(
+        sys.modules,
+        "rosclaw.practice.seekdb_bridge",
+        SimpleNamespace(SeekDBBridge=Mock(side_effect=ValueError(url))),
+    )
+    ctx = runtime._create_data_plane(tmp_path)
+    assert ctx.structured_store is None and ctx.practice_sink is None
+    assert "private_password" not in caplog.text and "private_route" not in caplog.text

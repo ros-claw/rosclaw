@@ -177,6 +177,7 @@ def _passing_engine_report():
                 "offline_mode": "source_memory_v2_lexical",
                 "online_mode": "active_bm25_metadata",
                 "readback": "current revision",
+                "other_database": "rejected",
                 "confirmed": "2",
             }.items():
                 ET.SubElement(props, "property", name=key, value=value)
@@ -271,9 +272,16 @@ def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
     assert "src/rosclaw/memory/runtime_retrieval/**" in paths
     assert "scripts/ci/verify_seekdb.py" in paths
     assert "tests/fixtures/practice/**" in paths
+    assert {
+        "src/rosclaw/core/runtime.py", "src/rosclaw/cli.py", "src/rosclaw/utils/files.py",
+        "src/rosclaw/contracts/common.py", "src/rosclaw/memory/repository.py", "tests/practice/**",
+    } <= set(paths)
     steps = spec["jobs"]["gate-h1-server"]["steps"]
     (run,) = (s["run"] for s in steps if "exact-sql.xml" in s.get("run", ""))
     assert "tests/storage/test_practice_legacy.py" in run
+    for file in ("tests/storage/test_runtime_routes.py", "tests/storage/test_outbox_v2.py",
+                 "tests/practice/test_fallback_sync.py", "tests/storage/test_retrieval_projection.py"):
+        assert file in run
     assert run.index("--junitxml=") < run.index(
         'python scripts/ci/verify_seekdb.py "$RUNNER_TEMP/exact-sql.xml"'
     )
@@ -366,7 +374,7 @@ def test_seekdb_gate_requires_each_restore_cut_and_readback(tmp_path, metric, ba
         verify(report)
 
 
-@pytest.mark.parametrize("corruption", ["missing", "wrong_source", "no_index", "stale", "pending", "duplicate"])
+@pytest.mark.parametrize("corruption", ["missing", "wrong_source", "other_db", "no_index", "stale", "pending", "duplicate"])
 def test_seekdb_gate_checks_projection_recovery_readback(tmp_path, corruption):
     import xml.etree.ElementTree as ET
 
@@ -384,6 +392,7 @@ def test_seekdb_gate_checks_projection_recovery_readback(tmp_path, corruption):
     else:
         name, value = {
             "wrong_source": ("offline_mode", "abstain"),
+            "other_db": ("other_database", "started"),
             "no_index": ("online_mode", "source_memory_v2_lexical"),
             "stale": ("readback", "cold startup"),
             "pending": ("confirmed", "1"),

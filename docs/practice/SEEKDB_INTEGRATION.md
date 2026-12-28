@@ -2,7 +2,7 @@
 
 本文档说明两种不同的 SeekDB 集成：
 
-1. `SeekDBMySQLClient` 通过 MySQL-compatible SQL 协议直连 SeekDB/OceanBase，
+1. `SeekDBSQLStore` 通过 MySQL-compatible SQL 协议直连 SeekDB/OceanBase，
    用于 `practice ingest-seekdb` 和 `practice query`。
 2. 旧 `SeekDBBridge` 通过独立的 HTTP adapter 转发单个 `PraxisEvent`。
 
@@ -19,15 +19,11 @@ SeekDB 原生 `2881` 端口不是 HTTP API，不能使用
 
 ## 前置条件
 
-- ROSClaw v1.0 主仓库已安装。
+- ROSClaw 1.5 主仓库已安装。
 - 直连 server 时，SeekDB 可通过
   `mysql://root@127.0.0.1:2881/rosclaw` 访问。
-- 仅使用旧 HTTP bridge 时，可选依赖 `rosclaw[practice]` 已安装
-  （内部指向 `rosclaw-practice` 包）：
-
-  ```bash
-  pip install -e ".[practice]"
-  ```
+- 使用旧 HTTP 接口时，需另装与部署匹配的 `rosclaw-practice` 事件模型。本地验证使用 0.1.0。
+  `rosclaw[practice]` 仅保留兼容名称，不会自动安装外部包。
 
 ---
 
@@ -46,54 +42,23 @@ rosclaw practice query failures \
   --json
 ```
 
-客户端会创建数据库、Knowledge Plane 表和索引。重复 ingest 使用稳定 evidence ID
+由管理员先执行 `rosclaw db provision` 初始化数据库和表。日常写入使用受限账号。重复 ingest 使用稳定 evidence ID
 做幂等 upsert。
 
 ---
 
 ## 启用旧 HTTP Bridge
 
-### 1. 安装可选依赖
+HTTP 接口需要单独部署。将本地确认的接收地址配置到 `RuntimeConfig.seekdb_http_url`
+或以下环境变量。URL 不接受用户凭据、查询字符串和片段。
 
 ```bash
-python3 -m pip install -e ".[practice]"
-```
-
-### 2. 配置环境变量
-
-```bash
-export ROSCLAW_SEEKDB_URL=http://seekdb-adapter.example:8080
-# 可选：离线失败时的 JSON 落盘目录
+export ROSCLAW_PRACTICE_HTTP_ADAPTER_URL=https://practice.example/site-a
 export ROSCLAW_SEEKDB_FALLBACK_DIR=/data/rosclaw/fallback
 ```
 
-### 3. 启动 Runtime
-
-```python
-from rosclaw.core import Runtime, RuntimeConfig
-
-config = RuntimeConfig(
-    robot_id="ur5e_lab_01",
-    enable_practice=True,
-    seekdb_url="http://seekdb-adapter.example:8080",
-    seekdb_fallback_dir="/data/rosclaw/fallback",
-)
-runtime = Runtime(config)
-runtime.initialize()
-```
-
-当 `seekdb_url` 为空或未设置时，`Runtime` 不会创建 `SeekDBBridge`，`EpisodeRecorder` 行为与之前完全一致。
-
----
-
-## RuntimeConfig 参数
-
-| 参数 | 类型 | 默认值 | 说明 |
-|------|------|--------|------|
-| `seekdb_url` | `str \| None` | `ROSCLAW_SEEKDB_URL` 环境变量 | 旧 HTTP adapter 地址，不是原生 2881 SQL 端口 |
-| `seekdb_fallback_dir` | `str` | `ROSCLAW_SEEKDB_FALLBACK_DIR` 或 `/data/rosclaw/fallback` | 提交失败时的本地 JSON 落盘目录 |
-
----
+`ROSCLAW_SEEKDB_URL` 用于 SQL 连接。若老配置在此填写 HTTP 地址，
+兼容路径仍会启用转发。只需本地录制时，确保两处都未设置 HTTP 地址。
 
 ## 数据映射
 
@@ -113,26 +78,29 @@ runtime.initialize()
 
 ---
 
-## 失败降级
+## 送达确认和恢复
 
-- `SeekDBBridge.commit()` 内部使用 `requests.post` 在 `2.0` 秒超时内向 `POST {seekdb_url}/api/v1/insert` 提交事件。
-- 该路径要求额外部署兼容的 HTTP adapter；原生 SeekDB server 不提供此 HTTP API。
-- 任何网络或服务器错误都会被捕获，并将事件以 JSON 形式写入 `seekdb_fallback_dir`。
-- `EpisodeRecorder` 对 `SeekDBBridge.commit()` 再做一层 `try/except`，确保 SeekDB 提交失败不会中断本地 artifact 写入，也不会阻止 `praxis.recorded` 事件发布。
+接收端应按 `Idempotency-Key` 去重，持久化后返回 HTTP 200、201 或 204。
+响应体可为空，或返回含 `"success": true` 的 JSON 对象。返回的事件标识和幂等键
+如有提供，须与事件一致。HTTP 202、重定向、失败或错误响应均不算送达。
+适配器确认只表明接收端报告成功，最终事实仍需在目标库核对。
 
----
-
-## 验证
-
-运行相关测试：
+启用 `storage.outbox.enabled` 后，失败事件保留在原队列，按策略重试或隔离。
+迁移时先检查[工作区队列](../../INSTALL.md#review-a-runtime-queue)。
+未启用队列时，网络失败后会写本地 JSON 文件。新文件名包含适配器地址、表名与内容的摘要，
+旧文件缺少该信息，补传前请对照原配置。请勿混放多个站点的文件。
 
 ```bash
-python3 -m pytest tests/test_seekdb.py tests/practice/test_cli_ingest_seekdb.py tests/practice/test_seekdb_ingestor.py -v
+rosclaw practice sync-fallback --fallback-dir "$ROSCLAW_SEEKDB_FALLBACK_DIR"
 ```
 
-离线验证 fallback：关闭 SeekDB 后执行一次 skill，检查 `ROSCLAW_SEEKDB_FALLBACK_DIR` 目录下是否生成新的 `.json` 文件。
+补传会检查数据完整性，在接收端确认后归档对应的原文。清理中断时，
+下次补传先恢复 `.settling` 中的文件，沿用原幂等键。请保留该目录。
+测试使用回环服务和合成事件，不涉及机器人。
 
----
+```bash
+python3 -m pytest tests/practice/test_seekdb_bridge.py tests/practice/test_fallback_sync.py tests/storage/test_runtime_routes.py
+```
 
 ## 相关链接
 

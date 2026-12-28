@@ -1678,27 +1678,26 @@ def _print_query_results(results: Any, command: str) -> None:
 
 
 def _practice_http_url() -> str:
-    # HTTP bridge URL for the optional rosclaw_practice SeekDB adapter.
-    # Prefer the dedicated env var; fall back to the legacy ROSCLAW_SEEKDB_URL
-    # for backward compatibility, but default to port 2882 to avoid colliding
-    # with the SeekDB SQL protocol on port 2881.
-    seekdb_http_url = os.environ.get("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
-    if not seekdb_http_url:
-        legacy_url = os.environ.get("ROSCLAW_SEEKDB_URL")
-        if legacy_url and legacy_url.lower().startswith(("http://", "https://")):
-            seekdb_http_url = legacy_url
-            print(
-                "[rosclaw-practice] Warning: ROSCLAW_SEEKDB_URL is deprecated for the HTTP bridge; "
-                "set ROSCLAW_PRACTICE_HTTP_ADAPTER_URL instead.",
-                file=sys.stderr,
-            )
-    return seekdb_http_url or "http://localhost:2882"
+    from rosclaw.practice.config import practice_http_endpoint
+
+    url = practice_http_endpoint()
+    if url and not os.getenv("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL"):
+        print(
+            "[rosclaw-practice] Warning: ROSCLAW_SEEKDB_URL is deprecated for the HTTP bridge. "
+            "Use ROSCLAW_PRACTICE_HTTP_ADAPTER_URL.",
+            file=sys.stderr,
+        )
+    return url or "http://localhost:2882"
 
 
 def cmd_practice_sync_fallback(args: argparse.Namespace) -> int:
     """Re-submit fallback JSON files to SeekDB."""
     http_url = args.seekdb_url or _practice_http_url()
-    if not http_url.lower().startswith(("http://", "https://")):
+    from rosclaw.practice.config import practice_http_destination
+
+    try:
+        practice_http_destination(http_url)
+    except ValueError:
         print("Practice sync requires an HTTP adapter URL.", file=sys.stderr)
         return 2
     fallback_dir = args.fallback_dir or os.environ.get(
@@ -1706,7 +1705,11 @@ def cmd_practice_sync_fallback(args: argparse.Namespace) -> int:
         str(get_default_practice_data_root() / "fallback"),
     )
     sync = FallbackSync(seekdb_url=http_url, fallback_dir=fallback_dir)
-    summary = sync.sync()
+    try:
+        summary = sync.sync()
+    except (OSError, ValueError) as exc:
+        print(f"Practice fallback unavailable ({type(exc).__name__}).", file=sys.stderr)
+        return 1
     print(
         f"[rosclaw-practice] Fallback sync: attempted={summary['attempted']} "
         f"success={summary['success']} failed={summary['failed']}"
