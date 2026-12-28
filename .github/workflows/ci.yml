@@ -419,13 +419,14 @@ jobs:
           mkdir -p ci-evidence
           dpkg-query -W bubblewrap apparmor-profiles > ci-evidence/isolation-packages.tsv
 
-      - name: Build and install the Core and MuJoCo wheels
+      - name: Build and install Core, MuJoCo and Lean verifier wheels
         run: |
           mkdir -p "$RUNNER_TEMP/physics-tests" ci-evidence
           uv build --wheel --out-dir "$RUNNER_TEMP/physics-dist" .
           uv build --wheel --out-dir "$RUNNER_TEMP/physics-dist" packages/rosclaw-sandbox-mujoco
+          uv build --wheel --out-dir "$RUNNER_TEMP/physics-dist" packages/rosclaw-sandbox-lean
           (cd "$RUNNER_TEMP/physics-dist" && sha256sum -- *.whl) > ci-evidence/wheels.sha256
-          cp tests/sandbox/{test_mujoco_validation,test_numeric_verification,test_replay_analysis,test_validation_worker}.py "$RUNNER_TEMP/physics-tests/"
+          cp tests/sandbox/{test_mujoco_validation,test_numeric_verification,test_replay_analysis,test_validation_worker,test_lean_validation}.py "$RUNNER_TEMP/physics-tests/"
           cp tests/sandbox/installed_contracts.py "$RUNNER_TEMP/physics-tests/"
           cp tests/mcp/test_e2e.py "$RUNNER_TEMP/physics-tests/"
           uv venv --python "$(command -v python)" "$RUNNER_TEMP/physics-venv"
@@ -446,7 +447,9 @@ jobs:
           report="$GITHUB_WORKSPACE/ci-evidence/mujoco-validation.xml"
           cd "$RUNNER_TEMP/physics-tests"
           "$RUNNER_TEMP/physics-venv/bin/python" -m pytest -q -c /dev/null --junitxml="$report" \
-            test_mujoco_validation.py test_numeric_verification.py test_replay_analysis.py test_validation_worker.py
+            test_mujoco_validation.py test_numeric_verification.py test_replay_analysis.py test_validation_worker.py \
+            test_lean_validation.py::test_plugin_refuses_uncontained_invocation \
+            test_lean_validation.py::test_unqualified_toolchain_never_checks_a_proof
           python - "$report" <<'PY'
           import sys
           from xml.etree import ElementTree

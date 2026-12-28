@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from rosclaw import __version__
 from rosclaw.contracts.common import canonical_json
 from rosclaw.sandbox.validation import Digest, Identifier, _read_regular_file
+from rosclaw.utils.files import parse_json_object
 
 ENTRY_POINT_GROUP = "rosclaw.verification_plugins"
 MAX_MANIFEST_BYTES = 32 * 1024
@@ -122,7 +123,8 @@ class VerificationPluginRegistry:
         if len(entries) != 1:
             raise VerificationPluginError("PLUGIN_DUPLICATE")
         try:
-            trust = _Trust.model_validate_json(_read_regular_file(self._trust_path, MAX_MANIFEST_BYTES))
+            raw = _read_regular_file(self._trust_path, MAX_MANIFEST_BYTES)
+            trust = _Trust.model_validate(parse_json_object(raw))
         except (OSError, ValueError, RecursionError) as exc:
             raise VerificationPluginError("PLUGIN_TRUST_INVALID") from exc
         pin = trust.plugins.get(name)
@@ -137,7 +139,7 @@ class VerificationPluginRegistry:
         if hashlib.sha256(manifest_bytes).hexdigest() != pin.manifest_sha256:
             raise VerificationPluginError("PLUGIN_MANIFEST_UNPINNED")
         try:
-            signed = _SignedManifest.model_validate_json(manifest_bytes)
+            signed = _SignedManifest.model_validate(parse_json_object(manifest_bytes))
             manifest = signed.manifest
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(pin.public_key)).verify(
                 bytes.fromhex(signed.signature),

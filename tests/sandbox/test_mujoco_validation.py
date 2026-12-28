@@ -63,7 +63,7 @@ def _require_plugin():
 
 
 def _set_test_worker(monkeypatch, code):
-    monkeypatch.setattr(validation, "_worker_argv", lambda: [sys.executable, "-I", "-c", code])
+    monkeypatch.setattr(validation, "_worker_argv", lambda domain: ["-c", code])
 
 
 def test_real_rollout_is_replayed_with_seed_binding(tmp_path):
@@ -284,3 +284,11 @@ def test_trajectory_plugin_load_is_independent_of_action_gateway(tmp_path):
         check=True,
         timeout=20,
     )
+
+
+def test_ambiguous_trajectory_is_rejected_before_plugin_discovery(tmp_path):
+    request, artifact = _request(tmp_path)
+    artifact.write_text('{"world_id":"tabletop",' + artifact.read_text()[1:])
+    request.subject_digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    result = validation.validate(request, artifact)
+    assert result["properties"][0]["reason"] == "PHYSICS_SCENARIO_INVALID"

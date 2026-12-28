@@ -47,12 +47,13 @@ def _check_physics(content: bytes, details: dict, assumption_digest: str) -> Che
     from rosclaw.sandbox.physics_validation import APPLICABILITY, PhysicsScenario, toolchain_digest
     from rosclaw.sandbox.sandbox_api import Sandbox
     from rosclaw.sandbox.validation import CheckResult
+    from rosclaw.utils.files import parse_json_object
 
     if details:
         return CheckResult("FAIL", "PHYSICS_OPTIONS_INVALID")
     try:
-        scenario = PhysicsScenario.model_validate_json(content)
-    except ValueError:
+        scenario = PhysicsScenario.model_validate(parse_json_object(content))
+    except (ValueError, RecursionError):
         return CheckResult("FAIL", "PHYSICS_SCENARIO_INVALID")
     if reason := scenario.check_assumptions(assumption_digest):
         return CheckResult("FAIL", reason)
@@ -114,12 +115,13 @@ def main() -> int:
     # the staging directory. Include the exact Core that started this file.
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     from rosclaw.sandbox.validation import ValidationRequest, _check_lean
+    from rosclaw.utils.files import parse_json_object
 
     header = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
     if not header.endswith(b"\n"):
         return 1
     request_bytes = header[:-1]
-    request = ValidationRequest.model_validate_json(request_bytes)
+    request = ValidationRequest.model_validate(parse_json_object(request_bytes))
     checker: Callable[[bytes, dict, str], CheckResult]
     if request.evidence_kind == "REPLAY_ANALYSIS":
         from rosclaw.sandbox.replay_analysis import MAX_RECORDING_BYTES, check_recording

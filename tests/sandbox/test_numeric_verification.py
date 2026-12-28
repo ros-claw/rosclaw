@@ -298,3 +298,20 @@ def test_cancel_terminates_running_numeric_worker_and_its_descendants(numeric):
             job.cancel()
         assert job.result(timeout=3)["verdict"] == "CANCELLED"
         assert child_pid() is None
+
+
+@pytest.mark.parametrize("record", ["trust", "manifest"])
+def test_duplicate_plugin_identity_cannot_be_pinned(numeric, record):
+    _, _, root, trust = numeric
+    if record == "trust":
+        trust.write_text('{"plugins":{},' + trust.read_text()[1:])
+        expected = "PLUGIN_TRUST_INVALID"
+    else:
+        path = root / "interval_example.rosclaw-verifier.json"
+        path.write_text('{"manifest":{},' + path.read_text()[1:])
+        pins = json.loads(trust.read_text())
+        pins["plugins"]["interval"]["manifest_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        trust.write_text(json.dumps(pins))
+        expected = "PLUGIN_MANIFEST_INVALID"
+    catalog, = _registry(root, trust).discover()
+    assert catalog == {"backend_id": "interval", "status": "UNSUPPORTED", "reason": expected}

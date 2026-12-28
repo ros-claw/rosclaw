@@ -10,9 +10,11 @@ The backend uses the upstream [Lean 4.19.0 x86-64 Linux archive](https://github.
 and the system `bwrap` and `prlimit` commands. Extract the archive into a
 deployment-managed directory and set `ROSCLAW_LEAN_HOME` to its root.
 The checker pins the kernel, Init modules and shared library bytes. Bubblewrap
-launches Lean without the host network or robot devices and mounts the input
-read-only. The prototype needs Linux user namespaces. Failure to start the
-isolated checker produces a non-PASS result.
+runs the checker and Lean in a single supervised Linux namespace without
+the host network or robot devices. Only pinned toolchain inputs are mounted
+read-only. The checker sends a fixed theorem with the supplied term via stdin.
+The host needs user namespaces and Bubblewrap namespace reporting. Direct
+plugin calls outside the launcher cannot produce proof evidence.
 
 Save a proof term and generate the request file.
 

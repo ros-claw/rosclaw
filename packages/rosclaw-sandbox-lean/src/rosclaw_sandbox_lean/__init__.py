@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import platform
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -16,7 +13,8 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from rosclaw.sandbox.validation import CheckResult
+from rosclaw.sandbox.validation import CheckResult, in_formal_worker
+from rosclaw.utils.files import parse_json_object
 
 PROPERTY = "control.nat_clamp.upper_bound"
 APPLICABILITY = "Nat.min requested limit stays at or below limit in Lean's Nat model."
@@ -30,7 +28,6 @@ _EXPECTED_VERSION = re.compile(
     rb"Lean \(version 4\.19\.0, [^,]+, commit 6caaee842e94, Release\)\n?"
 )
 _PROOF_TERM = re.compile(r"(?:\s|[()]|Nat\.[A-Za-z][A-Za-z0-9_]*|requested\b|limit\b)+", re.ASCII)
-_ALLOWED_SYSTEM_DIRS = ("/usr/lib", "/lib", "/lib64")
 _MAX_OUTPUT_BYTES = 64 * 1024
 # Released x86-64 Linux kernel, Init modules, and shared libraries.
 _TOOLCHAIN_DIGEST = "f27e16229abe1cbb6a0bac90d394ed725716e8aad0fd0ad5f810db422b9191c2"
@@ -56,13 +53,9 @@ def check_proof(content: bytes, details: dict, assumption_digest: str) -> CheckR
     if not _PROOF_TERM.fullmatch(proof):
         return CheckResult("FAIL", "PROOF_TERM_UNSUPPORTED")
 
-    bwrap, prlimit = shutil.which("bwrap"), shutil.which("prlimit")
-    if platform.system() != "Linux" or platform.machine() != "x86_64" or not bwrap or not prlimit:
+    if not in_formal_worker() or platform.machine() != "x86_64":
         return CheckResult("UNSUPPORTED", "LEAN_ISOLATION_UNAVAILABLE")
-    toolchain = os.environ.get("ROSCLAW_LEAN_HOME")
-    if not toolchain:
-        return CheckResult("UNSUPPORTED", "LEAN_TOOLCHAIN_MISSING")
-    root = Path(toolchain).resolve()
+    root = Path("/lean")
     if not (root / "bin/lean").is_file() or not (root / "lib/lean/Init.olean").is_file():
         return CheckResult("UNSUPPORTED", "LEAN_TOOLCHAIN_MISSING")
     try:
@@ -72,65 +65,23 @@ def check_proof(content: bytes, details: dict, assumption_digest: str) -> CheckR
         return CheckResult("ERROR", "LEAN_TOOLCHAIN_UNREADABLE")
 
     command = [
-        prlimit,
+        "/usr/bin/prlimit",
         "--as=2147483648",
         f"--fsize={_MAX_OUTPUT_BYTES}",
         "--cpu=12",
         "--core=0",
         "--",
-        bwrap,
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--cap-drop",
-        "ALL",
-        "--clearenv",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--ro-bind",
-        str(root),
-        "/lean",
-        "--chdir",
-        "/",
-        "--setenv",
-        "LC_ALL",
-        "C",
-        "--setenv",
-        "LD_LIBRARY_PATH",
-        "/lean/lib/lean",
+        "/lean/bin/lean",
     ]
-    for directory in _ALLOWED_SYSTEM_DIRS:
-        if Path(directory).is_dir():
-            command.extend(["--ro-bind", directory, directory])
     deadline = time.monotonic() + options.timeout_ms / 1000
+    source = (_IMPORTS + _THEOREM + " :=\n  (" + proof + ")" + _AUDIT).encode()
     try:
-        with tempfile.TemporaryDirectory(prefix="rosclaw-lean-") as work:
-            source = Path(work) / "proof.lean"
-            source.write_text(
-                _IMPORTS + _THEOREM + " :=\n  (" + proof + ")" + _AUDIT, encoding="utf-8"
-            )
-            version, output, errors = _run(
-                command + ["/lean/bin/lean", "--version"], work, deadline
-            )
-            if version != 0:
-                return CheckResult("ERROR", _failure_code(errors))
-            if not _EXPECTED_VERSION.fullmatch(output):
-                return CheckResult("UNSUPPORTED", "LEAN_TOOLCHAIN_VERSION_MISMATCH")
-            status, output, errors = _run(
-                command
-                + [
-                    "--ro-bind",
-                    str(source),
-                    "/proof.lean",
-                    "/lean/bin/lean",
-                    "--json",
-                    "/proof.lean",
-                ],
-                work,
-                deadline,
-            )
+        version, output = _run(command + ["--version"], deadline)
+        if version != 0:
+            return CheckResult("ERROR", "LEAN_WORKER_FAILED")
+        if not _EXPECTED_VERSION.fullmatch(output):
+            return CheckResult("UNSUPPORTED", "LEAN_TOOLCHAIN_VERSION_MISMATCH")
+        status, output = _run(command + ["--json", "--stdin"], deadline, source)
     except subprocess.TimeoutExpired:
         return CheckResult("TIMEOUT", "LEAN_CHECK_TIMEOUT")
     except OSError:
@@ -138,7 +89,7 @@ def check_proof(content: bytes, details: dict, assumption_digest: str) -> CheckR
     if status != 0:
         if status == 1 and _has_lean_error(output):
             return CheckResult("FAIL", "LEAN_PROOF_REJECTED")
-        return CheckResult("ERROR", _failure_code(errors))
+        return CheckResult("ERROR", "LEAN_WORKER_FAILED")
     axioms = _read_axioms(output)
     if axioms is None or set(axioms) - {"propext"}:
         return CheckResult("FAIL", "LEAN_AXIOM_AUDIT_REJECTED")
@@ -155,32 +106,27 @@ def check_proof(content: bytes, details: dict, assumption_digest: str) -> CheckR
     )
 
 
-def _run(command: list[str], work: str, deadline: float) -> tuple[int, bytes, bytes]:
-    with tempfile.TemporaryFile(dir=work) as stdout, tempfile.TemporaryFile(dir=work) as stderr:
+def _run(command: list[str], deadline: float, source: bytes = b"") -> tuple[int, bytes]:
+    with tempfile.TemporaryFile() as stdout:
         process = subprocess.run(
             command,
-            stdin=subprocess.DEVNULL,
+            input=source,
             stdout=stdout,
-            stderr=stderr,
-            env={"LC_ALL": "C"},
+            stderr=subprocess.DEVNULL,
+            env={"LC_ALL": "C", "LD_LIBRARY_PATH": "/lean/lib/lean"},
             timeout=max(0.001, deadline - time.monotonic()),
             check=False,
         )
         stdout.seek(0)
-        stderr.seek(0)
-        return process.returncode, stdout.read(_MAX_OUTPUT_BYTES), stderr.read(_MAX_OUTPUT_BYTES)
-
-
-def _failure_code(errors: bytes) -> str:
-    return "LEAN_ISOLATION_UNAVAILABLE" if errors.startswith(b"bwrap:") else "LEAN_WORKER_FAILED"
+        return process.returncode, stdout.read(_MAX_OUTPUT_BYTES)
 
 
 def _read_axioms(output: bytes) -> list[str] | None:
     try:
-        report = json.loads(output)
+        report = parse_json_object(output)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(report, dict) or report.get("severity") != "information":
+    if report.get("severity") != "information":
         return None
     message = report.get("data")
     if message == "'rosclaw_clamp_bound' does not depend on any axioms":
@@ -192,10 +138,10 @@ def _read_axioms(output: bytes) -> list[str] | None:
 def _has_lean_error(output: bytes) -> bool:
     for line in output.splitlines():
         try:
-            diagnostic = json.loads(line)
-        except ValueError:
+            diagnostic = parse_json_object(line)
+        except (ValueError, RecursionError):
             continue
-        if isinstance(diagnostic, dict) and diagnostic.get("severity") == "error":
+        if diagnostic.get("severity") == "error":
             return True
     return False
 

@@ -17,15 +17,15 @@ import sys
 import sysconfig
 from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
-from time import monotonic
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from time import monotonic, sleep
+from typing import TYPE_CHECKING, Annotated, Any, BinaryIO, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
@@ -37,6 +37,7 @@ from rosclaw.sandbox.validation_worker import (
     MAX_RESULT_BYTES,
     MAX_WORKER_SECONDS,
 )
+from rosclaw.utils.files import parse_json_object
 
 if TYPE_CHECKING:
     from rosclaw.sandbox.verification_plugins import VerificationPlugin, VerificationPluginRegistry
@@ -48,6 +49,7 @@ Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 Verdict = Literal["PASS", "FAIL", "UNKNOWN", "UNSUPPORTED", "ERROR", "TIMEOUT", "CANCELLED"]
 
 # Acceptance pins for the fixed Lean 4.19.0 Nat clamp property on Linux x86_64.
+_LEAN_ENTRY_POINT = "rosclaw_sandbox_lean:check_proof"
 _CLAMP_THEOREM_DIGEST = "57f5437c6f80166cf38dad76b508c9f56c0122b94b106d14c3a6dca013759f52"
 _CLAMP_ASSUMPTION_DIGEST = "0de85cc2295811fae67fcdcb381fd0135179fafb4cdce01b7c7ffc71c17f57d4"
 _LEAN_TOOLCHAIN_DIGEST = "f27e16229abe1cbb6a0bac90d394ed725716e8aad0fd0ad5f810db422b9191c2"
@@ -149,7 +151,7 @@ def validate(
     plugins: VerificationPluginRegistry | None = None,
 ) -> dict:
     """Check a local evidence snapshot with a bounded, optionally cancellable worker."""
-    if not 0 < timeout_s <= MAX_WORKER_SECONDS:
+    if isinstance(timeout_s, bool) or not 0 < timeout_s <= MAX_WORKER_SECONDS:
         raise ValueError(f"Worker timeout must be within (0, {MAX_WORKER_SECONDS}] seconds")
     started_at = datetime.now(UTC)
     request_digest = hashlib.sha256(request.request_id.encode()).hexdigest()
@@ -271,35 +273,35 @@ def _check(
         return None, CheckResult("FAIL", "SUBJECT_DIGEST_MISMATCH")
     scenario = None
     if domain == "SIMULATION":
+        if request.details:
+            return None, CheckResult("FAIL", "PHYSICS_OPTIONS_INVALID")
+        try:
+            scenario = physics_validation.PhysicsScenario.model_validate(parse_json_object(content))
+        except (ValueError, RecursionError):
+            return None, CheckResult("FAIL", "PHYSICS_SCENARIO_INVALID")
+        if reason := scenario.check_assumptions(request.assumption_digest):
+            return None, CheckResult("FAIL", reason)
+    if domain in {"FORMAL", "SIMULATION"}:
         from rosclaw.sandbox.backends.registry import (
             MUJOCO_ENTRY_POINT,
             SandboxPluginError,
             find_packaged_plugin,
         )
 
-        if request.details:
-            return None, CheckResult("FAIL", "PHYSICS_OPTIONS_INVALID")
         try:
-            scenario = physics_validation.PhysicsScenario.model_validate_json(content)
-        except ValueError:
-            return None, CheckResult("FAIL", "PHYSICS_SCENARIO_INVALID")
-        if reason := scenario.check_assumptions(request.assumption_digest):
-            return None, CheckResult("FAIL", reason)
-        try:
-            find_packaged_plugin(backend_id, MUJOCO_ENTRY_POINT)
+            target = MUJOCO_ENTRY_POINT if domain == "SIMULATION" else _LEAN_ENTRY_POINT
+            find_packaged_plugin(backend_id, target)
         except SandboxPluginError as exc:
-            details = {"install": "rosclaw-sandbox-mujoco"} if exc.code == "PLUGIN_MISSING" else {}
+            details = {"install": f"rosclaw-sandbox-{backend_id}"} if exc.code == "PLUGIN_MISSING" else {}
             return None, CheckResult("UNSUPPORTED", exc.code, details)
     if numeric is not None:
         outcome = _run_numeric_worker(numeric, request_bytes, content, timeout_s, cancel)
-    elif domain == "REPLAY":
-        outcome = _run_replay_worker(request_bytes, content, timeout_s, cancel)
     else:
-        outcome = _run_worker(request_bytes, content, domain, timeout_s, cancel)
+        outcome = _run_builtin_worker(request_bytes, content, domain, timeout_s, cancel)
     if isinstance(outcome, CheckResult):
         return domain, outcome
     try:
-        result = _WorkerResponse.model_validate_json(outcome)
+        result = _WorkerResponse.model_validate(parse_json_object(outcome))
         if domain == "NUMERIC" and not _bounded_numeric_details(result.details):
             raise ValueError("Invalid numeric measurements")
     except (ValueError, RecursionError):
@@ -373,7 +375,7 @@ def _valid_proof_pass(request: ValidationRequest, result: _WorkerResponse) -> bo
     ):
         return False
     try:
-        audit = json.loads(transcript)
+        audit = parse_json_object(transcript)
     except (ValueError, RecursionError):
         return False
     expected = (
@@ -381,18 +383,15 @@ def _valid_proof_pass(request: ValidationRequest, result: _WorkerResponse) -> bo
         if axioms
         else "'rosclaw_clamp_bound' does not depend on any axioms"
     )
-    return (
-        isinstance(audit, dict)
-        and audit.get("severity") == "information"
-        and audit.get("data") == expected
-    )
+    return audit.get("severity") == "information" and audit.get("data") == expected
 
 
-def _worker_argv(domain: str = "") -> list[str]:
-    if domain == "REPLAY":
-        return ["/verification/lib/rosclaw/sandbox/validation_worker.py"]
-    worker = Path(__file__).resolve().with_name("validation_worker.py")
-    return [sys.executable, "-I", "-B", str(worker)]
+def _worker_argv(domain: str) -> list[str]:
+    args = ["/verification/lib/rosclaw/sandbox/validation_worker.py"]
+    if domain == "FORMAL":
+        # Captured here, never taken from the validation request.
+        args.extend(["--formal-worker", *_namespace_ids()])
+    return args
 
 
 def _bounded_numeric_details(value: Any, depth: int = 0) -> bool:
@@ -424,10 +423,18 @@ def _run_numeric_worker(
         return CheckResult("ERROR", "VALIDATION_WORKER_FAILED")
 
 
-_REPLAY_DEPENDENCIES = (
+_CHECKER_DEPENDENCIES = (
     "pydantic", "pydantic-core", "annotated-types", "typing-extensions",
-    "typing-inspection", "packaging", "pyyaml", "mcap", "zstandard",
+    "typing-inspection", "packaging", "pyyaml",
 )
+_BACKEND_DEPENDENCIES = {
+    "REPLAY": ("mcap", "zstandard"),
+    "FORMAL": ("rosclaw-sandbox-lean",),
+    "SIMULATION": (
+        "rosclaw-sandbox-mujoco", "mujoco", "numpy", "glfw", "pyopengl", "absl-py",
+        "etils", "fsspec", "zipp",
+    ),
+}
 
 
 def _distribution_mounts(dependency: str) -> list[tuple[Path, str]]:
@@ -448,8 +455,29 @@ def _distribution_mounts(dependency: str) -> list[tuple[Path, str]]:
     return mounts
 
 
-def _run_replay_worker(
-    request_bytes: bytes, content: bytes, timeout_s: float, cancel: Event | None,
+def _lean_mounts() -> list[tuple[Path, str]]:
+    prlimit = shutil.which("prlimit", path=os.defpath)
+    if not prlimit:
+        raise ValueError("Missing prlimit")
+    mounts = [(Path(prlimit), "/usr/bin/prlimit")]
+    if home := os.environ.get("ROSCLAW_LEAN_HOME"):
+        root = Path(home).resolve()
+        library = root / "lib/lean"
+        # Expose only the files checked by the pinned verifier. Keep the
+        # toolchain's adjacent data, shell wrappers and configuration out.
+        assets = [root / "bin/lean", library / "Init.olean", *library.glob("*.so")]
+        assets.extend((library / "Init").rglob("*.olean"))
+        for asset in assets:
+            if not asset.exists():
+                continue
+            if asset.resolve() != asset or not asset.is_file():
+                raise ValueError("Invalid Lean toolchain file")
+            mounts.append((asset, f"/lean/{asset.relative_to(root)}"))
+    return mounts
+
+
+def _run_builtin_worker(
+    request_bytes: bytes, content: bytes, domain: str, timeout_s: float, cancel: Event | None,
 ) -> bytes | CheckResult:
     if sys.platform != "linux" or shutil.which("bwrap", path=os.defpath) is None:
         return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
@@ -457,15 +485,16 @@ def _run_replay_worker(
     # unrelated packages. Source checkouts bind the same Core package.
     mounts = [(Path(__file__).resolve().parents[1], "/verification/lib/rosclaw")]
     try:
-        for dependency in _REPLAY_DEPENDENCIES:
+        for dependency in (*_CHECKER_DEPENDENCIES, *_BACKEND_DEPENDENCIES[domain]):
             mounts.extend(_distribution_mounts(dependency))
+        if domain == "FORMAL":
+            mounts.extend(_lean_mounts())
+        argv = _worker_argv(domain)
     except PackageNotFoundError as exc:
         return CheckResult("UNSUPPORTED", "PLUGIN_MISSING", {"dependency": exc.name})
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return CheckResult("UNSUPPORTED", "PLUGIN_INSTALLATION_INVALID")
-    return _run_namespaced_worker(
-        mounts, _worker_argv("REPLAY"), request_bytes, content, timeout_s, cancel,
-    )
+    return _run_namespaced_worker(mounts, argv, request_bytes, content, timeout_s, cancel)
 
 
 def _run_namespaced_worker(
@@ -480,20 +509,10 @@ def _run_namespaced_worker(
         isolated = _stdlib_namespace_argv(bwrap, mounts)
     except OSError:
         return unavailable
-    deadline = monotonic() + timeout_s
-    probe = _run_worker(
-        b"", b"", "NAMESPACE_PROBE", timeout_s, cancel,
-        argv=[*isolated, "-c", "print('isolated-worker-ready')"],
-    )
-    if isinstance(probe, CheckResult) and probe.verdict in {"CANCELLED", "TIMEOUT"}:
-        return probe
-    if probe != b"isolated-worker-ready\n":
-        return unavailable
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        return CheckResult("TIMEOUT", "VALIDATION_WORKER_TIMEOUT")
+    # A separate launch probe cannot attest the next process. Inspect the
+    # namespace report of the actual worker before accepting its response.
     return _run_worker(
-        request_bytes, content, "ISOLATED", remaining, cancel, argv=[*isolated, *worker_argv],
+        request_bytes, content, "ISOLATED", timeout_s, cancel, argv=[*isolated, *worker_argv],
     )
 
 
@@ -520,7 +539,7 @@ def _stdlib_namespace_argv(bwrap: str, mounts: list[tuple[Path, str]]) -> list[s
         bwrap, "--unshare-all", "--unshare-net", "--unshare-user",
         "--die-with-parent", "--cap-drop", "ALL",
         "--proc", "/proc", "--tmpfs", "/tmp", "--chdir", "/tmp", "--clearenv",
-        "--setenv", "HOME", "/tmp",
+        "--setenv", "HOME", "/tmp", "--setenv", "OPENBLAS_NUM_THREADS", "1",
         "--dev-bind", "/dev/null", "/dev/null",
         "--dev-bind", "/dev/urandom", "/dev/urandom",
     ]
@@ -534,82 +553,31 @@ def _stdlib_namespace_argv(bwrap: str, mounts: list[tuple[Path, str]]) -> list[s
     return command
 
 
-def _physics_worker_argv(worker_argv: list[str]) -> list[str] | None:
-    bwrap = shutil.which("bwrap", path=os.defpath)
-    if sys.platform != "linux" or bwrap is None:
-        return None
-    # Only the interpreter, its dependency libraries, and the installed code
-    # are visible. The job receives the hashed scenario through stdin.
-    interpreter = Path(sys.executable)
-    base_interpreter = Path(getattr(sys, "_base_executable", sys.executable))
-    stdlib_dir = Path(sysconfig.get_path("stdlib")).parent
-    runtime_paths = {
-        Path(__file__).resolve().parents[1],
-        interpreter,
-        interpreter.resolve(),
-        base_interpreter,
-        Path(sys.prefix) / "pyvenv.cfg",
-        stdlib_dir,
-        Path(sysconfig.get_path("purelib")),
-        Path(sysconfig.get_path("platlib")),
-        Path("/usr/lib"),
-        Path("/usr/lib64"),
-        Path("/lib"),
-        Path("/lib64"),
-        Path("/etc/ld.so.cache"),
-    }
-    if stdlib_dir.is_relative_to(sys.base_prefix):
-        runtime_paths.add(base_interpreter.parent.parent / stdlib_dir.relative_to(sys.base_prefix))
-    command = [
-        bwrap,
-        "--unshare-all",
-        "--die-with-parent",
-        "--cap-drop",
-        "ALL",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--chdir",
-        "/tmp",
-        "--clearenv",
-        "--setenv",
-        "HOME",
-        "/tmp",
-        "--setenv",
-        "TMPDIR",
-        "/tmp",
-        "--setenv",
-        "LC_ALL",
-        "C",
-        "--setenv",
-        "OPENBLAS_NUM_THREADS",
-        "1",
-        "--dev-bind",
-        "/dev/null",
-        "/dev/null",
-        "--dev-bind",
-        "/dev/urandom",
-        "/dev/urandom",
-    ]
-    for path in sorted(runtime_paths):
-        if path.exists():
-            command.extend(["--ro-bind", str(path.resolve()), str(path)])
-    return command + ["--", *worker_argv]
+def _namespace_ids() -> tuple[str, ...]:
+    return tuple(os.readlink(f"/proc/self/ns/{name}") for name in ("pid", "net", "mnt"))
+
+
+def in_formal_worker() -> bool:
+    """Require the installed entry point under the launcher's isolation contract."""
+    if sys.platform != "linux" or len(sys.argv) != 5 or sys.argv[1] != "--formal-worker":
+        return False
+    try:
+        return (
+            Path(sys.argv[0]).resolve() == Path(__file__).resolve().with_name("validation_worker.py")
+            and os.getppid() == 1
+            and all(a != b for a, b in zip(_namespace_ids(), sys.argv[2:], strict=True))
+            and "CapEff:\t0000000000000000" in Path("/proc/self/status").read_text().splitlines()
+        )
+    except OSError:
+        return False
 
 
 def _run_worker(
-    request_bytes: bytes, content: bytes, domain: str, timeout_s: float, cancel: Event | None,
-    *, argv: list[str] | None = None,
+    request_bytes: bytes, content: bytes, domain: Literal["ISOLATED", "TEST"],
+    timeout_s: float, cancel: Event | None, *, argv: list[str],
 ) -> bytes | CheckResult:
     if not hasattr(os, "killpg") or not (hasattr(os, "waitid") or hasattr(select, "kqueue")):
         return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
-    argv = _worker_argv() if argv is None else argv
-    if domain == "SIMULATION":
-        isolated = _physics_worker_argv(argv)
-        if isolated is None:
-            return CheckResult("UNSUPPORTED", "VALIDATION_WORKER_ISOLATION_UNAVAILABLE")
-        argv = isolated
     deadline = monotonic() + timeout_s
     try:
         with TemporaryDirectory(prefix="rosclaw-check-") as work, TemporaryFile(dir=work) as output:
@@ -618,12 +586,12 @@ def _run_worker(
                 source.write(request_bytes)
                 source.write(b"\n")
                 source.write(content)
-            # Keep local toolchain configuration out of the replay process. The
-            # Lean plugin applies the actual namespace sandbox to the binary.
             env = {"LC_ALL": "C", "HOME": work, "TMPDIR": work, "PATH": os.defpath}
-            if domain == "FORMAL" and (lean_home := os.environ.get("ROSCLAW_LEAN_HOME")):
-                env["ROSCLAW_LEAN_HOME"] = os.path.abspath(lean_home)
-            with snapshot.open("rb") as source:
+            with snapshot.open("rb") as source, ExitStack() as stack:
+                namespace = None
+                if domain != "TEST":
+                    namespace = stack.enter_context(TemporaryFile(dir=work))
+                    argv = [argv[0], "--info-fd", str(namespace.fileno()), *argv[1:]]
                 process = subprocess.Popen(
                     argv,
                     stdin=source,
@@ -633,8 +601,14 @@ def _run_worker(
                     env=env,
                     start_new_session=True,
                     close_fds=True,
+                    pass_fds=() if namespace is None else (namespace.fileno(),),
                 )
-                lifecycle = _wait_worker(process, deadline, cancel)
+                try:
+                    lifecycle = _wait_worker(process, deadline, cancel)
+                except KeyboardInterrupt:
+                    lifecycle = CheckResult("CANCELLED", "VALIDATION_WORKER_CANCELLED")
+                if namespace is not None and not _namespace_stopped(namespace):
+                    return CheckResult("ERROR", _UNCERTAIN_CLEANUP)
             if lifecycle is not None:
                 return lifecycle
             if (
@@ -646,13 +620,52 @@ def _run_worker(
                 return CheckResult("ERROR", "VALIDATION_WORKER_FAILED")
             output.seek(0)
             data = output.read(MAX_RESULT_BYTES + 1)
-    except KeyboardInterrupt:
-        return CheckResult("CANCELLED", "VALIDATION_WORKER_CANCELLED")
+    except (KeyboardInterrupt, subprocess.TimeoutExpired):
+        return CheckResult("ERROR", _UNCERTAIN_CLEANUP)
     except OSError:
         return CheckResult("ERROR", "VALIDATION_WORKER_FAILED")
     if len(data) > MAX_RESULT_BYTES:
         return CheckResult("ERROR", "VALIDATION_WORKER_OUTPUT_INVALID")
     return data
+
+
+_UNCERTAIN_CLEANUP = "VALIDATION_WORKER_CLEANUP_UNCONFIRMED"
+_CLEANUP_SECONDS = 1.0
+
+
+def _namespace_stopped(info: BinaryIO) -> bool:
+    """The bwrap monitor may exit before PID 1 has reaped an independent session.
+
+    Inspect the trusted launcher's report, never a PID supplied by a plugin.
+    No signal is sent to a numeric PID after the monitor has been reaped.
+    """
+    try:
+        info.seek(0)
+        raw = info.read(4097)
+        if len(raw) > 4096:
+            return False
+        report = parse_json_object(raw)
+        for kind in ("mnt", "net", "pid"):
+            value = report[f"{kind}-namespace"]
+            if type(value) is not int or value <= 0 or value == os.stat(f"/proc/self/ns/{kind}").st_ino:
+                return False
+        pid = report["child-pid"]
+        if type(pid) is not int or pid <= 1:
+            return False
+        stat_file = Path(f"/proc/{pid}/stat")
+        deadline = monotonic() + _CLEANUP_SECONDS
+        while True:
+            try:
+                state = stat_file.read_bytes().rpartition(b") ")[2].split()[0]
+            except (FileNotFoundError, ProcessLookupError):
+                return Path("/proc/self/stat").is_file()
+            if state in (b"Z", b"X"):
+                return True
+            if monotonic() >= deadline:
+                return False
+            sleep(0.002)
+    except (ValueError, OSError, TypeError, KeyError, IndexError, RecursionError, OverflowError):
+        return False
 
 
 def _wait_worker(
@@ -675,7 +688,7 @@ def _wait_worker(
         # cannot be reused between observing exit and cleaning up descendants.
         with suppress(ProcessLookupError):
             os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+        process.wait(timeout=_CLEANUP_SECONDS)
 
 
 @contextmanager
@@ -707,7 +720,7 @@ def _check_lean(content: bytes, details: dict, assumption_digest: str) -> CheckR
     from rosclaw.sandbox.backends.registry import SandboxPluginError, load_packaged_plugin
 
     try:
-        checker = load_packaged_plugin("lean", "rosclaw_sandbox_lean:check_proof")
+        checker = load_packaged_plugin("lean", _LEAN_ENTRY_POINT)
     except SandboxPluginError as exc:
         return CheckResult("UNSUPPORTED", exc.code)
     if not callable(checker):
@@ -753,10 +766,9 @@ def dispatch_validation_argv(argv: list[str]) -> int:
     if args.request is None or args.artifact is None:
         parser.error("A request and artifact are required")
     try:
-        request = ValidationRequest.model_validate_json(
-            _read_regular_file(args.request, MAX_REQUEST_BYTES)
-        )
-    except (OSError, ValueError) as exc:
+        raw = _read_regular_file(args.request, MAX_REQUEST_BYTES)
+        request = ValidationRequest.model_validate(parse_json_object(raw))
+    except (OSError, ValueError, RecursionError) as exc:
         print(json.dumps({"error": "VALIDATION_REQUEST_INVALID", "message": str(exc)}))
         return 2
     result = validate(request, args.artifact, plugins=plugins)

@@ -179,7 +179,7 @@ offline. Both commands leave camera control with rosclawd.
 | `sandbox validate` | Validate robot in sandbox | `rosclaw sandbox validate [-h] robot_id` |
 | `sandbox run` | Run a sandbox episode | `rosclaw sandbox run [-h] --robot ROBOT [--world WORLD] --task TASK [--backend BACKEND] [--trace-id TRACE_ID]` |
 | `sandbox replay` | Strictly replay and verify simulation evidence, or inspect a legacy episode | `rosclaw sandbox replay [episode_id] [--receipt RECEIPT] [--robot ROBOT] [--world WORLD] [--json]` |
-| `sandbox validate-evidence` | Check a local MCAP recording, a fixed Lean proof, or a pinned MuJoCo trajectory | `rosclaw sandbox validate-evidence REQUEST.json ARTIFACT` |
+| `sandbox validate-evidence` | Check a local MCAP recording, a fixed Lean proof, a pinned MuJoCo trajectory, or a trusted numeric property | `rosclaw sandbox validate-evidence REQUEST.json ARTIFACT` |
 | `sandbox check` | Check static profile limits offline | `rosclaw sandbox check [-h] --robot ROBOT --action ACTION [--trace-id TRACE_ID] [--json]` |
 
 For example, `rosclaw sandbox check --robot ur5e --action '{"target":[0.3,0.2,0.4]}' --json`
@@ -194,6 +194,19 @@ always sets `usable_for_real_execution` to `false`.
 is 0 for a verified property, 1 for any other verdict, or 2 for an invalid request.
 A report identifies its evidence kind, checked property, input digest and toolchain.
 Reports from this command carry `usable_for_real_execution: false`.
+
+On Linux the checkers use Bubblewrap with private PID, mount and network
+namespaces. The launcher verifies their identities and waits for the namespace
+init process to exit before returning a result, including on cancellation or
+timeout. `VALIDATION_WORKER_CLEANUP_UNCONFIRMED` means cleanup could not be
+verified within the additional one-second observation window. Inspect the
+worker environment before retrying. A cancelled verification job gives no
+information about the motion of any robot.
+
+Use the [Lean verifier](../packages/rosclaw-sandbox-lean/README.md) to check
+the fixed clamp theorem. Numeric checks require both `--plugin-dir` and
+`--plugin-trust`. Keep the operator-managed pins outside the plugin directory.
+Requests, results, manifests and audit transcripts reject duplicate JSON keys.
 
 See [headless MuJoCo trajectory validation](mujoco-harness.md) for the
 optional plugin, Linux worker isolation requirements, and scenario contract.
