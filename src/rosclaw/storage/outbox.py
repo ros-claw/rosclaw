@@ -44,16 +44,33 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.common import fact_digest, fact_json
+from rosclaw.utils.files import check_json_fields, parse_json_object
+
 logger = logging.getLogger("rosclaw.storage.outbox")
 
 _ACTIVE_STATUSES = ("pending", "retry", "inflight")
 _ACTIVE_PLACEHOLDERS = ", ".join("?" for _ in _ACTIVE_STATUSES)
 
 
-def _canonical_sha256(payload: dict[str, Any]) -> str:
-    """SHA-256 over the canonical JSON encoding of *payload*."""
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+_canonical_sha256 = fact_digest
+
+
+def _checked_payload(row: sqlite3.Row) -> dict[str, Any]:
+    """Verify persisted content before claiming, reusing or requeuing an identity."""
+    try:
+        payload = parse_json_object(row["payload_json"])
+        digest = row["payload_sha256"]
+        if digest is None and all(
+            row[field] is None for field in ("idempotency_key", "entity_id", "entity_type")
+        ):
+            # Pre-v2 rows had neither a key nor a checksum.
+            return payload
+        if digest == fact_digest(payload):
+            return payload
+    except (ValueError, TypeError, RecursionError):
+        pass
+    raise ValueError("Outbox payload checksum mismatch")
 
 
 @dataclass
@@ -318,15 +335,27 @@ class OutboxStore:
         """
         record_id = str(uuid.uuid4())
         now = time.time()
-        payload_json = json.dumps(payload)
-        payload_sha = _canonical_sha256(payload)
+        if not isinstance(target, str) or not target.strip():
+            raise ValueError("Expected a nonempty outbox target")
+        for field in (entity_type, entity_id, idempotency_key):
+            if field is not None and (not isinstance(field, str) or not field.strip()):
+                raise ValueError("Expected a nonempty string for outbox identity")
+        if not isinstance(payload, dict):
+            raise ValueError("Expected an outbox payload object")
+        check_json_fields(payload)
+        payload_json = fact_json(payload)
+        payload_sha = hashlib.sha256(payload_json.encode()).hexdigest()
         if idempotency_key is None:
             idempotency_key = (
                 f"{entity_type or 'record'}:{entity_id or record_id}:{payload_sha[:16]}"
             )
+        if payload.get("idempotency_key", idempotency_key) != idempotency_key:
+            raise ValueError("Conflicting outbox idempotency key")
         with self._lock, self._connection as db:
             db.execute("BEGIN IMMEDIATE")
-            existing = self._matching_outbox_id(target, idempotency_key, payload_sha)
+            existing = self._matching_outbox_id(
+                target, idempotency_key, payload_sha, entity_type, entity_id
+            )
             if existing is not None:
                 return existing
             self._check_capacity()
@@ -365,19 +394,30 @@ class OutboxStore:
                 "refusing to discard unacknowledged data"
             )
 
-    def _matching_outbox_id(self, target: str, key: str, payload_sha: str) -> str | None:
-        existing = self._connection.execute(
-            "SELECT id, payload_sha256, payload_json FROM outbox "
-            "WHERE target = ? AND idempotency_key = ? "
-            "UNION ALL SELECT id, payload_sha256, payload_json FROM outbox_dead_letters "
-            "WHERE target = ? AND idempotency_key = ? LIMIT 1",
+    def _matching_outbox_id(
+        self,
+        target: str,
+        key: str,
+        payload_sha: str,
+        entity_type: str | None,
+        entity_id: str | None,
+    ) -> str | None:
+        columns = "id, payload_sha256, payload_json, idempotency_key, entity_type, entity_id"
+        matches = self._connection.execute(
+            f"SELECT {columns} FROM outbox WHERE target = ? AND idempotency_key = ? "
+            f"UNION ALL SELECT {columns} FROM outbox_dead_letters "
+            "WHERE target = ? AND idempotency_key = ? LIMIT 2",
             (target, key, target, key),
-        ).fetchone()
-        if existing is None:
+        ).fetchall()
+        if not matches:
             return None
-        stored_sha = existing["payload_sha256"] or _canonical_sha256(
-            json.loads(existing["payload_json"])
-        )
+        if len(matches) != 1:
+            raise ValueError("Ambiguous outbox idempotency key")
+        existing = matches[0]
+        _checked_payload(existing)
+        if (existing["entity_type"], existing["entity_id"]) != (entity_type, entity_id):
+            raise ValueError("Different outbox entity for the same idempotency key")
+        stored_sha = existing["payload_sha256"]
         if stored_sha != payload_sha:
             raise ValueError(
                 f"Outbox target {target!r} and key {key!r} already contain a different payload"
@@ -401,26 +441,29 @@ class OutboxStore:
 
         A record is claimable when it is ``pending``/``retry``, due for
         delivery, and under the retry cap — or when it is ``inflight`` with an
-        expired lease (its previous worker crashed).  The UPDATE re-checks the
-        predicate inside the same transaction so two workers can never claim
-        the same record.  Claimed records whose stored payload no longer
+        expired lease (its previous worker crashed).  Selection and update share a
+        write transaction so concurrent workers acquire disjoint leases.  Claimed records whose stored payload no longer
         matches its SHA-256 are moved straight to dead letters (corrupt
         payloads must never be uploaded as ``{}``).
         """
-        now = time.time()
-        lease_expires = now + lease_sec
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("Expected a nonempty outbox lease owner")
         target_clause = " AND target = ?" if target is not None else ""
         target_params: tuple[str, ...] = (target,) if target is not None else ()
-        with self._lock:
-            candidates = self._connection.execute(
+        with self._lock, self._connection as db:
+            # Different store instances do not share the Python lock. Serialize
+            # selection, assignment and snapshot, then validate after commit.
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            candidates = db.execute(
                 f"""
                 SELECT id FROM outbox
                 WHERE ((
-                        (status IN ('pending', 'retry'))
+                        status IN ('pending', 'retry')
                         AND (next_retry_at IS NULL OR next_retry_at <= ?)
                         AND (? IS NULL OR retry_count < ?)
                       )
-                   OR (status = 'inflight' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?))
+                   OR (status = 'inflight' AND lease_expires_at < ?))
                   {target_clause}
                 ORDER BY created_at ASC
                 LIMIT ?
@@ -431,72 +474,48 @@ class OutboxStore:
             if not candidate_ids:
                 return []
             placeholders = ", ".join("?" for _ in candidate_ids)
-            self._connection.execute(
+            db.execute(
                 f"""
                 UPDATE outbox
                 SET status = 'inflight', lease_owner = ?, lease_expires_at = ?, updated_at = ?
                 WHERE id IN ({placeholders})
-                  AND (
-                        ((status IN ('pending', 'retry'))
-                         AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                         AND (? IS NULL OR retry_count < ?))
-                     OR (status = 'inflight' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?)
-                      )
                 """,
-                (owner, lease_expires, now, *candidate_ids, now, max_retries, max_retries, now),
+                (owner, now + lease_sec, now, *candidate_ids),
             )
-            self._connection.commit()
-            rows = self._connection.execute(
-                f"SELECT * FROM outbox WHERE lease_owner = ? AND status = 'inflight' "
-                f"AND id IN ({placeholders}) ORDER BY created_at ASC",
-                (owner, *candidate_ids),
+            rows = db.execute(
+                f"SELECT * FROM outbox WHERE id IN ({placeholders}) ORDER BY created_at ASC",
+                candidate_ids,
             ).fetchall()
 
         records: list[OutboxRecord] = []
         for row in rows:
-            record = self._row_to_record(row)
-            stored_sha = (
-                row["payload_sha256"] if "payload_sha256" in row.keys() else None  # noqa: SIM118
-            )
-            if stored_sha and not self._payload_hash_matches(row["payload_json"], stored_sha):
-                logger.error(
-                    "Outbox record %s payload checksum mismatch; moving to dead letters",
-                    record.id,
-                )
+            try:
+                payload = _checked_payload(row)
+            except ValueError:
+                logger.error("Outbox record %s payload checksum mismatch", row["id"])
                 self._move_to_dead_letters(
                     row, retry_count=row["retry_count"], error="payload checksum mismatch"
                 )
-                continue
-            records.append(record)
+            else:
+                records.append(self._row_to_record(row, payload))
         return records
-
-    @staticmethod
-    def _payload_hash_matches(payload_json: str, stored_sha: str) -> bool:
-        """Compare the raw stored JSON against the canonical-form SHA.
-
-        The enqueue hash is computed over the canonical (sorted-key) JSON
-        while the column stores the original serialization, so verification
-        re-parses and re-hashes the canonical form.  A payload that cannot be
-        parsed or re-hashed is treated as corrupt.
-        """
-        try:
-            payload = json.loads(payload_json)
-        except (json.JSONDecodeError, TypeError):
-            return False
-        try:
-            return _canonical_sha256(payload) == stored_sha
-        except (TypeError, ValueError):
-            return False
 
     def _move_to_dead_letters(
         self, row: sqlite3.Row, *, retry_count: int, error: str | None
     ) -> None:
-        with self._lock:
+        with self._lock, self._connection as db:
+            # Validation runs outside the write lock. Never quarantine a newer claim.
+            deleted = db.execute(
+                "DELETE FROM outbox WHERE id = ? AND status = ? AND lease_owner IS ? "
+                "AND lease_expires_at IS ?",
+                (row["id"], row["status"], row["lease_owner"], row["lease_expires_at"]),
+            )
+            if not deleted.rowcount:
+                return
             now = time.time()
-            keys = row.keys()
-            self._connection.execute(
+            db.execute(
                 """
-                INSERT OR REPLACE INTO outbox_dead_letters
+                INSERT INTO outbox_dead_letters
                     (id, target, payload_json, created_at, retry_count, failed_at, error_log,
                      idempotency_key, entity_type, entity_id, payload_sha256)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -509,14 +528,12 @@ class OutboxStore:
                     retry_count,
                     now,
                     error,
-                    row["idempotency_key"] if "idempotency_key" in keys else None,
-                    row["entity_type"] if "entity_type" in keys else None,
-                    row["entity_id"] if "entity_id" in keys else None,
-                    row["payload_sha256"] if "payload_sha256" in keys else None,
+                    row["idempotency_key"],
+                    row["entity_type"],
+                    row["entity_id"],
+                    row["payload_sha256"],
                 ),
             )
-            self._connection.execute("DELETE FROM outbox WHERE id = ?", (row["id"],))
-            self._connection.commit()
 
     def pending(self, limit: int = 100, max_retries: int | None = None) -> list[OutboxRecord]:
         """Return records that are ready for retry (read-only, no lease).
@@ -549,8 +566,9 @@ class OutboxStore:
         """Mark a record delivered after the remote commit succeeded.
 
         Delivered rows are retained for ``delivered_retention_sec`` so the
-        delivery is observable and reconcilable, then purged.  When *owner*
-        is given, only the lease owner may mark delivery.
+        delivery is observable and reconcilable, then purged. Only the current
+        lease owner may settle in-flight work. Direct delivery without an owner
+        is confined to unclaimed rows. A delivered receipt is immutable.
         """
         now = time.time()
         with self._lock, self._connection as db:
@@ -559,9 +577,9 @@ class OutboxStore:
                 UPDATE outbox
                 SET status = 'delivered', lease_owner = NULL, lease_expires_at = NULL,
                     updated_at = ?, remote_revision = ?
-                WHERE id = ? AND (? IS NULL OR lease_owner = ?)
+                WHERE id = ? AND lease_owner IS ? AND status != 'delivered'
                 """,
-                (now, remote_revision, record_id, owner, owner),
+                (now, remote_revision, record_id, owner),
             )
             if cursor.rowcount == 0 and owner is not None:
                 logger.warning(
@@ -578,16 +596,18 @@ class OutboxStore:
                 ((now, target, key, now) for key in ids),
             )
 
-    def purge_delivered(self, retention_sec: float | None = None) -> int:
+    def purge_delivered(
+        self, retention_sec: float | None = None, *, target: str | None = None
+    ) -> int:
         """Delete delivered rows older than the retention window."""
         retention = self._delivered_retention_sec if retention_sec is None else retention_sec
         cutoff = time.time() - retention
-        with self._lock:
-            cursor = self._connection.execute(
-                "DELETE FROM outbox WHERE status = 'delivered' AND updated_at < ?",
-                (cutoff,),
+        with self._lock, self._connection as db:
+            cursor = db.execute(
+                "DELETE FROM outbox WHERE status = 'delivered' AND updated_at < ? "
+                "AND (? IS NULL OR target = ?)",
+                (cutoff, target, target),
             )
-            self._connection.commit()
         return cursor.rowcount
 
     def mark_failed(
@@ -607,7 +627,7 @@ class OutboxStore:
             ).fetchone()
             if row is None:
                 return
-            if owner is not None and row["lease_owner"] != owner:
+            if row["status"] == "delivered" or row["lease_owner"] != owner:
                 logger.warning(
                     "mark_failed(%s) ignored: lease owned by %s, not %s",
                     record_id,
@@ -645,10 +665,9 @@ class OutboxStore:
             ).fetchone()
             if row is None or (targets is not None and row["target"] not in targets):
                 return False
-            if not row["payload_sha256"] or not self._payload_hash_matches(
-                row["payload_json"], row["payload_sha256"]
-            ):
-                raise ValueError("Cannot requeue a dead letter with missing or invalid checksum")
+            if not row["payload_sha256"]:
+                raise ValueError("Cannot requeue a dead letter with missing checksum")
+            _checked_payload(row)
             self._check_capacity()
             try:
                 db.execute(
@@ -771,11 +790,14 @@ class OutboxStore:
             rows = self._connection.execute(sql, params).fetchall()
         return [self._row_to_record(row) for row in rows]
 
-    def _row_to_record(self, row: sqlite3.Row) -> OutboxRecord:
-        try:
-            payload = json.loads(row["payload_json"])
-        except json.JSONDecodeError:
-            payload = {}
+    def _row_to_record(
+        self, row: sqlite3.Row, payload: dict[str, Any] | None = None
+    ) -> OutboxRecord:
+        if payload is None:
+            try:
+                payload = parse_json_object(row["payload_json"])
+            except (ValueError, TypeError, RecursionError):
+                payload = {}  # Inspection only. Claim always passes a verified payload.
         keys = row.keys()
 
         def col(name: str, default: Any = None) -> Any:
@@ -934,9 +956,11 @@ class OutboxWorker:
                 self._stop.wait(timeout=sleep_for)
 
     def _drain_once(self) -> int:
+        # A restarted process can reuse a worker name. Fence every batch separately.
+        lease = f"{self._owner_id}:{uuid.uuid4().hex}"
         records = self._outbox.claim(
             self._batch_size,
-            owner=self._owner_id,
+            owner=lease,
             lease_sec=self._lease_sec,
             # A per-error policy decides exhaustion when marking failure.
             # A fixed claim cap would strand long-running outage retries.
@@ -944,7 +968,7 @@ class OutboxWorker:
             target=self._target,
         )
         try:
-            self._outbox.purge_delivered()
+            self._outbox.purge_delivered(target=self._target)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to purge delivered outbox rows: %s", exc)
         if not records:
@@ -964,7 +988,7 @@ class OutboxWorker:
                 batch_commit = None
             else:
                 for record in records:
-                    self._outbox.mark_delivered(record.id, owner=self._owner_id)
+                    self._outbox.mark_delivered(record.id, owner=lease)
                 return len(records)
 
         for record in records:
@@ -975,9 +999,7 @@ class OutboxWorker:
                     revision = None
                 else:
                     revision = self._deliver(payload)
-                self._outbox.mark_delivered(
-                    record.id, owner=self._owner_id, remote_revision=revision
-                )
+                self._outbox.mark_delivered(record.id, owner=lease, remote_revision=revision)
             except Exception as exc:  # noqa: BLE001
                 reason = self._commit_error(exc)
                 logger.warning(
@@ -987,7 +1009,7 @@ class OutboxWorker:
                     reason,
                 )
                 limit = self._retry_limit(exc) if self._retry_limit else self._max_retries
-                self._outbox.mark_failed(record.id, reason, owner=self._owner_id, max_retries=limit)
+                self._outbox.mark_failed(record.id, reason, owner=lease, max_retries=limit)
                 if self._wake_on_recovery:
                     # Track only transient errors seen by this follower. Bound the hint
                     # set independently of the durable queue during long outages.

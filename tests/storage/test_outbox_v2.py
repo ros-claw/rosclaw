@@ -394,8 +394,12 @@ def test_recovery_wakes_only_transient_retries_after_an_ack(outbox, monkeypatch)
             raise ValueError("conflict")
 
     worker = OutboxWorker(
-        outbox, deliver=deliver, target="facts", batch_size=1,
-        retry_limit=fact_retry_limit, wake_on_recovery=True,
+        outbox,
+        deliver=deliver,
+        target="facts",
+        batch_size=1,
+        retry_limit=fact_retry_limit,
+        wake_on_recovery=True,
     )
     outbox.enqueue("facts", {"id": "connection"})
     for attempt in range(1, 8):
@@ -423,3 +427,181 @@ def test_recovery_wakes_only_transient_retries_after_an_ack(outbox, monkeypatch)
     assert attempts[-2:] == ["flapping", "another-success"]
     assert worker.flush() == 0
     assert outbox.stats()["retry"] == 3
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ["not an object"],
+        {"a": {1: "integer key"}},
+        {"a": [float("nan")]},
+        {"a": [float("inf")]},
+        {"a": "\ud800"},
+        {"idempotency_key": "another"},
+    ],
+)
+def test_outbox_accepts_only_lossless_objects(outbox, payload):
+    with pytest.raises(ValueError):
+        outbox.enqueue("pc", payload, idempotency_key="source")
+    assert not outbox.records()
+
+
+@pytest.mark.parametrize("quarantined", [False, True])
+@pytest.mark.parametrize("changed", ['{"a":0}', '{"a":0,"a":1}', '{"a":true}'])
+def test_restage_verifies_original_bytes_before_returning_id(outbox, changed, quarantined):
+    job = outbox.enqueue("pc", {"a": 1}, idempotency_key="source")
+    table = "outbox"
+    if quarantined:
+        outbox.mark_failed(job, "conflict", max_retries=1)
+        table = "outbox_dead_letters"
+    with outbox._connection as db:
+        db.execute(f"UPDATE {table} SET payload_json = ? WHERE id = ?", (changed, job))
+    with pytest.raises(ValueError, match="checksum"):
+        outbox.enqueue("pc", {"a": 1}, idempotency_key="source")
+    assert not outbox._connection.in_transaction
+    if quarantined:
+        with pytest.raises(ValueError, match="checksum"):
+            outbox.requeue_dead_letter(job)
+    else:
+        assert outbox.claim(owner="worker") == []
+    assert [item.id for item in outbox.dead_letters()] == [job]
+
+
+@pytest.mark.parametrize("malformed", ["[]", '{"a":0,"a":1}', '{"a":1e999}', "null", "{}", "{"])
+def test_keyed_row_missing_its_checksum_is_never_delivered(outbox, malformed):
+    job = outbox.enqueue("pc", {"a": 1}, idempotency_key="source")
+    with outbox._connection as db:
+        db.execute(
+            "UPDATE outbox SET payload_json = ?, payload_sha256 = NULL WHERE id = ?",
+            (malformed, job),
+        )
+    assert outbox.claim(owner="worker") == []
+    assert [item.id for item in outbox.dead_letters()] == [job]
+
+
+def test_upgrade_claims_only_unambiguous_pre_checksum_rows(outbox):
+    with outbox._connection as db:
+        for n, text in enumerate(['{"a":1}', '{"a":2,"a":3}', "{"]):
+            db.execute(
+                "INSERT INTO outbox(id,target,payload_json,created_at) VALUES(?,?,?,?)",
+                (str(n), "pc", text, 1.0),
+            )
+    [record] = outbox.claim(owner="worker")
+    assert record.payload == {"a": 1}
+    assert {r.id for r in outbox.dead_letters()} == {"1", "2"}
+
+
+@pytest.mark.parametrize("late_error", [False, True])
+def test_restarted_worker_with_same_name_fences_stale_commit(tmp_path, late_error):
+    path = str(tmp_path / "queue")
+    with closing(OutboxStore(path)) as first, closing(OutboxStore(path)) as second:
+        job = first.enqueue("pc", {"value": 1})
+        recovered = []
+
+        def delayed(_payload):
+            with second._connection as db:
+                db.execute("UPDATE outbox SET lease_expires_at = 0 WHERE id = ?", (job,))
+            recovered.extend(second.claim(owner="shared-name"))
+            if late_error:
+                raise ValueError("old attempt")
+            return "old"
+
+        worker = OutboxWorker(
+            first, deliver=delayed, target="pc", owner_id="shared-name", max_retries=1
+        )
+        assert worker.flush() == 1
+        assert [r.id for r in recovered] == [job]
+        assert first.stats()["inflight"] == 1 and not first.dead_letters()
+        second.mark_delivered(job, owner="shared-name", remote_revision="new")
+        assert first.records()[0].remote_revision == "new"
+
+
+@pytest.mark.parametrize("status", ["inflight", "delivered"])
+def test_unowned_settlement_cannot_replace_a_lease_or_receipt(outbox, status):
+    job = outbox.enqueue("pc", {"a": 1})
+    outbox.claim(owner="new")
+    if status == "delivered":
+        outbox.mark_delivered(job, owner="new", remote_revision="verified")
+    before = outbox.records()
+    outbox.mark_delivered(job, remote_revision="stale")
+    outbox.mark_failed(job, "stale", max_retries=1)
+    assert outbox.records() == before
+    assert not outbox.dead_letters()
+
+
+@pytest.mark.parametrize("field", ["target", "idempotency_key", "entity_type", "entity_id"])
+@pytest.mark.parametrize("bad", [1, False, "  "])
+def test_reject_ambiguous_outbox_identity(outbox, field, bad):
+    params = {"target": "pc", "payload": {"a": 1}, field: bad}
+    with pytest.raises(ValueError):
+        outbox.enqueue(**params)
+    assert not outbox.records()
+
+
+def test_unambiguous_record_replay_must_match_entity(outbox):
+    kwargs = {"target": "pc", "payload": {"a": 1}, "idempotency_key": "source"}
+    original = outbox.enqueue(**kwargs, entity_type="receipt", entity_id="a")
+    with pytest.raises(ValueError, match="entity"):
+        outbox.enqueue(**kwargs, entity_type="receipt", entity_id="b")
+    with pytest.raises(ValueError, match="entity"):
+        outbox.enqueue(**kwargs, entity_type="recording", entity_id="a")
+    assert outbox.enqueue(**kwargs, entity_type="receipt", entity_id="a") == original
+
+
+def test_target_worker_cannot_purge_receipts_owned_by_other_routes(tmp_path):
+    with closing(OutboxStore(str(tmp_path / "queue"), delivered_retention_sec=0)) as store:
+        ids = {k: store.enqueue(k, {"a": 1}, idempotency_key="same") for k in ("sql", "pc")}
+        for key in ids.values():
+            store.mark_delivered(key)
+        OutboxWorker(store, MagicMock(), target="pc").flush()
+        assert [row.id for row in store.records()] == [ids["sql"]]
+
+
+def test_expired_quarantine_cannot_erase_a_fresh_claim(outbox):
+    job = outbox.enqueue("sql", {"a": 1})
+    outbox.claim(owner="old", lease_sec=-1)
+    snapshot = outbox._connection.execute("SELECT * FROM outbox").fetchone()
+    [current] = outbox.claim(owner="new")
+    outbox._move_to_dead_letters(snapshot, retry_count=1, error="late")
+    assert outbox.records() == [current] and not outbox.dead_letters()
+    assert current.id == job
+
+
+def test_concurrent_drains_cannot_mix_targets_or_confirm_another_batch(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = str(tmp_path / "queue")
+    with closing(OutboxStore(path)) as store:
+        routes = ("sql", "pc", "active_projection", "seekdb_http")
+        entries = {
+            (route, n): store.enqueue(route, {"route": route, "n": n}, idempotency_key=str(n))
+            for n in range(25)
+            for route in routes
+        }
+        ready = Barrier(8)
+
+        def drain(route):
+            delivered = []
+
+            def send(payload):
+                delivered.append((route, payload))
+                return route
+
+            with closing(OutboxStore(path)) as queue:
+                queue.connect()
+                worker = OutboxWorker(
+                    queue, deliver=send, target=route, batch_size=4, owner_id="shared-name"
+                )
+                ready.wait(10)
+                worker.flush()
+            return delivered
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            seen = [row for batch in pool.map(drain, routes * 2) for row in batch]
+        assert len(seen) == len(entries)
+        assert {(route, p["n"]) for route, p in seen} == entries.keys()
+        assert all(p["route"] == route and p["idempotency_key"] == str(p["n"]) for route, p in seen)
+        assert {r.id: r.remote_revision for r in store.records()} == {
+            key: route for (route, _), key in entries.items()
+        }
