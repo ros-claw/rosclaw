@@ -1,0 +1,133 @@
+"""ContactPush stress qualification, with no CUDA or hardware dependencies."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from rosclaw.simforge.models import Partition
+from rosclaw.simforge.tasks.contact_push_v3 import (
+    ContactPushPolicy,
+    ContactPushScenario,
+    _command_velocity,
+    build_contact_push_model_xml,
+)
+from scripts.simforge import contact_push_mjwarp_worker as worker
+
+
+def _groups(shard: int, worlds: int):
+    return worker._stress_groups(
+        total=worlds,
+        group_size=10,
+        seed=20260723 + shard,
+        world_offset=shard * worlds,
+        partition=Partition.STRESS,
+        scenario_type=ContactPushScenario,
+    )
+
+
+@pytest.mark.parametrize("worlds", [4, 250])
+def test_stress_plan_is_reproducible_and_disjoint(worlds: int) -> None:
+    scenarios = []
+    for shard in range(4):
+        groups = _groups(shard, worlds)
+        assert groups == _groups(shard, worlds)
+        scenarios.extend(s for group in groups for s in group)
+    assert len(scenarios) == 4 * worlds
+    assert all(0 <= s.seed < 2**63 for s in scenarios)
+    assert len({s.seed for s in scenarios}) == len(scenarios)
+    assert len({s.scenario_commitment for s in scenarios}) == len(scenarios)
+    assert [s.scenario_id for s in scenarios] == [
+        f"mjwarp_stress_{i:06d}" for i in range(4 * worlds)
+    ]
+
+
+def _scenario() -> ContactPushScenario:
+    return ContactPushScenario(
+        "s",
+        Partition.STRESS,
+        42,
+        "sha256:" + "a" * 64,
+        0.4,
+        0.35,
+        0.2,
+        0.0,
+        0.03,
+        0.0,
+    )
+
+
+def test_stress_batches_share_only_compatible_geometry() -> None:
+    scenarios = tuple(replace(_scenario(), scenario_id=f"s{i}") for i in range(4))
+    policies = tuple(
+        replace(ContactPushPolicy.baseline(), contact_offset_y_m=offset)
+        for offset in [0.0, 0.0, -0.004, 0.0]
+    )
+    assert worker._pusher_offsets(scenarios, policies) == (0.0, 0.0, -0.004, 0.0)
+    with pytest.raises(ValueError, match="geometry"):
+        worker._pusher_offsets(
+            (*scenarios[:3], replace(scenarios[-1], floor_friction=0.4)), policies
+        )
+
+
+def test_warp_cpu_per_world_geometry_matches_mujoco() -> None:
+    wp = pytest.importorskip("warp")
+    mjw = pytest.importorskip("mujoco_warp")
+    mujoco = pytest.importorskip("mujoco")
+    scenarios = (_scenario(),) * 3
+    policies = tuple(
+        replace(ContactPushPolicy.baseline(), contact_offset_y_m=offset)
+        for offset in [-0.02, 0.0, 0.013421]
+    )
+    expected = []
+    for scenario, policy in zip(scenarios, policies, strict=True):
+        model = mujoco.MjModel.from_xml_string(build_contact_push_model_xml(scenario, policy))
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        expected.append(data.xpos.copy())
+    with wp.ScopedDevice("cpu"):
+        _, model, data = worker._put_batch(scenarios, policies, mujoco, mjw)
+        mjw.kinematics(model, data)
+        np.testing.assert_allclose(data.xpos.numpy(), expected, atol=1e-7)
+
+
+def test_warp_cpu_micro_push_matches_delayed_reference() -> None:
+    wp = pytest.importorskip("warp")
+    scenario = _scenario()
+    policy = replace(
+        ContactPushPolicy.baseline(),
+        micro_push=True,
+        deceleration_fraction=0.8,
+    )
+    primary_end = scenario.control_delay_sec + policy.contact_duration_sec
+    parameters = worker._device_parameters(
+        scenarios=(scenario,),
+        policies=(policy,),
+        device="cpu",
+        wp=wp,
+    )
+    data = SimpleNamespace(
+        ctrl=wp.zeros((1, 1), dtype=wp.float32, device="cpu"),
+        qpos=wp.zeros((1, 1), dtype=wp.float32, device="cpu"),
+    )
+    for step in (0, 14, 16, 560, 630, 900):
+        worker._set_controls(
+            data=data,
+            parameters=parameters,
+            step=step,
+            timestep=0.002,
+            device="cpu",
+            wp=wp,
+        )
+        reference = _command_velocity(
+            now=step * 0.002,
+            scenario=scenario,
+            policy=policy,
+            object_x=0.0,
+            target_x=scenario.target_distance_m,
+            primary_end=primary_end,
+            micro_end=min(2.35, primary_end + 0.50),
+            tolerance=0.035,
+        )
+        np.testing.assert_allclose(data.ctrl.numpy()[0, 0], reference, atol=1e-6)

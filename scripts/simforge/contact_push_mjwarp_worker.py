@@ -56,7 +56,6 @@ def main() -> int:
         ContactPushPhysics,
         ContactPushScenario,
         ContactPushStatus,
-        build_contact_push_model_xml,
     )
 
     candidate = ContactPushCandidate.from_dict(
@@ -88,21 +87,8 @@ def main() -> int:
             for scenario, policy in zip(scenarios, policies, strict=True)
         )
         cpu_sec += time.perf_counter() - cpu_started
-        representative = scenarios[0]
         model_started = time.perf_counter()
-        cpu_model = mujoco.MjModel.from_xml_string(
-            build_contact_push_model_xml(representative, policies[0])
-        )
-        cpu_data = mujoco.MjData(cpu_model)
-        mujoco.mj_forward(cpu_model, cpu_data)
-        model = mjw.put_model(cpu_model)
-        data = mjw.put_data(
-            cpu_model,
-            cpu_data,
-            nworld=len(scenarios),
-            nconmax=max(128, len(scenarios) * 32),
-            njmax=max(256, len(scenarios) * 128),
-        )
+        cpu_model, model, data = _put_batch(scenarios, policies, mujoco, mjw)
         if group_index == 0:
             compilation_sec += time.perf_counter() - model_started
         parameters = _device_parameters(
@@ -247,9 +233,12 @@ def _stress_groups(
         scenarios = []
         for local_index in range(size):
             index = world_offset + produced + local_index
-            scenario_seed = int.from_bytes(
-                hashlib.sha256(f"{seed}\0{index}".encode()).digest()[:8],
-                "big",
+            scenario_seed = (
+                int.from_bytes(
+                    hashlib.sha256(f"{seed}\0{index}".encode()).digest()[:8],
+                    "big",
+                )
+                & 0x7FFF_FFFF_FFFF_FFFF
             )
             commitment = _hash_json(
                 {"seed": scenario_seed, "index": index, "partition": partition.value}
@@ -272,6 +261,49 @@ def _stress_groups(
         produced += size
         group_index += 1
     return tuple(groups)
+
+
+def _pusher_offsets(
+    scenarios: tuple[Any, ...],
+    policies: tuple[Any, ...],
+) -> tuple[float, ...]:
+    """Check everything shared by the batch against the canonical CPU model."""
+    from dataclasses import replace
+
+    from rosclaw.simforge.tasks.contact_push_v3 import build_contact_push_model_xml
+
+    shared = build_contact_push_model_xml(scenarios[0], policies[0])
+    offsets = []
+    for scenario, policy in zip(scenarios, policies, strict=True):
+        fixed = replace(policy, contact_offset_y_m=policies[0].contact_offset_y_m)
+        if build_contact_push_model_xml(scenario, fixed) != shared:
+            raise ValueError("incompatible ContactPush geometry in one stress batch")
+        offsets.append(float(f"{policy.contact_offset_y_m:.12g}"))
+    return tuple(offsets)
+
+
+def _put_batch(
+    scenarios: tuple[Any, ...],
+    policies: tuple[Any, ...],
+    mujoco: Any,
+    mjw: Any,
+) -> tuple[Any, Any, Any]:
+    from rosclaw.simforge.tasks.contact_push_v3 import build_contact_push_model_xml
+
+    offsets = _pusher_offsets(scenarios, policies)
+    cpu_model = mujoco.MjModel.from_xml_string(
+        build_contact_push_model_xml(scenarios[0], policies[0])
+    )
+    cpu_data = mujoco.MjData(cpu_model)
+    mujoco.mj_forward(cpu_model, cpu_data)
+    # The learned policy can choose a different pusher y for every world.
+    model = mjw.put_model(cpu_model, batch_sizes={"body_pos": len(scenarios)})
+    positions = np.repeat(cpu_model.body_pos[None, ...], len(scenarios), axis=0).astype(np.float32)
+    positions[:, cpu_model.body("pusher").id, 1] = offsets
+    model.body_pos.assign(positions)
+    # MJWarp sizes these buffers per world.
+    data = mjw.put_data(cpu_model, cpu_data, nworld=len(scenarios), nconmax=128, njmax=256)
+    return cpu_model, model, data
 
 
 def _device_parameters(
@@ -397,7 +429,8 @@ try:
                 progress = wp.min(1.0, wp.max(0.0, progress))
                 command = velocity[world] * wp.max(0.12, 1.0 - progress)
         elif (
-            micro[world] == 1
+            now >= primary_end
+            and micro[world] == 1
             and now < wp.min(2.35, primary_end + 0.50)
             and qpos[world, 0] < target[world] - 0.01575
         ):
