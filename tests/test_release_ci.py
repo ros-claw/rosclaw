@@ -160,6 +160,15 @@ def _passing_engine_report():
     suite = ET.SubElement(root, "testsuite")
     for module, name in sorted(REQUIRED):
         case = ET.SubElement(suite, "testcase", classname=module, name=name)
+        if name == "test_sql_projection_recovers_unprovisioned_index":
+            props = ET.SubElement(case, "properties")
+            for key, value in {
+                "offline_mode": "source_memory_v2_lexical",
+                "online_mode": "active_bm25_metadata",
+                "readback": "current revision",
+                "confirmed": "2",
+            }.items():
+                ET.SubElement(props, "property", name=key, value=value)
         if name.startswith("test_seekdb_restore_lock_dies_with_transaction["):
             props = ET.SubElement(case, "properties")
             phase = name.split("[")[1].split("-")[0]
@@ -343,4 +352,33 @@ def test_seekdb_gate_requires_each_restore_cut_and_readback(tmp_path, metric, ba
         value.set("value", bad)
     ET.ElementTree(root).write(report)
     with pytest.raises(ValueError, match="restore evidence"):
+        verify(report)
+
+
+@pytest.mark.parametrize("corruption", ["missing", "wrong_source", "no_index", "stale", "pending", "duplicate"])
+def test_seekdb_gate_checks_projection_recovery_readback(tmp_path, corruption):
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import REQUIRED, verify
+
+    key = ("tests.integration.seekdb.test_sql_concurrency", "test_sql_projection_recovers_unprovisioned_index")
+    assert key in REQUIRED
+    root, suite = _passing_engine_report()
+    case = suite.find(f"./testcase[@name='{key[1]}']")
+    props = case.find("properties")
+    if corruption == "missing":
+        case.remove(props)
+    elif corruption == "duplicate":
+        ET.SubElement(props, "property", name="confirmed", value="2")
+    else:
+        name, value = {
+            "wrong_source": ("offline_mode", "abstain"),
+            "no_index": ("online_mode", "source_memory_v2_lexical"),
+            "stale": ("readback", "cold startup"),
+            "pending": ("confirmed", "1"),
+        }[corruption]
+        props.find(f"./property[@name='{name}']").set("value", value)
+    report = tmp_path / "incomplete.xml"
+    ET.ElementTree(root).write(report)
+    with pytest.raises(ValueError, match="projection"):
         verify(report)

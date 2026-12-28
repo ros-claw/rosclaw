@@ -99,7 +99,13 @@ def test_runtime_assembles_configured_projection_outbox_without_practice_http(
         assert context.structured_store.count("memory_items") == 1
         assert native.count("memory_items") == 0
         assert read_watermark(native, "memory_items")["failed_count"] == 1
-        assert context.outbox.stats()["delivered"] == 1
+        assert context.outbox.stats()["delivered"] == 0
+        assert context.outbox.stats()["retry"] == 1
+        with context.outbox._connection as db:
+            db.execute("UPDATE outbox SET next_retry_at = 0, retry_count = 10")
+        assert rt._projection_worker.flush() == 1
+        assert context.outbox.stats()["retry"] == 1
+        assert not context.outbox.dead_letters()
     finally:
         if rt._projection_worker is not None:
             rt._projection_worker.stop()

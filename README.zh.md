@@ -522,6 +522,12 @@ RGB-D、IMU 与足部接触事件引用，包括 MCAP 摘要、事件 ID 和时�
 `~/.rosclaw/config/rosclaw.yaml`（自定义工作区时以 `$ROSCLAW_HOME` 为准） 中启用 `storage.retrieval.enabled`。
 可重建的索引放在同一台服务器的 `<数据库名>_index` 库中。
 
+运行时同时启用 `storage.retrieval.enabled` 和 `storage.outbox.enabled` 后，
+会把已提交的记忆 ID 排队写入索引。请给每个工作区和 SQL 目标配置独立的队列路径。
+索引或嵌入模型不可用时，通知留在队列里等待重试。恢复后，后台任务会从 SQL
+读取最新记录，核对索引中的正文、元数据或删除结果，再确认投递。
+索引追赶期间仍可用 SQL 查询。若队列创建或入队失败，修复队列后请从 SQL 重新同步索引。
+
 ```bash
 # 具有建库建表权限的迁移账号。仅使用 SQL 时去掉 --with-index。
 rosclaw db provision --with-index

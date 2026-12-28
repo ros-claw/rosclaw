@@ -16,8 +16,8 @@ Semantics:
 * status ``superseded`` / ``expired`` / ``quarantined`` / delete → remove
   from the ACTIVE collection (supersede and delete must sync, v4 §3.8).
 * no ACTIVE pointer / provider unavailable → the mutation is NOT silently
-  dropped: the watermark records the failure and :func:`catch_up_collection`
-  repairs the lag before the next activation/rollback.
+  dropped. The watermark records the failed attempt and queued notifications
+  retry against current facts. Full catch-up verifies a generation before rollback.
 
 Rollback freshness (v4 §3.8): an OLD collection is never assumed current.
 ``VersionedCollectionManager.rollback(..., catch_up=...)`` runs the catch-up
@@ -31,8 +31,11 @@ import logging
 import math
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
+from rosclaw.embedding.errors import EmbeddingUnavailableError
+from rosclaw.memory.repository import same_memory_value
 from rosclaw.memory.runtime_retrieval.active_resolver import (
     ActiveCollectionResolver,
     ActiveIndexDescriptor,
@@ -141,12 +144,24 @@ def _write_watermark(
         )
 
 
-def _memory_ids(payloads: list[dict[str, Any]]) -> set[str]:
-    return {
-        str(memory_id)
-        for payload in payloads
-        if (memory_id := payload.get("id") or payload.get("memory_id"))
-    }
+def _memory_id(payload: dict[str, Any]) -> str:
+    key = payload.get("id", payload.get("memory_id"))
+    if (
+        not isinstance(key, str) or not key.strip()
+        or payload.get("memory_id", key) != key
+    ):
+        raise ValueError("Invalid or ambiguous memory projection identity")
+    return key
+
+
+def _projection_rows(collection: Any, ids: list[str]) -> dict[str, tuple[str, dict]]:
+    result = collection.get(ids=ids, include=["documents", "metadatas"])
+    rows = dict(zip(
+        result["ids"], zip(result["documents"], result["metadatas"], strict=True), strict=True
+    ))
+    if len(rows) != len(result["ids"]) or not rows.keys() <= set(ids):
+        raise ValueError("Unexpected memory projection result identities")
+    return rows
 
 
 def _same_index_row(expected: tuple[str, dict], actual: tuple[str, dict] | None) -> bool:
@@ -155,7 +170,7 @@ def _same_index_row(expected: tuple[str, dict], actual: tuple[str, dict] | None)
         return False
     for key, value in expected[1].items():
         other = actual[1][key]
-        if value == other:
+        if type(value) is type(other) and value == other:
             continue
         if (
             key not in {"event_time", "created_at", "updated_at", "expires_at"}
@@ -181,7 +196,9 @@ class ActiveProjectionCommitter:
         *,
         logical_name: str = "memory_items",
         source_store: Any | None = None,
+        reopen: Callable[[], Any] | None = None,
     ) -> None:
+        self._reopen = reopen
         self._source_store = source_store
         self._store = store
         self._resolver = provider_resolver or shared_projection_resolver()
@@ -195,9 +212,16 @@ class ActiveProjectionCommitter:
 
     def reconcile(self, payloads: list[dict[str, Any]]) -> set[str]:
         """Apply ID notifications and return IDs confirmed absent from the active index."""
-        memory_ids = _memory_ids(payloads)
-        invalid_count = sum(not (p.get("id") or p.get("memory_id")) for p in payloads)
+        memory_ids = {_memory_id(payload) for payload in payloads}
+        if not memory_ids:
+            return set()
         ids = sorted(memory_ids)
+        if self._store is None and self._reopen is not None:
+            try:
+                self._store = self._reopen()
+            except Exception as exc:
+                raise ActiveIndexUnavailableError("index_offline") from exc
+            self._reopen = None
         resolver = ActiveCollectionResolver(self._store)
         source = self._source_store if self._source_store is not None else self._store
         committed: set[str] = set()
@@ -209,33 +233,51 @@ class ActiveProjectionCommitter:
                     self._store, self._logical_name, last_memory_id=None, last_event_time=None,
                     projected_delta=0, failed_delta=len(payloads), note=f"no_active:{exc.reason}",
                 )
-                return set()
-            if not ids:
-                _write_watermark(
-                    self._store, self._logical_name, last_memory_id=None, last_event_time=None,
-                    projected_delta=0, failed_delta=invalid_count,
-                )
-                return set()
+                raise
             collection = self._store._client.get_collection(descriptor.physical_collection)
             canonical = self._source_records(source, ids)
-            changed, deferred, note = self._apply(collection, descriptor, ids, canonical)
+            if not canonical.keys() <= memory_ids or any(
+                key != _memory_id(record) for key, record in canonical.items()
+            ):
+                raise ValueError("Unexpected memory source identities")
+            expected = {
+                key: (index_document(row), self._store._metadata(row))
+                for key, row in canonical.items() if row.get("status", "active") == "active"
+            }
+            try:
+                changed = self._apply(collection, descriptor, ids, expected)
+            except (ProviderUnavailableError, EmbeddingUnavailableError) as exc:
+                _write_watermark(
+                    self._store, self._logical_name, last_memory_id=None, last_event_time=None,
+                    projected_delta=0, failed_delta=len(payloads),
+                    note=f"provider_unavailable:{getattr(exc, 'reason', 'encoding_unavailable')}",
+                )
+                raise
             committed.update(changed)
             self._store.refresh_index(descriptor.physical_collection)
-            if canonical != self._source_records(source, ids):
+            # An upstream ACK or count alone cannot confirm the text, scope or
+            # revision. Also verify absence for superseded and deleted rows.
+            actual = _projection_rows(collection, ids)
+            if not same_memory_value(canonical, self._source_records(source, ids)):
                 continue
-            absent = memory_ids - canonical.keys()
-            if absent and collection.get(ids=sorted(absent), include=[])["ids"]:
+            if actual.keys() != expected.keys() or any(
+                not _same_index_row(row, actual.get(key)) for key, row in expected.items()
+            ):
                 continue
             if descriptor == resolver.resolve(self._logical_name):
                 break
         else:
-            raise RuntimeError("Unstable source or ACTIVE generation during projection")
+            _write_watermark(
+                self._store, self._logical_name, last_memory_id=None, last_event_time=None,
+                projected_delta=0, failed_delta=len(payloads), note="projection_unconfirmed",
+            )
+            raise OSError("Memory projection readback or source stability unconfirmed")
 
         cursor = max(
             (
                 (revision, memory_id)
                 for memory_id, record in canonical.items()
-                if memory_id not in deferred and (revision := _revision_time(record)) is not None
+                if (revision := _revision_time(record)) is not None
             ),
             default=(None, None),
         )
@@ -245,10 +287,9 @@ class ActiveProjectionCommitter:
             last_memory_id=cursor[1],
             last_event_time=cursor[0],
             projected_delta=len(committed),
-            failed_delta=invalid_count + len(deferred),
-            note=note,
+            failed_delta=0,
         )
-        return absent
+        return memory_ids - canonical.keys()
 
     def _source_records(self, source: Any, ids: list[str]) -> dict[str, dict[str, Any]]:
         if self._logical_name == "memory_items":
@@ -265,46 +306,34 @@ class ActiveProjectionCommitter:
         collection: Any,
         descriptor: ActiveIndexDescriptor,
         ids: list[str],
-        canonical: dict[str, dict[str, Any]],
-    ) -> tuple[set[str], set[str], str | None]:
-        result = collection.get(ids=ids, include=["documents", "metadatas"])
-        current = dict(
-            zip(
-                result["ids"],
-                zip(result["documents"], result["metadatas"], strict=True),
-                strict=True,
-            )
-        )
-        upserts = {}
-        for memory_id, record in canonical.items():
-            if str(record.get("status") or "active") == "active":
-                document = index_document(record)
-                metadata = self._store._metadata(record)
-                upserts[memory_id] = (document, metadata)
-
+        upserts: dict[str, tuple[str, dict]],
+    ) -> set[str]:
+        current = _projection_rows(collection, ids)
         deleted = set(current) - upserts.keys()
         if deleted:
             collection.delete(ids=sorted(deleted))
         changed = {
             memory_id: row for memory_id, row in upserts.items() if not _same_index_row(row, current.get(memory_id))
         }
-        deferred: set[str] = set()
-        note = None
         if changed:
-            try:
-                provider = self._resolver.resolve(descriptor)
-            except ProviderUnavailableError as exc:
-                note = f"provider_unavailable:{exc.reason}"
-                deferred = set(changed)
-            else:
-                documents, metadatas = zip(*changed.values(), strict=True)
-                collection.upsert(
-                    ids=list(changed),
-                    documents=list(documents),
-                    embeddings=provider.encode_documents(list(documents)),
-                    metadatas=list(metadatas),
-                )
-        return deleted | (changed.keys() - deferred), deferred, note
+            provider = self._resolver.resolve(descriptor)
+            documents, metadatas = zip(*changed.values(), strict=True)
+            collection.upsert(
+                ids=list(changed),
+                documents=list(documents),
+                embeddings=provider.encode_documents(list(documents)),
+                metadatas=list(metadatas),
+            )
+        return deleted | changed.keys()
+
+
+def projection_retry_limit(error: Exception) -> int | None:
+    """Keep pending work recoverable while optional retrieval is offline."""
+    if isinstance(error, (ProviderUnavailableError, EmbeddingUnavailableError, ActiveIndexUnavailableError)):
+        return None
+    from rosclaw.storage.fact_delivery import fact_retry_limit
+
+    return fact_retry_limit(error)
 
 
 class ActiveProjection:
@@ -330,10 +359,7 @@ class ActiveProjection:
         self._logical_name = logical_name
 
     def project(self, item_record: dict[str, Any]) -> None:
-        memory_id = item_record.get("id") or item_record.get("memory_id")
-        if not memory_id:
-            logger.warning("active projection skipped: record without id")
-            return
+        memory_id = _memory_id(item_record)
         if self._outbox is not None:
             # The marker distinguishes mutations of the SAME memory: an
             # outbox dedup must only collapse redeliveries of one mutation,
@@ -344,7 +370,7 @@ class ActiveProjection:
                 {"id": memory_id} if self._source_store is not None else item_record,
                 idempotency_key=f"memory:{memory_id}:active_projection:{marker}",
                 entity_type="memory",
-                entity_id=str(memory_id),
+                entity_id=memory_id,
             )
             return
         ActiveProjectionCommitter(
@@ -362,7 +388,10 @@ class ActiveProjection:
             self._store, self._resolver, logical_name=self._logical_name,
             source_store=self._source_store,
         )
-        return memory_id in committer.reconcile([payload])
+        try:
+            return memory_id in committer.reconcile([payload])
+        except (ActiveIndexUnavailableError, ProviderUnavailableError, EmbeddingUnavailableError, OSError):
+            return False
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +463,7 @@ def catch_up_collection(
         ids = to_upsert[start : start + batch_size]
         documents = [index_document(wanted[key]) for key in ids]
         embeddings = provider.encode_documents(documents)
-        if repository.records_by_id(ids) != {key: wanted[key] for key in ids}:
+        if not same_memory_value(repository.records_by_id(ids), {key: wanted[key] for key in ids}):
             raise RuntimeError("Memory source changed during embedding")
         coll.upsert(
             ids=ids, documents=documents, embeddings=embeddings,
@@ -456,7 +485,7 @@ def catch_up_collection(
         and all(matches(key, indexed) for key in wanted)
     )
     del indexed
-    if repository.active_records(limit=500_000) != wanted:
+    if not same_memory_value(repository.active_records(limit=500_000), wanted):
         raise RuntimeError("Memory source changed during projection sync")
     if manager._pointer(logical_name) != pointer:
         raise RuntimeError("ACTIVE pointer changed during projection sync")

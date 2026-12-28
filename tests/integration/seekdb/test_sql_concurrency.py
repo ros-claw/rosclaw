@@ -2942,3 +2942,82 @@ def test_knowledge_usage_proof_survives_upgrade_and_restore(store, tmp_path):
     assert totals["Unit"]["verified_success_count"] == 1
     rows = store.query(TABLE, {"knowledge_unit_id": "Unit", "verdict": "useful"})
     assert {r["task_id"]: r["evidence_sha256"] for r in rows} == {"new": "b" * 64, "old": None}
+
+
+def test_sql_projection_recovers_unprovisioned_index(store, tmp_path, monkeypatch, record_property):
+    """No index at startup. SQL serves queries and a queued revision survives provisioning."""
+    from rosclaw.config.models import OutboxConfig
+    from rosclaw.memory.models import MemoryItem
+    from rosclaw.memory.repository import MemoryRepository
+    from rosclaw.memory.retrieval import MemoryQuery
+    from rosclaw.memory.runtime_retrieval import EmbeddingProviderResolver
+    from rosclaw.storage.context import DataPlaneContext
+    from rosclaw.storage.outbox import OutboxStore, OutboxWorker
+    from rosclaw.storage.versioned_collections import VersionedCollectionManager
+    from rosclaw.storage.versioned_projection import ACTIVE_PROJECTION_TARGET
+    from tests.embedding.test_embedding_providers import FAKE_PROFILE, FakeProvider
+
+    # Drive the production drainer explicitly at both sides of the outage.
+    provider = FakeProvider(FAKE_PROFILE)
+    resolver = EmbeddingProviderResolver(
+        provider_factory=lambda *_args, **_kwargs: provider,
+        profiles={FAKE_PROFILE.profile_id: FAKE_PROFILE},
+    )
+    monkeypatch.setattr(OutboxWorker, "start", lambda self: None)
+    monkeypatch.setattr(
+        "rosclaw.storage.versioned_projection.shared_projection_resolver", lambda: resolver
+    )
+    queue = OutboxStore(str(tmp_path / "outbox"))
+    context = DataPlaneContext(structured_store=store, outbox=queue)
+    admin = SeekDBSQLStore(store._url)
+    admin.connect()
+    worker = None
+    try:
+        worker = context.configure_retrieval(enabled=True, outbox_config=OutboxConfig(enabled=True))
+        assert worker is not None and context.retrieval_store is None
+        repo = MemoryRepository(store, projection=context.memory_projection)
+        item = MemoryItem(
+            "body", "sim", "cold startup", "cold startup", evidence_refs=["e1"],
+            memory_id="cold-revision", event_time=1797342722.0419757,
+        )
+        key = repo.store(item)
+        [pending] = queue.pending()
+        assert pending.payload == {"id": key}
+        assert worker.flush() == 1
+        assert queue.stats()["retry"] == 1 and not queue.stats()["delivered"]
+        before = context.memory_retrieval.retrieve(MemoryQuery(text="cold startup", limit=1))
+        assert before.fallback and before.candidates[0].memory_id == key
+        record_property("offline_mode", before.retrieval_mode)
+        assert store.retrieval is None
+
+        native = admin.open_retrieval(provision=True)
+        queue.wake_retries(ACTIVE_PROJECTION_TARGET, {pending.id})
+        assert worker.flush() == 1
+        assert queue.stats()["retry"] == 1 and not queue.dead_letters()
+        assert native.list_collections() == []
+        manager = VersionedCollectionManager(native, provider)
+        manager.build("memory_items", list(repo.active_records(limit=2).values()))
+        name = manager.activate("memory_items", analyzer="ngram")["physical_collection"]
+        store.update("memory_items", key, {"title": "current revision", "document": "current revision"})
+        queue.wake_retries(ACTIVE_PROJECTION_TARGET, {pending.id})
+        assert worker.flush() == 1
+        assert context.retrieval_store is store.retrieval and store.retrieval is not None
+        [record] = native.query(name, filters={"id": key})
+        assert record["title"] == "current revision"
+        assert record["document"] == "current revision"
+        assert queue.stats()["delivered"] == 1
+        result = context.memory_retrieval.retrieve(MemoryQuery(text="current revision", limit=1))
+        assert result.physical_collection == name and result.candidates[0].memory_id == key
+        record_property("online_mode", result.retrieval_mode)
+        record_property("readback", record["document"])
+        assert repo.forget(key) == (True, False)
+        assert worker.flush() == 1
+        assert not native.count(name) and queue.stats()["delivered"] == 2
+        record_property("confirmed", queue.stats()["delivered"])
+    finally:
+        if worker is not None:
+            worker.stop()
+        queue.close()
+        admin.disconnect()
+        with store._connection as conn, conn.cursor() as cursor:
+            cursor.execute(f"DROP DATABASE IF EXISTS `{store._database}_index`")

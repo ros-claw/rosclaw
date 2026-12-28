@@ -253,28 +253,34 @@ class SeekDBRetrievalStore(StructuredStore):
         else:
             # When the runtime gave us a Unix socket, pymysql uses it and
             # host is cosmetic — pyseekdb passes **kwargs to pymysql.
-            socket_kwargs: dict[str, Any] = {}
-            conn_host = self._host
+            import pymysql
+
+            endpoint: dict[str, Any] = {
+                "host": self._host or "localhost",
+                "port": self._port,
+                "user": self._user,
+                "password": self._password,
+                "connect_timeout": 5,
+                "read_timeout": 10,
+                "write_timeout": 10,
+            }
             if self._unix_socket:
-                socket_kwargs["unix_socket"] = self._unix_socket
-                conn_host = conn_host or "localhost"
+                endpoint["unix_socket"] = self._unix_socket
             if self._provision:
-                with pyseekdb.AdminClient(
-                    host=conn_host,
-                    port=self._port,
-                    user=self._user,
-                    password=self._password,
-                    **socket_kwargs,
-                ) as admin:
+                with pyseekdb.AdminClient(**endpoint) as admin:
                     self._ensure_database(admin)
-            client_context = pyseekdb.Client(
-                host=conn_host,
-                port=self._port,
-                user=self._user,
-                password=self._password,
-                database=self._database,
-                **socket_kwargs,
-            )
+
+            # Some SDK versions return [] from list_collections even when the
+            # server rejected the database selection. Verify the exact schema
+            # before publishing a usable client. The probe requires no DDL.
+            with (
+                pymysql.connect(database=self._database, **endpoint) as connection,
+                connection.cursor() as cursor,
+            ):
+                cursor.execute("SELECT DATABASE()")
+                if cursor.fetchone() != (self._database,):
+                    raise ConnectionError("SeekDB retrieval schema mismatch")
+            client_context = pyseekdb.Client(database=self._database, **endpoint)
         stack = ExitStack()
         try:
             self._client = stack.enter_context(client_context)
@@ -380,7 +386,11 @@ class SeekDBRetrievalStore(StructuredStore):
             # 数据库优化v3 §2.4: only a genuine "collection not found" may
             # trigger creation.  Auth/permission/network/unknown failures
             # must surface, never masquerade as a missing collection.
-            if not self._provision or not _is_collection_not_found(exc):
+            if not _is_collection_not_found(exc):
+                raise
+            if not self._provision:
+                if table == REGISTRY_TABLE:
+                    raise ConnectionError("SeekDB index registry not provisioned") from exc
                 raise
             collection = client.create_collection(name=table)
         self._collections[table] = collection

@@ -38,14 +38,14 @@ _SCOPE_UNSET = object()
 _SCALARS = frozenset({str, int, float, bool, bytes, type(None)})
 
 
-def _same_value(left: Any, right: Any) -> bool:
+def same_memory_value(left: Any, right: Any) -> bool:
     """Record identity is type-sensitive, including nested JSON true versus 1."""
     if type(left) is not type(right):
         return False
     if isinstance(left, dict):
-        return left.keys() == right.keys() and all(_same_value(v, right[k]) for k, v in left.items())
+        return left.keys() == right.keys() and all(same_memory_value(v, right[k]) for k, v in left.items())
     if isinstance(left, (list, tuple)):
-        return len(left) == len(right) and all(_same_value(a, b) for a, b in zip(left, right, strict=True))
+        return len(left) == len(right) and all(same_memory_value(a, b) for a, b in zip(left, right, strict=True))
     return bool(left == right)
 
 
@@ -67,7 +67,7 @@ class CandidateSnapshot:
                 self.items.append(item)
 
     def unchanged(self, latest: dict[str, dict[str, Any]]) -> set[str]:
-        return {key for key, row in latest.items() if key in self._records and _same_value(self._records[key], row)}
+        return {key for key, row in latest.items() if key in self._records and same_memory_value(self._records[key], row)}
 
 
 def complete_rows(client: Any, table: str, filters: dict[str, Any]) -> list[dict]:

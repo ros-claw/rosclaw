@@ -9,6 +9,7 @@ from pathlib import Path
 
 SQL = "tests.integration.seekdb.test_sql_concurrency"
 ROLES = "tests.integration.seekdb.test_fact_roles"
+PROJECTION = (SQL, "test_sql_projection_recovers_unprovisioned_index")
 RECOVERY = {
     (SQL, f"test_live_fact_followers_recover_without_manual_flush[{feed}]"): feed
     for feed in ("receipt", "recording")
@@ -24,6 +25,7 @@ RESTORE = {
 REQUIRED = {
     ("tests.storage.test_practice_legacy", "test_legacy_practice_replay_keeps_scope_and_outcome"),
     (SQL, "test_immutable_fact_conflict_rolls_back_sibling_writes"),
+    PROJECTION,
     *RECOVERY,
     *RESTORE,
     (
@@ -121,6 +123,17 @@ def verify(report: Path) -> None:
         raise ValueError(f"SeekDB gate incomplete. {missing=}, {repeated=}, {incomplete=}")
     for case in cases:
         key = case.get("classname", ""), case.get("name", "")
+        if key == PROJECTION:
+            props = case.findall("properties/property")
+            values = {p.get("name"): p.get("value") for p in props}
+            if (
+                len(props) != len(values)
+                or values.get("offline_mode") != "source_memory_v2_lexical"
+                or values.get("online_mode") != "active_bm25_metadata"
+                or values.get("readback") != "current revision"
+                or values.get("confirmed") != "2"
+            ):
+                raise ValueError("missing or inconsistent projection recovery evidence")
         if phase := RESTORE.get(key):
             _check_restore(case, phase)
         feed = RECOVERY.get(key)

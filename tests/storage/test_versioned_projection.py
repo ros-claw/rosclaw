@@ -122,7 +122,10 @@ def test_active_projection_incremental_sync(store) -> None:
 
 def test_projection_without_active_records_watermark(store) -> None:
     committer = ActiveProjectionCommitter(store, _resolver())
-    committer.save_to_seekdb(_record("mem_orphan", "orphan"))
+    from rosclaw.memory.runtime_retrieval.active_resolver import ActiveIndexUnavailableError
+
+    with pytest.raises(ActiveIndexUnavailableError):
+        committer.save_to_seekdb(_record("mem_orphan", "orphan"))
     watermark = read_watermark(store, "memory_items")
     assert watermark is not None
     assert int(watermark["failed_count"]) == 1
@@ -538,3 +541,164 @@ def test_seekdb_json_roundtrip_allows_one_float_step_but_not_changed_metadata():
     ):
         assert not _same_index_row(("text", meta), ("text", bad))
     assert not _same_index_row(("text", meta), ("other", meta))
+
+
+@pytest.mark.parametrize("offline", ["resolve", "encode"])
+def test_projection_waits_for_provider_then_reloads_current_row(store, tmp_path, offline):
+    from contextlib import closing
+
+    from rosclaw.memory.runtime_retrieval.provider_resolver import ProviderUnavailableError
+    from rosclaw.storage.versioned_projection import projection_retry_limit
+
+    physical = _build_and_activate(store, [_record("mem_a", "old")])
+    pending = _record("mem_b", "revision one")
+    store.insert("memory_items", pending)
+    provider = FakeProvider(FAKE_PROFILE)
+    resolver = _resolver(provider)
+    with closing(OutboxStore(str(tmp_path / "queue"))) as queue:
+        projection = ActiveProjection(store, resolver, outbox=queue)
+        projection.project(pending)
+        worker = OutboxWorker(
+            queue, ActiveProjectionCommitter(store, resolver), target=ACTIVE_PROJECTION_TARGET,
+            retry_limit=projection_retry_limit,
+        )
+        from rosclaw.embedding.errors import EmbeddingUnavailableError
+
+        unavailable = (
+            patch.object(resolver, "resolve", side_effect=ProviderUnavailableError("offline"))
+            if offline == "resolve"
+            else patch.object(
+                provider, "encode_documents", side_effect=EmbeddingUnavailableError("offline")
+            )
+        )
+        with unavailable:
+            assert worker.flush() == 1
+            [job] = queue.records()
+            assert job.status == "retry" and job.retry_count == 1
+            assert read_watermark(store, "memory_items")["projected_count"] == 0
+            assert store.count(physical) == 1
+            with queue._connection as db:
+                db.execute("UPDATE outbox SET next_retry_at = 0, retry_count = 10")
+            assert worker.flush() == 1
+            assert queue.stats()["retry"] == 1 and not queue.dead_letters()
+        store.insert("memory_items", _record("mem_b", "current revision"))
+        queue.wake_retries(ACTIVE_PROJECTION_TARGET, {job.id})
+        assert worker.flush() == 1
+        assert queue.stats()["delivered"] == 1
+        [record] = store.query(physical, filters={"id": "mem_b"})
+        assert record["title"] == "current revision"
+        assert provider.calls == [("document", ["current revision — document"])]
+
+
+@pytest.mark.parametrize("operation", ["upsert", "delete"])
+def test_projection_never_acknowledges_silent_index_write_loss(store, monkeypatch, operation):
+    physical = _build_and_activate(store, [_record("mem_a", "old")])
+    previous = _record("mem_a", "latest")
+    if operation == "delete":
+        store.delete("memory_items", "mem_a")
+    else:
+        store.insert("memory_items", previous)
+    committer = ActiveProjectionCommitter(store, _resolver())
+    original = store._client.get_collection
+    from unittest.mock import Mock
+
+    lossy = Mock(wraps=original(physical))
+    setattr(lossy, operation, Mock(return_value=None))
+
+    def lookup(name, *args, **kwargs):
+        return lossy if name == physical else original(name, *args, **kwargs)
+
+    with monkeypatch.context() as tmp:
+        tmp.setattr(store._client, "get_collection", lookup)
+        with pytest.raises((RuntimeError, OSError)):
+            committer.save_to_seekdb(previous)
+        assert (read_watermark(store, "memory_items") or {}).get("projected_count", 0) == 0
+    committer.save_to_seekdb(previous)
+    if operation == "delete":
+        assert store.count(physical) == 0
+    else:
+        assert store.query(physical)[0]["title"] == "latest"
+
+
+@pytest.mark.parametrize("bad", [False, 1, " ", None, ["mem_a"]])
+def test_projection_rejects_ambiguous_notification_before_query(bad):
+    with pytest.raises(ValueError):
+        ActiveProjectionCommitter(None, _resolver()).save_to_seekdb({"id": bad})
+    with pytest.raises(ValueError):
+        ActiveProjection(None, _resolver(), outbox=object()).project({"id": bad})
+    with pytest.raises(ValueError):
+        ActiveProjectionCommitter(None, _resolver()).save_to_seekdb(
+            {"id": "mem_a", "memory_id": bad}
+        )
+
+
+def test_projection_rejects_conflicting_identifiers():
+    with pytest.raises(ValueError):
+        ActiveProjectionCommitter(None, _resolver()).save_to_seekdb(
+            {"id": "mem_a", "memory_id": "mem_b"}
+        )
+
+
+@pytest.mark.parametrize("value", [True, 1.0])
+def test_index_match_rejects_metadata_type_drift(value):
+    from rosclaw.storage.versioned_projection import _same_index_row
+
+    assert not _same_index_row(("text", {"revision": 1}), ("text", {"revision": value}))
+
+
+def test_sql_projection_survives_cold_index_and_recovers_in_place(store, tmp_path, caplog):
+    from unittest.mock import MagicMock
+
+    from rosclaw.core.runtime import Runtime, RuntimeConfig
+    from rosclaw.memory.retrieval import MemoryQuery
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
+
+    physical = _build_and_activate(store, [_record("mem_a", "old")])
+    facts = InMemoryStructuredStore()
+    source = MagicMock(spec=SeekDBSQLStore, wraps=facts)
+    source.memory_candidates = MagicMock(side_effect=lambda q, **kw: facts.query("memory_items"))
+    source.open_retrieval = MagicMock(
+        side_effect=[ConnectionError("PRIVATE"), ConnectionError("PRIVATE"), store]
+    )
+    cfg = RuntimeConfig(
+        seekdb_backend="mysql",
+        seekdb_url="seekdb://fixture@localhost/robot",
+        seekdb_http_url=None,
+        storage={"retrieval": {"enabled": True}, "outbox": {"enabled": True}},
+    )
+    runtime = Runtime(cfg)
+    with (
+        patch.object(runtime, "_create_seekdb_client", return_value=source),
+        patch("rosclaw.storage.versioned_projection.shared_projection_resolver", _resolver),
+        patch.object(OutboxWorker, "start"),
+    ):
+        context = runtime._create_data_plane(tmp_path)
+    try:
+        facade = context.memory_retrieval
+        assert context.retrieval_store is None and context.memory_projection is not None
+        repo = MemoryRepository(source, projection=context.memory_projection)
+        repo.store(_item("mem_a", "target updated"))
+        assert repo.get("mem_a").title == "target updated"
+        [pending] = context.outbox.pending()
+        assert pending.payload == {"id": "mem_a"}
+        query = MemoryQuery(text="target updated", limit=1)
+        offline = facade.retrieve(query)
+        assert offline.fallback and offline.candidates[0].memory_id == "mem_a"
+        source.open_retrieval.assert_called_once_with()
+        assert runtime._projection_worker.flush() == 1
+        assert context.outbox.stats()["retry"] == 1
+        assert store.query(physical)[0]["title"] == "old"
+        context.outbox.wake_retries(ACTIVE_PROJECTION_TARGET, {pending.id})
+        assert runtime._projection_worker.flush() == 1
+        assert context.outbox.stats()["delivered"] == 1
+        assert context.retrieval_store is store
+        assert store.query(physical)[0]["title"] == "target updated"
+        online = facade.retrieve(query)
+        assert online.physical_collection == physical
+        assert online.candidates[0].memory_id == "mem_a"
+        assert source.open_retrieval.call_count == 3
+        assert "PRIVATE" not in caplog.text
+    finally:
+        if runtime._projection_worker is not None:
+            runtime._projection_worker.stop()
+        context.outbox.close()

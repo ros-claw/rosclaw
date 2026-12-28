@@ -900,47 +900,11 @@ class Runtime(LifecycleMixin):
                 logger.warning("Data plane: configured outbox unavailable: %s", exc)
         if store is not None:
             try:
-                # SeekDB SQL owns the facts. Optional retrieval uses its own projection.
-                from rosclaw.memory.runtime_retrieval import build_retrieval_facade
-                from rosclaw.memory.seekdb_client import SeekDBSQLStore
-                from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
-                from rosclaw.storage.versioned_projection import (
-                    ACTIVE_PROJECTION_TARGET,
-                    ActiveProjection,
-                    ActiveProjectionCommitter,
+                self._projection_worker = ctx.configure_retrieval(
+                    enabled=retrieval_cfg.enabled, outbox_config=outbox_cfg
                 )
-
-                source = store if isinstance(store, SeekDBSQLStore) else None
-                if isinstance(store, SeekDBRetrievalStore):
-                    ctx.retrieval_store = store
-                elif source is not None and retrieval_cfg.enabled:
-                    try:
-                        ctx.retrieval_store = source.open_retrieval()
-                    except Exception as exc:
-                        logger.warning("SeekDB index unavailable (%s)", type(exc).__name__)
-                native = ctx.retrieval_store
-                if native is not None or source is not None:
-                    ctx.memory_retrieval = build_retrieval_facade(
-                        native_store=native, source_store=source
-                    )
-                if native is not None and (not outbox_cfg.enabled or ctx.outbox is not None):
-                    if ctx.outbox is not None:
-                        from rosclaw.storage.outbox import OutboxWorker
-
-                        self._projection_worker = OutboxWorker(
-                            ctx.outbox,
-                            ActiveProjectionCommitter(native, source_store=source),
-                            target=ACTIVE_PROJECTION_TARGET,
-                            name="memory-projection-worker",
-                            interval_sec=outbox_cfg.flush_interval_sec,
-                            batch_size=outbox_cfg.batch_size,
-                        )
-                        self._projection_worker.start()
-                    ctx.memory_projection = ActiveProjection(
-                        native, outbox=ctx.outbox, source_store=source
-                    )
-            except Exception as facade_exc:  # noqa: BLE001
-                logger.info("Retrieval index unavailable: %s", facade_exc)
+            except Exception as exc:
+                logger.warning("Retrieval index unavailable (%s)", type(exc).__name__)
         # PR-DF-14 (flywheel §21/§36): receipt projection + lineage graph.
         # Async index only — the authorization path never consults it.
         try:

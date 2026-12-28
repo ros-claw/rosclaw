@@ -81,3 +81,48 @@ def test_embedded_store_rejects_process_database_switch(monkeypatch, tmp_path) -
 
     with pytest.raises(RuntimeError, match="one embedded path/database target per process"):
         second.connect()
+
+
+@pytest.mark.parametrize("actual", ["expected", "other", None])
+def test_server_requires_selected_schema_before_exposing_empty_catalog(monkeypatch, actual):
+    from unittest.mock import MagicMock
+
+    import pymysql
+
+    connect = MagicMock()
+    cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = (actual,)
+    monkeypatch.setattr(pymysql, "connect", connect)
+    sdk = SimpleNamespace(AdminClient=MagicMock(), Client=MagicMock(return_value=_FakeProxy()))
+    monkeypatch.setattr(seekdb_native, "_require_pyseekdb", lambda: sdk)
+    store = seekdb_native.SeekDBServerStore(
+        user="reader", database="expected", port=12881, unix_socket="/tmp/disposable.sock"
+    )
+    if actual == "expected":
+        store.connect()
+        assert store.is_connected()
+        store.disconnect()
+    else:
+        with pytest.raises(ConnectionError, match="schema"):
+            store.connect()
+        assert not store.is_connected()
+        sdk.Client.assert_not_called()
+    cursor.execute.assert_called_once_with("SELECT DATABASE()")
+    options = connect.call_args.kwargs
+    assert options["unix_socket"] == "/tmp/disposable.sock"
+    assert options["database"] == "expected" and options["user"] == "reader"
+    sdk.AdminClient.assert_not_called()
+
+
+def test_retrieval_without_an_index_registry_is_retryable_without_ddl():
+    from unittest.mock import MagicMock
+
+    store = seekdb_native.SeekDBServerStore(user="reader")
+    store._client = MagicMock()
+    store._client.get_collection.side_effect = ValueError("Collection 'projection_registry' does not exist")
+    with pytest.raises(OSError, match="registry"):
+        store.query(seekdb_native.REGISTRY_TABLE)
+    store._client.get_collection.side_effect = ValueError("permission denied")
+    with pytest.raises(ValueError, match="permission"):
+        store.query(seekdb_native.REGISTRY_TABLE)
+    store._client.create_collection.assert_not_called()

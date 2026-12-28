@@ -677,6 +677,14 @@ search do not need the model. Enable `storage.retrieval.enabled` in
 `~/.rosclaw/config/rosclaw.yaml` (under `$ROSCLAW_HOME` for a custom home). The optional index lives in
 `<database>_index` on the same server.
 
+When the runtime has both `storage.retrieval.enabled` and `storage.outbox.enabled`
+set to true, it queues committed memory IDs for indexing. Use a separate queue
+path for each workspace and SQL destination. An unavailable index or embedding
+provider leaves notifications in retry. The writer reloads the latest SQL row
+and checks the indexed text, metadata or removal before acknowledging it.
+SQL search can still return a memory while the index catches up. If queue
+creation or enqueue fails, repair the queue and sync the index from SQL.
+
 Hybrid, BM25 and source-only searches reread selected records by ID before
 returning results. This check also runs when the optional ranking worker is
 absent or fails. Indexed searches recheck the active collection first.

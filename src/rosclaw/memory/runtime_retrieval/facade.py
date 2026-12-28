@@ -95,6 +95,14 @@ class MemoryRetrievalFacade:
     def logical_name(self) -> str:
         return self._logical_name
 
+    def attach_index(self, source: Any, native: Any) -> None:
+        """Resume indexed reads after the associated SQL source opens its index."""
+        if source is None or source is not self._source_store or native is None:
+            raise ValueError("Mismatched retrieval source")
+        if self._native_store is not None and self._native_store is not native:
+            raise ValueError("Cannot replace an attached index")
+        self._native_store = native
+
     def retrieve_physical(
         self,
         query: PhysicalMemoryQuery,

@@ -28,8 +28,8 @@ class DataPlaneContext:
     Attributes:
         structured_store: canonical structured source of truth
             (SeekDB SQL production / InMemory tests).
-        retrieval_store: the SeekDB native retrieval store when the
-            structured store itself is native (None otherwise).
+        retrieval_store: optional native index, also used for SQL-backed
+            retrieval. A queued writer can attach it after an outage.
         outbox: the transactional outbox for non-safety-realtime writes,
             when enabled.
         memory_projection: Memory -> retrieval-index projection
@@ -45,6 +45,67 @@ class DataPlaneContext:
     memory_projection: Any | None = None
     memory_retrieval: Any | None = None
     practice_sink: Any | None = None
+
+    def configure_retrieval(self, *, enabled: bool, outbox_config: Any) -> Any | None:
+        """Connect the SQL source and optional index, returning the owned worker."""
+        import logging
+
+        from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+        from rosclaw.memory.seekdb_client import SeekDBSQLStore
+        from rosclaw.storage.outbox import OutboxWorker
+        from rosclaw.storage.seekdb_native import SeekDBRetrievalStore
+        from rosclaw.storage.versioned_projection import (
+            ACTIVE_PROJECTION_TARGET,
+            ActiveProjection,
+            ActiveProjectionCommitter,
+            projection_retry_limit,
+        )
+
+        store = self.structured_store
+        source = store if isinstance(store, SeekDBSQLStore) else None
+        if isinstance(store, SeekDBRetrievalStore):
+            self.retrieval_store = store
+        elif source is not None and enabled:
+            try:
+                self.retrieval_store = source.open_retrieval()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("SeekDB index unavailable (%s)", type(exc).__name__)
+        native = self.retrieval_store
+        if native is None and source is None:
+            return None
+        self.memory_retrieval = build_retrieval_facade(native_store=native, source_store=source)
+        if outbox_config.enabled and self.outbox is None:
+            return None
+        if native is None and (not enabled or self.outbox is None):
+            return None
+
+        self.memory_projection = ActiveProjection(native, outbox=self.outbox, source_store=source)
+        if self.outbox is None:
+            return None
+
+        def reopen() -> Any:
+            # Called only on the queue writer. Queries keep using the SQL source
+            # and never open a connection, load an encoder or wait for recovery.
+            if source is None:
+                raise RuntimeError("Missing projection source")
+            index = source.open_retrieval()
+            if index is None:
+                raise ConnectionError("SeekDB index unavailable")
+            self.memory_retrieval.attach_index(source, index)
+            self.retrieval_store = index
+            return index
+
+        worker = OutboxWorker(
+            self.outbox,
+            ActiveProjectionCommitter(native, source_store=source, reopen=reopen if native is None else None),
+            target=ACTIVE_PROJECTION_TARGET,
+            retry_limit=projection_retry_limit,
+            name="memory-projection-worker",
+            interval_sec=outbox_config.flush_interval_sec,
+            batch_size=outbox_config.batch_size,
+        )
+        worker.start()
+        return worker
 
     def capabilities(self) -> dict[str, Any]:
         """Observability snapshot for storage status/doctor (DF-07/DF-15)."""
