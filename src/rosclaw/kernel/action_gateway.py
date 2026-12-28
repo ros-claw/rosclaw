@@ -12,7 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from rosclaw.kernel.contracts import (
     AcknowledgementStage,
@@ -27,10 +27,12 @@ from rosclaw.kernel.contracts import (
     evidence_domain_for_mode,
     utc_now,
 )
+from rosclaw.kernel.preflight_evidence import (
+    STALE_EVIDENCE,
+    PreflightEvidenceGuard,
+    PreflightWindow,
+)
 from rosclaw.kernel.resource_manager import ResourceManager
-
-if TYPE_CHECKING:
-    from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
 
 ActionExecutor = Callable[[ActionEnvelope], ActionExecutionResult]
 DispatchAdmission = Callable[[], tuple[ActionState, str, str] | None]
@@ -166,6 +168,9 @@ class ActionGateway:
     ) -> ExecutionReceipt:
         """Submit one action and return an idempotent evidence receipt."""
 
+        # Keep the action ID, signed intent and dispatch input on one private
+        # snapshot even if a caller reuses its nested arguments while waiting.
+        action = deepcopy(action)
         owner = False
         with self._lock:
             existing = self._cached_result(action)
@@ -300,6 +305,7 @@ class ActionGateway:
             StateTransition(ActionState.REQUEST_ACCEPTED, reason="request_accepted"),
         ]
         executor = self._executors.get((action.capability_id, action.execution_mode))
+        window = PreflightWindow.capture(action) if action.execution_mode is ExecutionMode.REAL else None
 
         with self._tracer.start_span(
             "kernel.submit_action",
@@ -315,7 +321,7 @@ class ActionGateway:
             robot_id=action.body_id,
             session_id=action.session_id,
         ) as span:
-            span.set_input(action.to_dict())
+            span.set_input(deepcopy(action.to_dict()))
             if (
                 action.execution_mode in {ExecutionMode.SHADOW, ExecutionMode.REAL}
                 and not action.body_snapshot_hash
@@ -504,12 +510,30 @@ class ActionGateway:
                     robot_id=action.body_id,
                     session_id=action.session_id,
                 ) as action_span:
-                    action_span.set_input(self._action_command_summary(action))
+                    action_span.set_input(deepcopy(self._action_command_summary(action)))
                     request = deepcopy(action)
                     # Commit executor ownership after all potentially blocking
                     # preflight and tracing setup. The daemon arbitrates this
                     # handoff against cancellation under its scheduler lock.
-                    rejection = admit_dispatch() if admit_dispatch is not None else None
+                    rejection: tuple[ActionState, str, str] | None = None
+                    if admit_dispatch is not None:
+                        if checked_evidence and window is not None and window.stale():
+                            rejection = (ActionState.BLOCKED, *STALE_EVIDENCE)
+                        else:
+                            rejection = admit_dispatch()
+                    # Standalone callbacks can block. For supervised dispatch the
+                    # daemon owns this last check and the atomic transfer above.
+                    if rejection is None and self._supervisor is None:
+                        if checked_evidence and window is not None and window.stale():
+                            rejection = (ActionState.BLOCKED, *STALE_EVIDENCE)
+                        elif action.deadline_at is not None and action.deadline_at <= datetime.now(
+                            UTC
+                        ):
+                            rejection = (
+                                ActionState.TIMED_OUT,
+                                "ACTION_DEADLINE_EXPIRED",
+                                "Action deadline expired before execution.",
+                            )
                     if rejection is not None:
                         state, code, message = rejection
                         receipt = self.failure_receipt(

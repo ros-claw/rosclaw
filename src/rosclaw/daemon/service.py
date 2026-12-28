@@ -80,6 +80,7 @@ from rosclaw.kernel.contracts import (
     utc_now,
     valid_goal_id,
 )
+from rosclaw.kernel.preflight_evidence import STALE_EVIDENCE, PreflightWindow
 from rosclaw.kernel.receipt import (
     parse_record_time,
     valid_publication_attempt,
@@ -150,6 +151,7 @@ class _ActionJob:
     session_lost: bool = False
     terminal_override: tuple[ActionState, str, str] | None = None
     executor_dispatch_started: bool = False
+    preflight_window: PreflightWindow | None = None
     permit_revoked: threading.Event | None = field(default=None, repr=False)
     publication_reserved: bool = False
     publication_attempt: dict[str, str] | None = None
@@ -2434,6 +2436,11 @@ class DaemonControlPlane:
                     action_ref=f"ref_{uuid.uuid4().hex}",
                     admission_id=admission_id,
                     submitted_at=now,
+                    preflight_window=(
+                        PreflightWindow.capture(action)
+                        if action.execution_mode is ExecutionMode.REAL
+                        else None
+                    ),
                     execution_expires_monotonic=expires,
                     bound_real=proposal is not None
                     and proposal.bound_review
@@ -3282,6 +3289,8 @@ class DaemonControlPlane:
                 return (ActionState.BLOCKED, *_BINDING_CHANGED)
             if blocker:
                 return (ActionState.BLOCKED, *blocker)
+            if job.preflight_window is not None and job.preflight_window.stale():
+                return (ActionState.BLOCKED, *STALE_EVIDENCE)
             if job.action.execution_mode is ExecutionMode.REAL:
                 self._physical_owners[job.action.body_id] = job
             job.executor_dispatch_started = True
@@ -3390,8 +3399,16 @@ class DaemonControlPlane:
             return 0.0
         if session.state is not SessionState.ACTIVE:
             return 0.0
+        # This is a one-shot start condition. It never shortens the execution
+        # lease of a goal that has already been granted publication.
+        window = job.preflight_window
+        evidence_deadline = window.deadline() if window is not None else float("inf")
         now = time.monotonic()
+        if evidence_deadline <= now:
+            job.publication_rejection = STALE_EVIDENCE[0]
+            return 0.0
         return min(
+            evidence_deadline,
             now + 0.75,
             job.lease_expires_monotonic,
             job.execution_expires_monotonic,

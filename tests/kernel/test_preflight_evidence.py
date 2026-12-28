@@ -250,3 +250,113 @@ def test_claims_round_trip_and_are_bound_by_exact_permit():
     malformed["claim"]["issued_at"] = True
     with pytest.raises((TypeError, ValueError)):
         ActionEnvelope.from_dict({**payload, "verification_evidence": [malformed]})
+
+
+def test_expired_after_tracing_cannot_start_a_standalone_executor(monkeypatch):
+    key = Ed25519PrivateKey.generate()
+    requirement = _requirement(key)
+    action = _action()
+    action.verification_evidence = [_signed(action, requirement, key)]
+    gateway, calls = _gateway(monkeypatch, requirement)
+    now = NOW
+    monkeypatch.setattr("rosclaw.kernel.preflight_evidence.utc_now", lambda: now)
+    summary = gateway._action_command_summary
+
+    def delayed(envelope):
+        nonlocal now
+        now = NOW + timedelta(seconds=10)
+        return summary(envelope)
+
+    monkeypatch.setattr(gateway, "_action_command_summary", delayed)
+    receipt = gateway.submit(action)
+    assert not calls
+    assert receipt.final_state is ActionState.BLOCKED
+    assert receipt.errors[0]["code"] == "PREFLIGHT_EVIDENCE_STALE"
+    assert receipt.verification_result["executor_dispatch_started"] is False
+
+
+def test_request_does_not_change_after_verifier_check(monkeypatch):
+    key = Ed25519PrivateKey.generate()
+    requirement = _requirement(key)
+    action = _action()
+    action.verification_evidence = [_signed(action, requirement, key)]
+    gateway, _ = _gateway(monkeypatch, requirement)
+    summary = gateway._action_command_summary
+    observed = []
+
+    def update_caller(envelope):
+        action.arguments["position"][0] = 0.9
+        return summary(envelope)
+
+    def record(request):
+        observed.append(request.arguments["position"][0])
+        return ActionExecutionResult(
+            ActionState.COMPLETED, EvidenceLevel.TASK_VERIFIED, dispatch_result={"accepted": True}
+        )
+
+    monkeypatch.setattr(gateway, "_action_command_summary", update_caller)
+    gateway.register_executor(CAPABILITY, ExecutionMode.REAL, record)
+    gateway.submit(action)
+    assert observed == [0.2]
+    assert action.arguments["position"][0] == 0.9
+
+
+def test_standalone_admission_cannot_extend_evidence_window(monkeypatch):
+    key = Ed25519PrivateKey.generate()
+    requirement = _requirement(key)
+    action = _action()
+    action.verification_evidence = [_signed(action, requirement, key)]
+    gateway, calls = _gateway(monkeypatch, requirement)
+    tick = 100.0
+    monkeypatch.setattr("rosclaw.kernel.preflight_evidence.monotonic", lambda: tick)
+
+    def delay():
+        nonlocal tick
+        tick += 10.0
+
+    receipt = gateway.submit(action, admit_dispatch=delay)
+    assert not calls
+    assert receipt.errors[0]["code"] == "PREFLIGHT_EVIDENCE_STALE"
+
+
+def test_claim_deadline_cannot_grow_on_small_clock_rollback(monkeypatch):
+    from rosclaw.kernel.preflight_evidence import PreflightWindow
+
+    action = _action()
+    key = Ed25519PrivateKey.generate()
+    action.verification_evidence = [_signed(action, _requirement(key), key)]
+    now = NOW
+    tick = 10.0
+    monkeypatch.setattr("rosclaw.kernel.preflight_evidence.utc_now", lambda: now)
+    monkeypatch.setattr("rosclaw.kernel.preflight_evidence.monotonic", lambda: tick)
+    window = PreflightWindow.capture(action)
+    assert window.deadline() == 20.0
+    tick = 19.75
+    now = NOW - timedelta(seconds=1)
+    assert window.deadline() == 20.0 and not window.stale()
+    tick = 20.0
+    assert window.stale()
+
+
+def test_standalone_admission_cannot_outlive_execution_deadline(monkeypatch):
+    action = _action()
+    key = Ed25519PrivateKey.generate()
+    requirement = _requirement(key)
+    action.verification_evidence = [_signed(action, requirement, key)]
+    gateway, calls = _gateway(monkeypatch, requirement)
+    now = datetime.now(UTC)
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return now
+
+    def delay():
+        nonlocal now
+        now = action.deadline_at
+
+    monkeypatch.setattr("rosclaw.kernel.action_gateway.datetime", Clock)
+    receipt = gateway.submit(action, admit_dispatch=delay)
+    assert not calls
+    assert receipt.final_state is ActionState.TIMED_OUT
+    assert receipt.errors[0]["code"] == "ACTION_DEADLINE_EXPIRED"

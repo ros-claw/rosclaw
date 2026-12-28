@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from cryptography.exceptions import InvalidSignature
@@ -14,6 +16,44 @@ from rosclaw.kernel.contracts import utc_now
 
 if TYPE_CHECKING:
     from rosclaw.kernel.contracts import ActionEnvelope
+
+
+@dataclass(frozen=True)
+class PreflightWindow:
+    """A local upper bound on starting a verified action. Never grants authority."""
+
+    issued_at: int
+    expires_at: int
+    expires_monotonic: float
+
+    @classmethod
+    def capture(cls, action: ActionEnvelope) -> PreflightWindow | None:
+        proofs = action.verification_evidence
+        if not proofs:
+            return None
+        issued = max(proof.claim.issued_at for proof in proofs)
+        expires = min(proof.claim.expires_at for proof in proofs)
+        start = monotonic()
+        now = utc_now().timestamp()
+        # Freeze the remaining lifetime once. A wall-clock correction cannot
+        # extend it, including time spent waiting for a resource or ledger.
+        return cls(issued, expires, start + (expires - now) if issued <= now else start)
+
+    def deadline(self) -> float:
+        start = monotonic()
+        now = utc_now().timestamp()
+        if start >= self.expires_monotonic or not self.issued_at <= now < self.expires_at:
+            return 0.0
+        return min(self.expires_monotonic, start + (self.expires_at - now))
+
+    def stale(self) -> bool:
+        return self.deadline() <= monotonic()
+
+
+STALE_EVIDENCE = (
+    "PREFLIGHT_EVIDENCE_STALE",
+    "Verification evidence is no longer current. No executor was dispatched.",
+)
 
 
 def verification_subject_digest(

@@ -267,6 +267,13 @@ validation and reuse the prepared action exactly. Attach the signed
 
 The daemon checks each signature, action binding, scope and expiry just before
 executor dispatch. It records checked result digests in the execution receipt.
+The earliest claim expiry limits dispatch and, for workers with a separate
+publication gate, the first command send. Both gates check wall time and the
+remaining lifetime captured at admission on a monotonic clock. A delay during
+tracing or ledger persistence consumes that lifetime. An expired claim blocks
+the pending handoff with `PREFLIGHT_EVIDENCE_STALE`. After a command has been
+sent, claim expiry does not cancel the goal or extend its execution lease.
+
 The operator permit, executor preflight and emergency stop keep their own
 contracts. The world digest describes the scenario the verifier checked, and
 the Body and calibration describe the daemon's configured startup revisions.

@@ -263,3 +263,113 @@ def test_last_check_after_publication_record(station, monkeypatch, change):
             "granted": False,
             "code": "CAPABILITY_NOT_READY" if change == "stale" else "GUARDED_BOUNDARY_UNAVAILABLE",
         }
+
+
+@pytest.mark.parametrize(
+    "phase", ["dispatch", "publication", "clock_rollback", "elapsed", "short_window", "after_send"]
+)
+def test_verified_claim_is_current_until_publication(station, monkeypatch, phase):
+    from datetime import timedelta
+    from time import monotonic
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from rosclaw.kernel.preflight_evidence import PreflightEvidenceGuard
+    from tests.kernel.test_preflight_evidence import CALIBRATION, NOW, PACK, _requirement, _signed
+
+    service, action = station.control, station.action
+    key = Ed25519PrivateKey.generate()
+    first = _requirement(key)
+    second = _requirement(key, "grasp.clearance")
+    gateway = service.runtime.action_gateway
+    gateway.require_preflight_evidence(
+        action.capability_id,
+        PreflightEvidenceGuard(
+            (first, second),
+            body_id=action.body_id,
+            body_snapshot_hash=action.body_snapshot_hash,
+            pack_manifest_digest=PACK,
+            calibration_digest=CALIBRATION,
+        ),
+    )
+    action.verification_evidence = [
+        _signed(action, first, key),
+        _signed(action, second, key, expires_at=int(NOW.timestamp()) + 1),
+    ]
+    now = NOW
+    elapsed = 0
+    monkeypatch.setattr("rosclaw.kernel.preflight_evidence.utc_now", lambda: now)
+    monkeypatch.setattr(
+        "rosclaw.kernel.preflight_evidence.monotonic", lambda: monotonic() + elapsed
+    )
+    admit = service._admit_executor_dispatch
+
+    def at_dispatch(job):
+        nonlocal now
+        if phase == "dispatch":
+            now = NOW + timedelta(seconds=1)
+        return admit(job)
+
+    monkeypatch.setattr(service, "_admit_executor_dispatch", at_dispatch)
+    append = service.ledger.append
+
+    def write(event, *args, **kwargs):
+        nonlocal now, elapsed
+        result = append(event, *args, **kwargs)
+        if event == "ACTION_PUBLISH_ADMISSION":
+            if phase == "publication":
+                now = NOW + timedelta(seconds=1)
+            elif phase == "elapsed":
+                elapsed = 2
+            elif phase == "clock_rollback":
+                now = NOW - timedelta(seconds=6)
+            elif phase == "short_window":
+                now = NOW + timedelta(milliseconds=920)
+        return result
+
+    monkeypatch.setattr(service.ledger, "append", write)
+    cap = action.capability_id
+    generation = service.get_runtime_status(OWNER)["daemon_instance_id"]
+    service._publication_capabilities.add(cap)
+    sent = []
+    grants = []
+
+    def publish(request):
+        nonlocal now
+        station.calls.append(request.action_id)
+        grants.append(
+            service._admit_publication(
+                cap,
+                request.action_id,
+                "fixture-goal",
+                generation,
+                lambda expires: sent.append(expires - monotonic()) is None,
+            )
+        )
+        if phase == "after_send":
+            now = NOW + timedelta(seconds=20)
+        result = _executor(request)
+        result.evidence_level = EvidenceLevel.PHYSICALLY_OBSERVED
+        result.observations = [{"kind": "fixture"}]
+        result.dispatch_result["ros_goal_id"] = "fixture-goal"
+        return result
+
+    gateway.register_executor(cap, ExecutionMode.REAL, publish)
+    station.decide(station.request())
+    status = _wait(service, action)
+    job = service._jobs[action.action_id]
+    if phase == "dispatch":
+        assert status["error_code"] == "PREFLIGHT_EVIDENCE_STALE", status
+        assert not job.executor_dispatch_started and not station.calls and not sent
+        assert status["receipt"]["verification_result"]["executor_dispatch_started"] is False
+    elif phase in {"publication", "clock_rollback", "elapsed"}:
+        assert grants == [False] and not sent
+        assert status["receipt"]["verification_result"]["publication_gate"] == {
+            "granted": False,
+            "code": "PREFLIGHT_EVIDENCE_STALE",
+        }
+    else:
+        assert grants == [True] and len(sent) == 1
+        assert status["final_state"] == "COMPLETED"
+        if phase == "short_window":
+            assert 0 < sent[0] <= 0.08
