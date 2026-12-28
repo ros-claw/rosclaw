@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
 import subprocess
-from typing import Annotated, Literal
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AwareDatetime,
@@ -18,6 +20,7 @@ from pydantic import (
     field_validator,
 )
 
+from . import CONTRACT_FILES
 from .states import TERMINAL_ACTION_STATES, AcknowledgementStage, ActionState, EvidenceDomain
 
 SOURCE_TYPE = "rosclaw.physical-receipt"
@@ -167,6 +170,40 @@ LocatorBatch = Annotated[list[ReceiptLocator], Field(min_length=1, max_length=MA
 REQUEST = TypeAdapter(LocatorBatch | HistorySelector)
 RESULTS = TypeAdapter(list[HistoricalReceipt | None])
 _UNAVAILABLE = "The physical receipt store is unavailable"
+
+
+def contract_digest(root: Path) -> str:
+    """Fingerprint the exact portable modules in export order."""
+    digest = hashlib.sha256()
+    for name in CONTRACT_FILES:
+        digest.update(hashlib.sha256((root / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+async def verify_reader(ctx: Any) -> None:
+    """Check the deployed reader before PowerContext activates a new plugin snapshot."""
+    python = os.environ.get("ROSCLAW_RECEIPT_PYTHON", "")
+    error = "No matching ROSClaw receipt reader is available"
+    if not os.path.isabs(python):
+        raise ReceiptStoreUnavailableError(error)
+    try:
+        wanted = contract_digest(ctx.plugin_dir / "rosclaw_receipts")
+        if wanted != contract_digest(Path(__file__).parent):
+            raise ReceiptStoreUnavailableError(error)
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [python, "-I", "-B", "-m", "rosclaw.memory.physical_receipt", "--contract-digest"],
+            env={},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ReceiptStoreUnavailableError(error) from None
+    if result.stdout != (wanted + "\n").encode():
+        raise ReceiptStoreUnavailableError(error)
 
 
 def _read_core(

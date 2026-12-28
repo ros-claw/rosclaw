@@ -486,8 +486,11 @@ rosclaw memory powercontext-ready --body "$BODY" --domain SHADOW \
   --action-id "$ACTION" --digest "$FACT_SHA256"
 ```
 
-PowerContext 1.6.2 can report a ready database and loaded plugins before
-their workers handle the first search. The usual history command can return
+On PowerContext 1.6.2, the bundled plugins check the portable receipt
+contract against the isolated Core reader before activation. If a replacement
+fails to load, verify the installed reader and both plugin digests. Even
+after activation a worker can restart or lose access to its database.
+The usual history command can return
 partial SQL evidence with exit code zero. Its exact link check reads the
 artifact, captured Source and governance directly. A verified link alone cannot
 confirm that the search worker is ready. The deployment probe also searches

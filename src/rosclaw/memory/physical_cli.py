@@ -298,7 +298,7 @@ def cmd_powercontext_plugins(args: argparse.Namespace) -> int:
                 package = target / name / "rosclaw_receipts"
                 package.mkdir(parents=True)
                 shutil.copyfile(root / name / "plugin.py", package.parent / "plugin.py")
-                for module in ("__init__.py", "physical.py", "states.py"):
+                for module in rosclaw_receipts.CONTRACT_FILES:
                     shutil.copyfile(contracts / module, package / module)
         except OSError:
             shutil.rmtree(target, ignore_errors=True)

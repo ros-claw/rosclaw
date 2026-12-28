@@ -11,6 +11,7 @@ from rosclaw_receipts.physical import (
     ReceiptLocator,
     ReceiptStoreUnavailableError,
     read_confirmed_receipts,
+    verify_reader,
 )
 
 
@@ -63,6 +64,8 @@ class ReceiptDefinition:
 plugin = SourcePlugin(
     version="1.0.0",
     scopes=(os.environ.get("ROSCLAW_PC_SCOPE") or "rosclaw-unconfigured",),
+    upgrade=verify_reader,
+    upgrade_timeout_seconds=5,
     change_timeout_seconds=10,
     definitions=(ReceiptDefinition(),),
 )

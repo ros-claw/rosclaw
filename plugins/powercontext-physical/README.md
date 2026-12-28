@@ -42,6 +42,17 @@ installed, stage both complete exported subdirectories alongside them.
 Replace both plugins and the matching Core reader together and restart
 the server. Verify both digests in `GET /v1/plugins`.
 
+Before each activation, the PowerContext upgrade hook checks the contract
+in the plugin snapshot against the imported modules and the installed
+reader. This check runs the reader in isolated mode with an empty
+environment and closed input. It does not connect to SeekDB. A missing,
+older or incompatible reader fails activation. If a replacement fails,
+check the version digests since the previous version can remain active.
+To roll back, restore the previous reader and both matching exports
+together. Recheck the known receipt as a viewer before routing prompts.
+The digest checks deployment consistency. It cannot authenticate a reader
+or take the place of a reviewed installation.
+
 1. Run PowerContext from `.pc-server` with access enforcement enabled.
    Bind its service environment to the two absolute paths above. Point the
    reader at the Core virtual environment's Python, preserving the venv

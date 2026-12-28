@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
+import rosclaw_receipts
 from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.physical_memory import EpisodeSearch, PhysicalMemoryQuery
 from rosclaw.memory.runtime_retrieval import build_retrieval_facade
@@ -19,6 +21,7 @@ from rosclaw_receipts.physical import (
     HistoricalReceipt,
     HistorySelector,
     ReceiptLocator,
+    contract_digest,
     validate_powercontext_scope,
 )
 
@@ -89,8 +92,17 @@ def _read_batch(
     return results
 
 
-def main() -> int:
-    """No commands or connection options are accepted from the Source."""
+def main(argv: list[str] | None = None) -> int:
+    """Read one batch or identify the installed contract without touching a store."""
+    args = sys.argv[1:] if argv is None else argv
+    if args == ["--contract-digest"]:
+        try:
+            print(contract_digest(Path(rosclaw_receipts.__file__).parent))
+        except OSError:
+            return 2
+        return 0
+    if args:
+        return 2
     scope = os.environ.get("ROSCLAW_MEMORY_SCOPE")
     url = os.environ.get("ROSCLAW_MEMORY_SEEKDB_URL")
     if not scope or not url:

@@ -394,3 +394,72 @@ def test_history_prompt_requires_current_direct_evidence(monkeypatch, fault):
         memory.search_artifacts(SearchRequest(scope_id="pc-a", search={"query": "无关提问？"}))
     ).hits
     reads.list.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["source", "memory"])
+@pytest.mark.parametrize(
+    "fault", ["none", "different", "stale", "extra", "timeout", "missing", "legacy"]
+)
+def test_activate_only_with_matching_isolated_reader(tmp_path, monkeypatch, role, fault):
+    import hashlib
+    import shutil
+    import subprocess
+    from types import SimpleNamespace
+
+    import rosclaw_receipts
+
+    path = tmp_path / f"rosclaw-physical-{role}"
+    path.mkdir()
+    shutil.copyfile(ROOT / path.name / "plugin.py", path / "plugin.py")
+    contracts = path / "rosclaw_receipts"
+    contracts.mkdir()
+    for name in ("__init__.py", "physical.py", "states.py"):
+        shutil.copyfile(Path(rosclaw_receipts.__file__).parent / name, contracts / name)
+    manifest, plugin = load_plugin(path)
+    assert manifest.upgrade and plugin.upgrade is not None
+    assert manifest.spec.change_timeout_seconds == (5 if role == "memory" else 10)
+    expected = hashlib.sha256()
+    for name in ("__init__.py", "physical.py", "states.py"):
+        expected.update(hashlib.sha256((contracts / name).read_bytes()).digest())
+    calls = []
+
+    def run(cmd, **options):
+        calls.append(cmd)
+        assert cmd == [
+            "/core/bin/python",
+            "-I",
+            "-B",
+            "-m",
+            "rosclaw.memory.physical_receipt",
+            "--contract-digest",
+        ]
+        assert options["env"] == {}
+        assert options["stdin"] == options["stderr"] == subprocess.DEVNULL
+        assert options["check"] and 0 < options["timeout"] <= 4
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 4, stderr=b"private")
+        if fault == "legacy":
+            raise subprocess.CalledProcessError(2, cmd, stderr=b"private")
+        if fault == "stale":
+            return SimpleNamespace(stdout=b"a" * 64 + b"\n")
+        return SimpleNamespace(
+            stdout=expected.hexdigest().encode() + (b"\nextra" if fault == "extra" else b"\n")
+        )
+
+    if fault == "different":
+        with (contracts / "states.py").open("ab") as f:
+            f.write(b"\n# incompatible deployment\n")
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "private")
+    monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", "private")
+    monkeypatch.setenv(
+        "ROSCLAW_RECEIPT_PYTHON", "relative" if fault == "missing" else "/core/bin/python"
+    )
+    ctx = SimpleNamespace(plugin_dir=path)
+    if fault == "none":
+        assert asyncio.run(plugin.upgrade(ctx)) is None
+    else:
+        with pytest.raises(RuntimeError, match="reader") as exc:
+            asyncio.run(plugin.upgrade(ctx))
+        assert "private" not in str(exc.value)
+    assert len(calls) == int(fault not in ("missing", "different"))

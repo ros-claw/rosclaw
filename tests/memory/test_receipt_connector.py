@@ -160,3 +160,23 @@ def test_latest_receipt_cannot_cross_the_requested_collection(monkeypatch, fault
     else:
         with pytest.raises(ReceiptStoreUnavailableError):
             read_latest_receipt("lab", "private-url", selector)
+
+
+def test_reader_contract_probe_never_opens_a_store_or_reads_input(monkeypatch, capsys):
+    from pathlib import Path
+
+    import rosclaw_receipts
+    from rosclaw.memory import physical_receipt
+    from rosclaw_receipts.physical import contract_digest
+
+    monkeypatch.setattr(
+        physical_receipt, "SeekDBSQLStore", lambda *_a, **_kw: pytest.fail("database opened")
+    )
+    monkeypatch.delenv("ROSCLAW_MEMORY_SCOPE", raising=False)
+    monkeypatch.delenv("ROSCLAW_MEMORY_SEEKDB_URL", raising=False)
+    assert physical_receipt.main(["--contract-digest"]) == 0
+    digest = contract_digest(Path(rosclaw_receipts.__file__).parent)
+    assert capsys.readouterr().out == digest + "\n"
+    assert physical_receipt.main(["--contract-digest", "anything"]) == 2
+    assert physical_receipt.main(["--other"]) == 2
+    assert capsys.readouterr().out == ""

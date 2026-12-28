@@ -36,6 +36,7 @@ from rosclaw_receipts.physical import (
     ReceiptStoreUnavailableError,
     read_confirmed_receipts,
     read_latest_receipt,
+    verify_reader,
 )
 from rosclaw_receipts.states import EvidenceDomain
 
@@ -288,6 +289,8 @@ plugin = ArtifactPlugin(
     on_sources=True,
     timeout_seconds=60,
     transaction_timeout_seconds=10,
+    upgrade=verify_reader,
+    upgrade_timeout_seconds=5,
     change_timeout_seconds=5,
     setup=setup,
 )
