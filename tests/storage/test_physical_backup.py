@@ -882,7 +882,9 @@ def test_seekdb_restore_lock_dies_with_transaction(
     import signal
     import subprocess
     import sys
+    import time
 
+    from rosclaw.memory.seekdb_client import RestoreBusyError
     from rosclaw.storage.physical_backup import backup_physical_facts, restore_physical_facts
 
     destination, source_dsn, dsn = target_db
@@ -949,7 +951,7 @@ restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha
             assert destination.count("artifacts") == int(combined and phase != "before_commit")
             if phase == "before_commit":
                 assert not any(visible.values())
-                with pytest.raises(ValueError, match="destination database lock"):
+                with pytest.raises(RestoreBusyError, match="destination database lock"):
                     restore_physical_facts(destination, bundle, target, manifest_sha256=digest)
             else:
                 assert visible == original.rows
@@ -957,6 +959,24 @@ restore_physical_facts(store, Path(sys.argv[2]), Path(sys.argv[3]), manifest_sha
             process.kill()
             process.wait(timeout=10)
         assert process.returncode == -signal.SIGKILL
+    # Process exit and server-side rollback are independent. Probe only the
+    # transactional guard after SIGKILL. Never retry the restore or its assertions.
+    started = time.monotonic_ns()
+    conflicts = 0
+    while True:
+        try:
+            with destination._physical_restore_connection() as (connection, _):
+                connection.rollback()
+            break
+        except RestoreBusyError:
+            conflicts += 1
+            if time.monotonic_ns() - started >= 30_000_000_000:
+                pytest.fail("SeekDB did not release the restore guard after SIGKILL")
+            time.sleep(0.025)
+    elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
+    assert elapsed_ms <= 30_000
+    record_property("guard_released_ms", elapsed_ms)
+    record_property("guard_conflicts_after_kill", conflicts)
     if phase == "before_commit":
         recording = next(target.rglob("*.mcap"))
         verified = recording.read_bytes()

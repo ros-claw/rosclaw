@@ -21,6 +21,7 @@ from rosclaw.memory.seekdb_client import (
     V4_DOMAIN_ADDITIONS,
     V5_DOMAIN_ADDITIONS,
     InMemoryStructuredStore,
+    RestoreBusyError,
     SeekDBSQLStore,
 )
 from rosclaw.storage.legacy_archive import LegacyArchive
@@ -467,6 +468,6 @@ def _legacy_command(args: argparse.Namespace) -> int:
         }, sort_keys=True))
         return 0
     except (sqlite3.Error, MySQLError, OSError, RuntimeError, TypeError, OverflowError, ValueError) as exc:
-        detail = str(exc) if type(exc) is ValueError else storage_error(exc)
+        detail = str(exc) if type(exc) in (ValueError, RestoreBusyError) else storage_error(exc)
         print(f"{args.db_command} failed: {detail}", file=sys.stderr)
         return 1

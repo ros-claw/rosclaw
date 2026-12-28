@@ -1325,6 +1325,13 @@ class SeekDBAddress:
         return cls(host, port or 2881, user, password, parsed.path.lstrip("/"))
 
 
+class RestoreBusyError(ValueError):
+    """The destination transaction is still active. No restore has started."""
+
+    def __init__(self) -> None:
+        super().__init__("RESTORE_BUSY: another physical restore holds the destination database lock")
+
+
 class SeekDBSQLStore(StructuredStore):
     """Experimental MySQL-compatible backend (SeekDB/OceanBase SQL port).
 
@@ -2165,7 +2172,7 @@ class SeekDBSQLStore(StructuredStore):
                 cursor.execute("SELECT id FROM physical_restore_guard WHERE id = 1 FOR UPDATE NOWAIT")
             except MySQLError as exc:
                 if exc.args and exc.args[0] in (1205, 3572):
-                    raise ValueError("another physical restore holds the destination database lock") from exc
+                    raise RestoreBusyError() from exc
                 raise
             if cursor.fetchone() != {"id": 1}:
                 raise ValueError("destination is missing the physical restore guard")

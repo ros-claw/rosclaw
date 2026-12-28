@@ -93,6 +93,9 @@ def _check_restore(case: ET.Element, phase: str) -> None:
         len(props) == len(data)
         and data.get("phase") == phase
         and data.get("exit_signal") == "9"
+        and re.fullmatch(r"[0-9]{1,5}", data.get("guard_released_ms", ""))
+        and int(data["guard_released_ms"]) <= 30_000
+        and re.fullmatch(r"[0-9]{1,5}", data.get("guard_conflicts_after_kill", ""))
         and data.get("visible_at_cut") == ("0" if phase == "before_commit" else "2")
         and data.get("rows") == data.get("assets") == "2"
         and data.get("source_sha256") == data.get("sql_sha256")

@@ -166,6 +166,8 @@ def _passing_engine_report():
             for key, value in {
                 "phase": phase,
                 "exit_signal": "9",
+                "guard_released_ms": "4",
+                "guard_conflicts_after_kill": "0",
                 "visible_at_cut": "0" if phase == "before_commit" else "2",
                 "rows": "2",
                 "assets": "2",
@@ -300,6 +302,11 @@ def test_seekdb_gate_rejects_incomplete_recovery_evidence(tmp_path, feed, metric
     [
         ("phase", "before_commit"),
         ("exit_signal", "0"),
+        ("guard_released_ms", "inf"),
+        ("guard_released_ms", "30001"),
+        ("guard_released_ms", "-1"),
+        ("guard_released_ms", ""),
+        ("guard_conflicts_after_kill", "1.5"),
         ("visible_at_cut", "0"),
         ("rows", "1"),
         ("assets", "1"),

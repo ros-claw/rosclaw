@@ -729,8 +729,11 @@ rosclaw db physical-restore --bundle ./backup/facts --data-root ./recovered \
 ```
 
 If the process exits after publishing files or the commit response is lost,
-repeat the same restore with the same digest and paths. The transaction
-serializes restores. It compares a fresh canonical digest of the SQL rows
+repeat the same restore with the same digest and paths. A `RESTORE_BUSY`
+error means the server still holds the destination lock, possibly while it
+rolls back the interrupted transaction. Check that other writers are offline
+and allow the transaction to finish before retrying. The command never
+overrides the lock or automatically retries a write. It compares a fresh canonical digest of the SQL rows
 with the trusted snapshot before publishing the files. Before committing,
 both the first restore and every retry verify the published asset bytes
 and inventory. The restoring account must own the tree, with directories
