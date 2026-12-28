@@ -622,3 +622,48 @@ def test_incomplete_isolation_report_is_never_accepted(name):
     report = {"child-pid": 99999999, "mnt-namespace": 17, "pid-namespace": 18, "net-namespace": 19}
     report[f"{name}-namespace"] = os.stat(f"/proc/self/ns/{name}").st_ino
     assert not validation._namespace_stopped(BytesIO(json.dumps(report).encode()))
+
+
+@requires_isolation
+def test_standard_library_mounts_are_bounded_and_mask_package_trees(tmp_path, monkeypatch):
+    # Use real package directories in the fixture even when the host's
+    # interpreter was installed without global third-party packages.
+    fake = tmp_path / "lib" / "python"
+    fake.mkdir(parents=True)
+    for n in range(250):
+        (fake / f"module_{n}.py").touch()
+    private = ["site-packages", "dist-packages"]
+    for name in private:
+        (fake / name).mkdir()
+        (fake / name / "ambient.py").write_text("enabled = True")
+    monkeypatch.setattr(validation.sysconfig, "get_path", lambda name: str(fake))
+    argv = validation._stdlib_namespace_argv(shutil.which("bwrap", path=os.defpath), [])
+    assert argv.count("--ro-bind") < 20
+    for name in private:
+        target = str(fake / name)
+        i = argv.index(target)
+        assert argv[i-1:i+3] == ["--tmpfs", target, "--remount-ro", target]
+
+
+@requires_isolation
+def test_system_interpreter_packages_are_not_visible():
+    script = (
+        "import sysconfig, pathlib, json\n"
+        "p = pathlib.Path(sysconfig.get_path('stdlib'))\n"
+        "print(json.dumps([list(map(str, (p/k).iterdir())) if (p/k).is_dir() else [] "
+        "for k in ('site-packages','dist-packages')]))\n"
+    )
+    result = validation._run_namespaced_worker([], ["-c", script], b"", b"", 3, None)
+    assert isinstance(result, bytes)
+    assert json.loads(result) == [[], []]
+
+
+@requires_isolation
+def test_interpreter_package_alias_cannot_hide_mount_target(tmp_path, monkeypatch):
+    fake = tmp_path / "lib"
+    fake.mkdir()
+    (fake / "site-packages").symlink_to(tmp_path, target_is_directory=True)
+    monkeypatch.setattr(validation.sysconfig, "get_path", lambda name: str(fake))
+    result = validation._run_namespaced_worker([], ["-c", "print('ran')"], b"", b"", 2, None)
+    assert isinstance(result, validation.CheckResult)
+    assert result.reason == "VALIDATION_WORKER_ISOLATION_UNAVAILABLE"

@@ -523,12 +523,16 @@ def _stdlib_namespace_argv(bwrap: str, mounts: list[tuple[Path, str]]) -> list[s
     native_libraries = {Path("/lib64"), Path("/usr/lib64")}
     if multiarch:
         native_libraries.add(Path("/lib") / multiarch)
-    # No installed application packages, Python startup hooks, inherited
-    # descriptors or current directory. Bind only the stdlib's own entries.
-    libraries = {
-        path for path in stdlib.iterdir()
-        if not path.is_symlink() and path.name not in {"site-packages", "dist-packages"}
-    }
+    # One read-only tree avoids hundreds of bind mounts on every short job.
+    # Cover the interpreter's global package roots before exec, even with -S.
+    libraries = {stdlib}
+    hidden = []
+    for name in ("site-packages", "dist-packages"):
+        directory = stdlib / name
+        if directory.is_symlink():
+            raise OSError("Unexpected symlink at the interpreter package boundary")
+        if directory.is_dir():
+            hidden.append(str(directory))
     python_lib = sysconfig.get_config_var("LDLIBRARY")
     if python_lib and ".so" in python_lib:
         candidate = Path(sysconfig.get_config_var("LIBDIR")) / python_lib
@@ -547,6 +551,8 @@ def _stdlib_namespace_argv(bwrap: str, mounts: list[tuple[Path, str]]) -> list[s
         if not path.exists():
             continue
         command.extend(["--ro-bind", str(path.resolve()), str(path)])
+    for target in hidden:
+        command.extend(["--tmpfs", target, "--remount-ro", target])
     for source, destination in mounts:
         command.extend(["--ro-bind", str(source), destination])
     command.extend(["--", str(interpreter), "-I", "-S", "-B"])
