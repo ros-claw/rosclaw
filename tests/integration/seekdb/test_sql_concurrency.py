@@ -1293,8 +1293,11 @@ def test_practice_sql_replay_verifies_the_stored_asset_and_counters(store):
 
 
 def test_receipt_sql_rejects_resealed_identity_before_insert(store):
+    import hashlib
+    import json
+
+    from rosclaw.contracts.common import fact_digest
     from rosclaw.daemon.receipt_feed import receipt_fact
-    from rosclaw.storage.outbox import _canonical_sha256
 
     receipt = {"action_id": "job", "body_id": "body", "evidence_domain": "SHADOW"}
     row = receipt_fact("lab", "a" * 64, 3, "2026-12-01T00:00:00Z", receipt)
@@ -1305,7 +1308,13 @@ def test_receipt_sql_rejects_resealed_identity_before_insert(store):
         {"receipt": {**receipt, "invalid": float("nan")}},
     ):
         bad = {k: v for k, v in {**row, **patch}.items() if k != "content_hash"}
-        bad["content_hash"] = _canonical_sha256(bad)
+        # Reproduce an older producer's permissive serialization. Current
+        # fact_digest refuses non-finite numbers before either SQL entry point.
+        encoded = json.dumps(bad, sort_keys=True, separators=(",", ":"), allow_nan=True)
+        bad["content_hash"] = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        if "invalid" in bad["receipt"]:
+            with pytest.raises(ValueError):
+                fact_digest({k: v for k, v in bad.items() if k != "content_hash"})
         with pytest.raises(ValueError):
             store.write_receipt_fact(bad)
         with pytest.raises(ValueError):
