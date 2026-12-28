@@ -51,3 +51,46 @@ as the sample unit. Savings are shown only for two fully successful cohorts.
 The hashes check consistency only. Independent identities, raw trace replay,
 comparable source access, time windows and release qualification require separate
 verification. The evaluator always sets release_authorized to false.
+
+## Observing when the on-demand policy took effect
+
+For a new H6 versus H5 timing study, freeze `require_timelines: true` in
+the plan before allocating tasks. Include a `timeline` on every attempt
+in these two arms only. The independent scorer binds it in the existing
+outcome receipt. A legacy plan without this field remains readable and
+yields `untraced` for single-attempt pairs. Do not impute steps from scores.
+
+Record the following observations in order, from the same event stream as
+the attempt trace. Freeze the normalization rules in the judge revision.
+Remove incidental IDs and wall-clock times. Retain the exact task inputs,
+evidence versions, parameters, tool results, remaining limits and failures
+that can change the next decision.
+
+1. Number each `step` from 1 and record the pre-decision `state_digest`.
+2. Record `advice_digest` for the recommendation visible to the actor, or
+   null if no recommendation arrived.
+3. Record `action_digest` for the actual operation or terminal answer.
+   List the ordered component `calls` in that operation, with repetitions.
+   Their concatenation must match the attempt. Only the last interrupted
+   step can have no action. An attempt that never began can have no steps.
+4. In H6 mark `on_demand_before` as `advice` or `action` exactly when the
+   policy ran before that event. Otherwise record null. A configured flag,
+   a planned call and a later successful result do not establish that it ran.
+   H5 always records null.
+
+The group report keeps unconditional success, safety, token and latency
+comparisons. Its separate `on_demand_timing` diagnostic lists each task
+and the first observed differences. A different state at the intervention
+step already counts as an earlier difference. A different suggestion at
+that step also counts if the policy ran only before the action. Earlier
+differences, unmatched steps, untraced pairs, retries, missing arms and
+runs without an intervention are reported separately. A missing arm has
+no score difference and contributes no tie.
+
+For matching histories, `matched_advice` stratifies the first application
+by identical, changed, introduced, withheld or absent recommendations.
+It counts changed and missing outputs separately. Cost deltas cover the
+whole pair, H6 minus H5. Component invocations measure SDK, knowledge and
+memory traffic. They cannot establish the number of model requests.
+These are descriptive subgroups. A matching prefix alone cannot establish
+causality, and favorable subsets cannot qualify a release.

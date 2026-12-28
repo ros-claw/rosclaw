@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from rosclaw.contracts.common import fact_digest
 from rosclaw.how.rule_efficacy import wilson_interval
 from rosclaw.simforge.evaluation import paired_bootstrap_ci
+from rosclaw.utils.files import parse_json_object
 
 ARMS = {
     "H0": (),
@@ -71,6 +72,18 @@ class Plan(Record):
     cost_limit: Positive
     combo_id: dict[Name, Digest]
     seed: int
+    require_timelines: bool = False
+
+
+class DecisionStep(Record):
+    """Scorer observation in order: state, advice, action (including tool calls)."""
+
+    step: Positive
+    state_digest: Digest
+    advice_digest: Digest | None
+    action_digest: Digest | None
+    calls: list[Component]
+    on_demand_before: Literal["advice", "action"] | None
 
 
 class Attempt(Record):
@@ -87,6 +100,7 @@ class Attempt(Record):
     latency_ms: Count
     index_ms: Count
     tool_bytes: Count
+    timeline: list[DecisionStep] | None = None
 
     @property
     def tokens(self) -> int:
@@ -136,6 +150,25 @@ class Outcome(Task):
             raise ValueError("trial differs from frozen allocation")
         if any(row.attempt != i for i, row in enumerate(self.attempts, 1)):
             raise ValueError("non-contiguous attempt history")
+        for attempt in self.attempts:
+            steps = attempt.timeline
+            if (steps is not None) != (plan.require_timelines and self.arm in {"H5", "H6"}):
+                raise ValueError("timeline differs from frozen allocation")
+            if steps is None:
+                continue
+            if [call for step in steps for call in step.calls] != attempt.actual_calls:
+                raise ValueError("timeline contradicts ordered calls")
+            for i, step in enumerate(steps, 1):
+                if step.step != i or (step.on_demand_before and self.arm != "H6"):
+                    raise ValueError("invalid timeline order or intervention")
+                if step.action_digest is None and (step.calls or i != len(steps)):
+                    raise ValueError("incomplete action inside timeline")
+            if (
+                attempt is self.attempts[-1]
+                and self.output_digest is not None
+                and (not steps or steps[-1].action_digest is None)
+            ):
+                raise ValueError("output requires a final action in timeline")
         calls = {c for row in self.attempts for c in row.actual_calls}
         calls.discard("sdk")
         if not calls.issubset(self.component_flags) or any(
@@ -228,6 +261,104 @@ def _arm(tasks: list[str], cells: dict[str, Outcome]) -> dict[str, Any]:
     }
 
 
+def _timing(candidate: Outcome | None, baseline: Outcome | None) -> dict[str, Any]:
+    """Compare the observable prefix only. Never credit the policy with a win."""
+    if candidate is None or baseline is None:
+        return {"status": "missing", "delta": None}
+    delta = candidate.score - baseline.score
+    if len(candidate.attempts) != 1 or len(baseline.attempts) != 1:
+        return {"status": "retried", "delta": delta}
+    new, old = candidate.attempts[0].timeline, baseline.attempts[0].timeline
+    if new is None or old is None:
+        return {"status": "untraced", "delta": delta}
+    applied = next((step for step in new if step.on_demand_before), None)
+    first_state = first_advice = first_action = None
+    for a, b in zip(new, old, strict=False):
+        if a.state_digest != b.state_digest and first_state is None:
+            first_state = a.step
+        if a.advice_digest != b.advice_digest and first_advice is None:
+            first_advice = a.step
+        if (a.action_digest, a.calls) != (b.action_digest, b.calls) and first_action is None:
+            first_action = a.step
+    unpaired = min(len(old), len(new)) + 1 if len(old) != len(new) else None
+    if applied is None:
+        status = "not_applied"
+    elif (
+        (first_state is not None and first_state <= applied.step)
+        or (first_advice is not None and first_advice < applied.step)
+        or (first_advice == applied.step and applied.on_demand_before == "action")
+        or (first_action is not None and first_action < applied.step)
+    ):
+        status = "earlier_difference"
+    elif unpaired is not None and unpaired <= applied.step:
+        status = "unmatched_step"
+    else:
+        status = "matched_prefix"
+    advice = None
+    if applied is not None and status == "matched_prefix":
+        prior = old[applied.step - 1].advice_digest
+        current = applied.advice_digest
+        if prior is None:
+            advice = "neither" if current is None else "introduced"
+        elif current is None:
+            advice = "withheld"
+        else:
+            advice = "same" if prior == current else "changed"
+    return {
+        "status": status,
+        "delta": delta,
+        "advice_at_application": advice,
+        "output_changed": (
+            candidate.output_digest != baseline.output_digest
+            if candidate.output_digest and baseline.output_digest
+            else None
+        ),
+        "applied_step": applied.step if applied else None,
+        "applied_before": applied.on_demand_before if applied else None,
+        "first_state": first_state,
+        "first_advice": first_advice,
+        "first_action": first_action,
+        "first_unpaired": unpaired,
+    }
+
+
+def _timings(tasks: list[str], cells: dict[str, dict[str, Outcome]]) -> dict[str, Any]:
+    by_task = {k: _timing(cells["H6"].get(k), cells["H5"].get(k)) for k in tasks}
+    counts: dict[str, dict[str, int]] = {}
+    matched: dict[str, dict[str, int]] = {}
+    for key, row in by_task.items():
+        initial = {"n": 0, "wins": 0, "losses": 0, "ties": 0}
+        bucket = counts.setdefault(row["status"], initial.copy())
+        bucket["n"] += 1
+        if row["delta"] is None:
+            continue
+        outcome = {-1: "losses", 0: "ties", 1: "wins"}[row["delta"]]
+        bucket[outcome] += 1
+        if row["status"] != "matched_prefix":
+            continue
+        current = cells["H6"][key].attempts[0]
+        prior = cells["H5"][key].attempts[0]
+        item = matched.setdefault(
+            row["advice_at_application"],
+            initial
+            | {
+                "outputs_changed": 0,
+                "outputs_unpaired": 0,
+                "token_delta": 0,
+                "latency_delta_ms": 0,
+                "component_call_delta": 0,
+            },
+        )
+        item["n"] += 1
+        item[outcome] += 1
+        item["outputs_changed"] += row["output_changed"] is True
+        item["outputs_unpaired"] += row["output_changed"] is None
+        item["token_delta"] += current.tokens - prior.tokens
+        item["latency_delta_ms"] += current.latency_ms - prior.latency_ms
+        item["component_call_delta"] += len(current.actual_calls) - len(prior.actual_calls)
+    return {"by_task": by_task, "counts": counts, "matched_advice": matched}
+
+
 def _group(tasks: list[str], cells: dict[str, dict[str, Outcome]], seed: int) -> dict[str, Any]:
     stats = {arm: _arm(tasks, rows) for arm, rows in cells.items()}
     scores = {a: {k: cells[a][k].score for k in tasks} for a in ARMS if not stats[a]["missing"]}
@@ -255,7 +386,12 @@ def _group(tasks: list[str], cells: dict[str, dict[str, Outcome]], seed: int) ->
             },
             seed,
         )
-    return {"arms": stats, "comparisons": comparisons, "interaction": interaction}
+    return {
+        "arms": stats,
+        "comparisons": comparisons,
+        "interaction": interaction,
+        "on_demand_timing": _timings(tasks, cells),
+    }
 
 
 def analyze(plan: dict[str, Any], records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -314,13 +450,6 @@ class Receipt(Record):
     outcome_digest: Digest
 
 
-def _unique(entries: list[tuple[str, Any]]) -> dict[str, Any]:
-    d = dict(entries)
-    if len(d) != len(entries):
-        raise ValueError("duplicate JSON key")
-    return d
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
@@ -330,14 +459,14 @@ def main() -> None:
     args = parser.parse_args()
     raw = args.plan.read_bytes()
     data = args.records.read_bytes()
-    plan = json.loads(raw, object_pairs_hook=_unique)
+    plan = parse_json_object(raw)
     if fact_digest(plan) != args.plan_digest:
         raise ValueError("registration digest mismatch")
-    records = [json.loads(line, object_pairs_hook=_unique) for line in data.splitlines()]
+    records = [parse_json_object(line) for line in data.splitlines()]
     receipt_bytes = args.receipts.read_bytes()
     expected: dict[str, str] = {}
     for line in receipt_bytes.splitlines():
-        receipt = Receipt.model_validate(json.loads(line, object_pairs_hook=_unique))
+        receipt = Receipt.model_validate(parse_json_object(line))
         if receipt.independent_run_id in expected:
             raise ValueError("duplicate scorer receipt")
         expected[receipt.independent_run_id] = receipt.outcome_digest
