@@ -1629,6 +1629,45 @@ def test_domain_13_requires_all_historical_tables_and_version_checksums(
             "(id, knowledge_unit_id, reference_pack_id, receipt_id, verdict) "
             "VALUES ('legacy-id','Camera','pack-1','receipt-1','useful')"
         )
+    # Reproduce the published 1.3 layout, independently of today's column list.
+    with pytest.raises(ValueError, match="unexpected domain schema for regime_history"):
+        StoreMigrator(store).dump(tmp_path / "partial-regime", legacy_sql=True)
+    with store._row_write() as conn, conn.cursor() as cursor:
+        fields = (
+            "action_frequency_hz",
+            "ambient_temperature_c",
+            "calibration_hash",
+            "communication_error_rate",
+            "consecutive_failures",
+            "control_phase",
+            "control_profile_hash",
+            "cumulative_action_count",
+            "failure_type",
+            "firmware_version",
+            "gesture_interval_sec",
+            "gesture_name",
+            "hardware_revision",
+            "joint_name",
+            "position_error_mean",
+            "position_error_p95",
+            "project_id",
+            "recent_failure_rate",
+            "recent_invalid_rate",
+            "regime_id",
+            "rounds_completed",
+            "sensor_health",
+            "session_elapsed_sec",
+            "site_id",
+            "skill_id",
+            "tenant_id",
+            "time_to_reach_mean_ms",
+            "time_to_reach_p95_ms",
+        )
+        cursor.execute("ALTER TABLE regime_history " + ", ".join(f"DROP COLUMN {c}" for c in fields))
+        cursor.execute(
+            "INSERT INTO regime_history (id, row_kind, robot_id, temperature_c, evidence_refs) "
+            "VALUES ('r1','snapshot','robot1',31.25,'[\"receipt-1\"]')"
+        )
     manifest = StoreMigrator(store).dump(tmp_path / "legacy", legacy_sql=True)
     assert len(manifest["tables"]) == 37
     assert manifest["kind"] == "sql-1.3"
@@ -1643,6 +1682,10 @@ def test_domain_13_requires_all_historical_tables_and_version_checksums(
     assert row["reference_pack_id"] == "pack-1" and row["receipt_id"] == "receipt-1"
     assert row["evidence_sha256"] is None
     assert not KnowledgeUsageLedger(migration_target).aggregate(strict=True)
+    history, = migration_target.query("regime_history", {"id": "r1"})
+    assert history["temperature_c"] == 31.25 and history["robot_id"] == "robot1"
+    assert history["evidence_refs"] == ["receipt-1"]
+    assert all(history[k] is None for k in (*fields, "policy_id"))
     with store._connection as conn, conn.cursor() as cursor:
         cursor.execute("UPDATE schema_migrations SET checksum = 'unverified' WHERE version = '037'")
         conn.commit()

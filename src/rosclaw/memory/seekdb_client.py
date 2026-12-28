@@ -774,6 +774,14 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
 }
 
 
+# v1.3.0's live SQL layout predates the v2 domain dump format. In particular
+# its regime rows have no deployment scope, policy or derived features.
+_SQL_13_REGIME_COLUMNS = frozenset({
+    "id", "row_kind", "robot_id", "body_id", "task_id", "regime_label",
+    "confidence", "temperature_c", "temperature_slope_c_per_min",
+    "from_label", "to_label", "changed_features", "bocd_shadow",
+    "missing_features", "evidence_refs", "timestamp",
+})
 V4_DOMAIN_ADDITIONS = {
     "selective_intervention_ledger": {"evidence_domain", "source_ref", "decision_hash", "conflict"},
     "regime_history": {"policy_id"},
@@ -2060,7 +2068,10 @@ class SeekDBSQLStore(StructuredStore):
         columns = set(DOMAIN_COLUMNS[table])
         missing: set[str] = set()
         if legacy_sql:
-            missing = V4_DOMAIN_ADDITIONS.get(table, set()) | V5_DOMAIN_ADDITIONS.get(table, set())
+            if table == "regime_history":
+                missing = columns - _SQL_13_REGIME_COLUMNS
+            else:
+                missing = V4_DOMAIN_ADDITIONS.get(table, set()) | V5_DOMAIN_ADDITIONS.get(table, set())
         with connection.cursor(SSDictCursor) as cursor:
             cursor.execute(f"SELECT * FROM {cls._quoted(table)} ORDER BY BINARY id")
             if {d[0] for d in cursor.description} != columns - missing:
