@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
 from rosclaw.core.event_bus import EventBus
@@ -82,8 +84,9 @@ def test_gateway_returns_idempotent_receipt_for_duplicate_action_id() -> None:
         execute,
     )
 
-    first = gateway.submit(_action())
-    second = gateway.submit(_action())
+    action = _action()
+    first = gateway.submit(action)
+    second = gateway.submit(ActionEnvelope.from_dict(action.to_dict()))
 
     assert first.to_dict() == second.to_dict()
     assert calls == ["action-1"]
@@ -511,3 +514,163 @@ def test_blocked_before_dispatch_has_no_robot_state_span() -> None:
     assert robot_action.output["driver_ack"] is None
     assert robot_action.status == "BLOCKED"
     assert "kernel.robot_state" not in spans
+
+
+@pytest.mark.parametrize("change", ["speed", "mode", "approval", "deadline", "session", "actor"])
+@pytest.mark.parametrize("reject", [False, True])
+def test_receipt_cache_is_bound_to_the_original_envelope(change, reject):
+    gateway = ActionGateway()
+    calls = []
+
+    def execute(request):
+        calls.append(request.action_id)
+        return _completed_real_result(request)
+
+    action = _real_action()
+    gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    replay = ActionEnvelope.from_dict(action.to_dict())
+    if reject:
+        first = gateway.reject(action, code="DENIED", message="Denied")
+    else:
+        first = gateway.submit(action)
+        assert first.final_state is ActionState.COMPLETED
+
+    if change == "speed":
+        action.arguments["speed"] = 500.0
+    elif change == "mode":
+        action.execution_mode = ExecutionMode.SHADOW
+    elif change == "approval":
+        action.authorization.approval_id = "other"
+    elif change == "deadline":
+        action.deadline_at += timedelta(seconds=1)
+    elif change == "session":
+        action.session_id = "other"
+    else:
+        action.actor_id = "other"
+    for result in [
+        gateway.submit(action),
+        gateway.reject(action, code="OTHER", message="Other"),
+    ]:
+        assert result.final_state is ActionState.BLOCKED
+        assert result.errors[0]["code"] == "ACTION_ID_CONFLICT"
+    assert gateway.get_receipt(action.action_id) == first == gateway.submit(replay)
+    assert calls == ([] if reject else [action.action_id])
+
+
+def test_simulation_deadline_is_also_part_of_request_identity():
+    action = _action()
+    gateway = ActionGateway()
+    original = gateway.submit(action)
+    action.deadline_at += timedelta(seconds=1)
+    assert gateway.submit(action).errors[0]["code"] == "ACTION_ID_CONFLICT"
+    assert gateway.get_receipt(action.action_id) == original
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), {1: True}, {"not_json": {1, 2}}])
+def test_invalid_request_neither_dispatches_nor_claims_an_action_id(invalid):
+    action = _real_action()
+    gateway = ActionGateway()
+    calls = []
+
+    def execute(request):
+        calls.append(request.action_id)
+        return _completed_real_result(request)
+
+    gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    action.arguments["extension"] = invalid
+    result = gateway.submit(action)
+    assert not calls
+    assert result.final_state is ActionState.BLOCKED
+    assert result.errors[0]["code"] == "INVALID_ACTION"
+    assert gateway.get_receipt(action.action_id) is None
+    del action.arguments["extension"]
+    assert gateway.submit(action).final_state is ActionState.COMPLETED
+    assert calls == [action.action_id]
+
+
+def test_executor_cannot_relabel_a_numeric_parameter_as_a_boolean():
+    action = _real_action()
+    action.arguments["speed"] = 1
+    gateway = ActionGateway()
+
+    def execute(request):
+        request.arguments["speed"] = True
+        return _completed_real_result(request)
+
+    gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    assert gateway.submit(action).final_state is ActionState.FAILED
+    assert action.arguments["speed"] is not True
+
+
+def test_cancellation_targets_the_admitted_executor_even_if_registry_changes():
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered = threading.Event()
+    resume = threading.Event()
+    calls = []
+
+    class Executor:
+        def __init__(self, name):
+            self.name = name
+
+        def __call__(self, request):
+            entered.set()
+            assert resume.wait(3)
+            return _completed_real_result(request)
+
+        def request_cancel(self, action_id):
+            calls.append((self.name, action_id))
+            return True
+
+    action = _real_action()
+    gateway = ActionGateway()
+    gateway.register_executor(action.capability_id, action.execution_mode, Executor("original"))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        running = pool.submit(gateway.submit, action)
+        try:
+            assert entered.wait(2)
+            gateway.register_executor(action.capability_id, action.execution_mode, Executor("new"))
+            assert gateway.request_executor_cancel(action)
+            assert calls == [("original", action.action_id)]
+            wrong = action.detached()
+            wrong.arguments["speed"] = 500.0
+            assert not gateway.request_executor_cancel(wrong)
+            assert calls == [("original", action.action_id)]
+            conflict = gateway.submit(wrong)
+            assert conflict.errors[0]["code"] == "ACTION_ID_CONFLICT"
+            assert not running.done()
+        finally:
+            resume.set()
+        assert running.result().final_state is ActionState.COMPLETED
+    assert not gateway.request_executor_cancel(action)
+
+
+def test_foreign_pending_receipt_does_not_reserve_standalone_action():
+    from rosclaw.kernel.action_gateway import PendingReceipt
+
+    action = _real_action()
+    gateway = ActionGateway()
+    gateway.register_executor(action.capability_id, action.execution_mode, _completed_real_result)
+    receipt = gateway.submit(action, pending=PendingReceipt(object(), "unowned"))
+    assert receipt.final_state is ActionState.BLOCKED
+    assert not gateway._inflight and not gateway.has_receipt(action.action_id)
+    assert gateway.submit(action).final_state is ActionState.COMPLETED
+
+
+@pytest.mark.parametrize("bad", [float("nan"), {1: 1}, {"value": {1, 2}}])
+def test_invalid_measurement_cannot_reach_cache_or_evidence_file(tmp_path, bad):
+    gateway = ActionGateway()
+    action = _real_action()
+
+    def execute(request):
+        result = _completed_real_result(request)
+        result.verification_result["measurement"] = bad
+        result.artifact_directory = str(tmp_path)
+        return result
+
+    gateway.register_executor(action.capability_id, action.execution_mode, execute)
+    result = gateway.submit(action)
+    assert result.final_state is ActionState.FAILED
+    assert not result.verified and not (tmp_path / "receipt.json").exists()
+    assert gateway.get_receipt(action.action_id) == result

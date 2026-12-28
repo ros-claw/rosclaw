@@ -9,11 +9,12 @@ import threading
 import uuid
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.common import fact_digest
 from rosclaw.kernel.contracts import (
     AcknowledgementStage,
     ActionEnvelope,
@@ -33,9 +34,19 @@ from rosclaw.kernel.preflight_evidence import (
     PreflightWindow,
 )
 from rosclaw.kernel.resource_manager import ResourceManager
+from rosclaw.utils.files import check_json_fields
 
 ActionExecutor = Callable[[ActionEnvelope], ActionExecutionResult]
 DispatchAdmission = Callable[[], tuple[ActionState, str, str] | None]
+
+
+@dataclass(frozen=True)
+class _InFlight:
+    """Pin the executor and original (pre-authorization) wire identity together."""
+
+    envelope_digest: str
+    executor: ActionExecutor | None
+    ready: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass
@@ -43,17 +54,16 @@ class PendingReceipt:
     """A single supervised submission. Only the daemon may publish its outcome."""
 
     owner: object
+    envelope_digest: str
     receipt: ExecutionReceipt | None = None
     path: Path | None = None
-    waiter: threading.Event | None = None
+    flight: _InFlight | None = None
 
 
 @dataclass(frozen=True)
 class _CachedReceipt:
     receipt: ExecutionReceipt
-    # The supervised request is the daemon's private frozen admission copy,
-    # before the gateway received executor-only authorization metadata.
-    request: ActionEnvelope | None = None
+    envelope_digest: str
 
 
 class ActionGateway:
@@ -71,7 +81,7 @@ class ActionGateway:
         self._executors: dict[tuple[str, ExecutionMode], ActionExecutor] = {}
         self._preflight_guards: dict[str, PreflightEvidenceGuard] = {}
         self._receipts: dict[str, _CachedReceipt] = {}
-        self._inflight: dict[str, threading.Event] = {}
+        self._inflight: dict[str, _InFlight] = {}
         self._lock = threading.RLock()
         self._supervisor: object | None = None
         if tracer is None:
@@ -130,26 +140,45 @@ class ActionGateway:
             cached = self._receipts.get(action_id)
         return deepcopy(cached.receipt) if cached else None
 
-    def _cached_result(self, action: ActionEnvelope) -> ExecutionReceipt | None:
+    def _snapshot(self, action: ActionEnvelope) -> tuple[ActionEnvelope, str] | ExecutionReceipt:
+        """Validate and hash outside the scheduler and gateway locks."""
+        try:
+            snapshot = action.detached()
+            return snapshot, fact_digest(snapshot.to_dict())
+        except (TypeError, ValueError, AttributeError, KeyError, OverflowError, RecursionError):
+            return self.failure_receipt(
+                action, ActionState.BLOCKED, "INVALID_ACTION", "Invalid action envelope."
+            )
+
+    def _cached_result(self, action: ActionEnvelope, digest: str) -> ExecutionReceipt | None:
         cached = self._receipts.get(action.action_id)
-        if cached is None:
-            return None
-        if self._supervisor is not None and (
-            cached.request is None or cached.request.to_dict() != action.to_dict()
-        ):
+        bound = cached or self._inflight.get(action.action_id)
+        if bound is not None and bound.envelope_digest != digest:
             return self.failure_receipt(
                 action, ActionState.BLOCKED, "ACTION_ID_CONFLICT", "Action ID already bound."
             )
-        return deepcopy(cached.receipt)
+        return deepcopy(cached.receipt) if cached is not None else None
 
     def request_executor_cancel(self, action: ActionEnvelope) -> bool:
-        """Request cancellation only from the executor currently handling this action."""
+        """Request cancellation only from the executor handling this exact action."""
+        snapshot = self._snapshot(action)
+        if isinstance(snapshot, ExecutionReceipt):
+            return False
+        request, digest = snapshot
+        return self.cancel_admitted(request.action_id, digest)
+
+    def cancel_admitted(self, action_id: str, envelope_digest: str) -> bool:
+        """Use the daemon's already bound digest without serializing under its lock."""
         with self._lock:
-            if action.action_id not in self._inflight or action.action_id in self._receipts:
+            flight = self._inflight.get(action_id)
+            if (
+                flight is None
+                or action_id in self._receipts
+                or flight.envelope_digest != envelope_digest
+            ):
                 return False
-            executor = self._executors.get((action.capability_id, action.execution_mode))
-        cancel = getattr(executor, "request_cancel", None)
-        return callable(cancel) and cancel(action.action_id) is True
+        cancel = getattr(flight.executor, "request_cancel", None)
+        return callable(cancel) and cancel(action_id) is True
 
     def discard_receipt(self, action_id: str) -> bool:
         """Discard one terminal in-memory receipt after external retention."""
@@ -168,33 +197,43 @@ class ActionGateway:
     ) -> ExecutionReceipt:
         """Submit one action and return an idempotent evidence receipt."""
 
-        # Keep the action ID, signed intent and dispatch input on one private
-        # snapshot even if a caller reuses its nested arguments while waiting.
-        action = deepcopy(action)
-        owner = False
+        snapshot = self._snapshot(action)
+        if isinstance(snapshot, ExecutionReceipt):
+            return snapshot
+        action, dispatch_digest = snapshot
         with self._lock:
-            existing = self._cached_result(action)
+            if pending is not None and (
+                self._supervisor is None
+                or pending.owner is not self._supervisor
+                or pending.flight is not None
+                or admit_dispatch is None
+            ):
+                return self.failure_receipt(
+                    action, ActionState.BLOCKED, "DAEMON_REQUIRED", "Invalid submission owner."
+                )
+            # The daemon augments authorization for the executor only. A retry
+            # or cancellation is always identified by the caller's exact input.
+            digest = pending.envelope_digest if pending is not None else dispatch_digest
+            existing = self._cached_result(action, digest)
             if existing is not None:
                 return existing
-            waiter = self._inflight.get(action.action_id)
-            if waiter is None:
-                if self._supervisor is not None and (
-                    pending is None
-                    or pending.owner is not self._supervisor
-                    or admit_dispatch is None
-                ):
+            flight = self._inflight.get(action.action_id)
+            owner = flight is None
+            if flight is None:
+                if self._supervisor is not None and pending is None:
                     return self.failure_receipt(
                         action, ActionState.BLOCKED, "DAEMON_REQUIRED", "Submit through rosclawd."
                     )
-                waiter = threading.Event()
-                self._inflight[action.action_id] = waiter
-                owner = True
+                flight = _InFlight(
+                    digest, self._executors.get((action.capability_id, action.execution_mode))
+                )
+                self._inflight[action.action_id] = flight
 
         if not owner:
             timeout = self._remaining_timeout(action)
-            if waiter.wait(timeout=timeout):
+            if flight.ready.wait(timeout=timeout):
                 with self._lock:
-                    existing = self._cached_result(action)
+                    existing = self._cached_result(action, digest)
                 if existing is not None:
                     return existing
                 return self.failure_receipt(
@@ -213,7 +252,9 @@ class ActionGateway:
         deferred = False
         try:
             try:
-                receipt = self._execute(action, admit_dispatch, pending)
+                receipt = self._execute(
+                    action, admit_dispatch, pending, flight.executor, dispatch_digest
+                )
                 cached = deepcopy(receipt)
             except Exception as exc:  # noqa: BLE001
                 receipt = self.failure_receipt(
@@ -225,17 +266,17 @@ class ActionGateway:
                 cached = deepcopy(receipt)
             if pending is not None:
                 pending.receipt = cached
-                pending.waiter = waiter
+                pending.flight = flight
                 deferred = True
                 return receipt
             with self._lock:
-                self._receipts[action.action_id] = _CachedReceipt(cached)
+                self._receipts[action.action_id] = _CachedReceipt(cached, digest)
             self._publish_receipt(receipt)
             return receipt
         finally:
             if not deferred:
                 with self._lock:
-                    self._inflight.pop(action.action_id).set()
+                    self._inflight.pop(action.action_id).ready.set()
 
     def commit_receipt(
         self, pending: PendingReceipt, action: ActionEnvelope, receipt: ExecutionReceipt
@@ -246,13 +287,15 @@ class ActionGateway:
                 self._supervisor is None
                 or pending.owner is not self._supervisor
                 or receipt.action_id != action.action_id
-                or self._inflight.get(receipt.action_id) is not pending.waiter
+                or self._inflight.get(receipt.action_id) is not pending.flight
                 or receipt.action_id in self._receipts
             ):
                 raise RuntimeError("Submission no longer owns the receipt")
-            self._receipts[receipt.action_id] = _CachedReceipt(deepcopy(receipt), action)
-            if pending.waiter is not None:
-                self._inflight.pop(receipt.action_id).set()
+            self._receipts[receipt.action_id] = _CachedReceipt(
+                deepcopy(receipt), pending.envelope_digest
+            )
+            if pending.flight is not None:
+                self._inflight.pop(receipt.action_id).ready.set()
 
     def publish_receipt(self, pending: PendingReceipt, receipt: ExecutionReceipt) -> bool:
         """Mirror a committed fact without holding the scheduler or gateway lock."""
@@ -275,8 +318,12 @@ class ActionGateway:
     ) -> ExecutionReceipt:
         """Record a rejection only when no daemon owns the gateway."""
 
+        snapshot = self._snapshot(action)
+        if isinstance(snapshot, ExecutionReceipt):
+            return snapshot
+        action, digest = snapshot
         with self._lock:
-            existing = self._cached_result(action)
+            existing = self._cached_result(action, digest)
             if existing is not None:
                 return existing
             if self._supervisor is not None:
@@ -288,7 +335,7 @@ class ActionGateway:
                     action, ActionState.BLOCKED, "ACTION_IN_PROGRESS", "Await the original action."
                 )
             receipt = self.failure_receipt(action, state, code, message)
-            self._receipts[action.action_id] = _CachedReceipt(deepcopy(receipt), None)
+            self._receipts[action.action_id] = _CachedReceipt(deepcopy(receipt), digest)
         self._publish_receipt(receipt)
         return receipt
 
@@ -297,6 +344,8 @@ class ActionGateway:
         action: ActionEnvelope,
         admit_dispatch: DispatchAdmission | None,
         pending: PendingReceipt | None,
+        executor: ActionExecutor | None,
+        dispatch_digest: str,
     ) -> ExecutionReceipt:
         started_at = utc_now()
         trace_id = action.parent_trace_id or f"trace_{uuid.uuid4().hex[:24]}"
@@ -304,7 +353,6 @@ class ActionGateway:
             StateTransition(ActionState.PROPOSED, reason="action_submitted"),
             StateTransition(ActionState.REQUEST_ACCEPTED, reason="request_accepted"),
         ]
-        executor = self._executors.get((action.capability_id, action.execution_mode))
         window = PreflightWindow.capture(action) if action.execution_mode is ExecutionMode.REAL else None
 
         with self._tracer.start_span(
@@ -556,7 +604,7 @@ class ActionGateway:
                         return receipt
                     try:
                         result = executor(request)
-                        if request != action:
+                        if request != action or fact_digest(request.to_dict()) != dispatch_digest:
                             raise ValueError("Executor changed the admitted action")
                         # A driver may reuse its buffers as soon as it returns.
                         result = deepcopy(result)
@@ -747,6 +795,8 @@ class ActionGateway:
                     started_at=started_at,
                     finished_at=utc_now(),
                 )
+                # Validate before either an artifact or a cached success escapes.
+                check_json_fields(receipt.to_dict())
                 if result.artifact_directory:
                     path = Path(result.artifact_directory).resolve() / "receipt.json"
                     if path.as_uri() not in receipt.artifacts:
@@ -940,7 +990,9 @@ class ActionGateway:
 
         publish_private(
             receipt_path,
-            json.dumps(receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False).encode(),
+            json.dumps(
+                receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
+            ).encode(),
         )
 
     def _publish_receipt(self, receipt: ExecutionReceipt) -> bool:

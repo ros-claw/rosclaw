@@ -95,6 +95,7 @@ from rosclaw.operator import (
 )
 from rosclaw.operator.protocol import proposal_challenge
 from rosclaw.operator.store import proposal_id
+from rosclaw.utils.files import check_json_fields
 
 logger = logging.getLogger("rosclaw.daemon.service")
 
@@ -2771,7 +2772,9 @@ class DaemonControlPlane:
                 and not job.finishing
                 and (
                     not job.executor_dispatch_started
-                    or self.runtime.action_gateway.request_executor_cancel(job.action)
+                    or self.runtime.action_gateway.cancel_admitted(
+                        job.action.action_id, job.envelope_digest
+                    )
                     or (
                         job.action.capability_id in self._publication_capabilities
                         and job.action.execution_mode is ExecutionMode.REAL
@@ -3078,7 +3081,7 @@ class DaemonControlPlane:
 
         action = job.action
         gateway = self.runtime.action_gateway
-        pending = PendingReceipt(self._gateway_owner)
+        pending = PendingReceipt(self._gateway_owner, job.envelope_digest)
         try:
             if action.execution_mode is ExecutionMode.REAL or job.reviewed_shadow:
                 try:
@@ -3137,7 +3140,7 @@ class DaemonControlPlane:
             if pending.receipt is not None:
                 # Only use the gateway's detached copy. Even a well-formed
                 # substitution at the runtime boundary is not this result.
-                if receipt_payload != _receipt_snapshot(pending.receipt.to_dict()):
+                if fact_json(receipt_payload) != fact_json(pending.receipt.to_dict()):
                     raise ValueError("Gateway receipt changed in transit")
                 receipt = pending.receipt
             elif not isinstance(receipt, ExecutionReceipt) or job.executor_dispatch_started:
@@ -3684,7 +3687,9 @@ class DaemonControlPlane:
             job.receipt = result.receipt
             job.committing = False
             self._transition.notify_all()
-            self._commit_receipt_locked(job, PendingReceipt(self._gateway_owner), receipt)
+            self._commit_receipt_locked(
+                job, PendingReceipt(self._gateway_owner, job.envelope_digest), receipt
+            )
             assert job.receipt is not None
             return job.receipt
 
@@ -4371,8 +4376,9 @@ def _persisted_string_list(value: Any, field: str) -> list[str]:
 
 
 def _receipt_snapshot(value: Any) -> dict[str, Any]:
-    encoded = json.dumps(value, allow_nan=False, ensure_ascii=False, sort_keys=True)
-    snapshot = json.loads(encoded.encode("utf-8"))
+    # Reject lossy conversions (e.g. integer keys) before JSON normalizes them.
+    check_json_fields(value)
+    snapshot = json.loads(fact_json(value))
     if not isinstance(snapshot, dict):
         raise ValueError("Receipt must be a JSON object")
     return snapshot

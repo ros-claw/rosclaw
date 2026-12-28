@@ -288,7 +288,7 @@ def test_no_receipt_publication_until_terminal_append_returns(tmp_path, monkeypa
             assert rejected.final_state is ActionState.BLOCKED
             assert not runtime.event_bus.get_history("rosclaw.runtime.action.receipt")
             waiting = threading.Event()
-            waiter = runtime.action_gateway._inflight[action.action_id]
+            waiter = runtime.action_gateway._inflight[action.action_id].ready
             wait = waiter.wait
 
             def wait_for_commit(timeout):
@@ -374,6 +374,10 @@ def test_attached_gateway_cannot_dispatch_behind_daemon_or_replay_evicted_action
             changed = ActionEnvelope.from_dict(action.to_dict())
             changed.arguments["delta_raw"] = 80
             assert runtime.submit_action(changed).final_state is ActionState.BLOCKED
+            changed.arguments["delta_raw"] = 20.0
+            conflict = runtime.submit_action(changed)
+            assert conflict.final_state is ActionState.BLOCKED
+            assert conflict.errors[0]["code"] == "ACTION_ID_CONFLICT"
             assert runtime.submit_action(action).final_state is ActionState.COMPLETED
             other = _shadow_action(action_id="another")
             service.request_action(other, peer)
@@ -529,6 +533,8 @@ def test_invalid_live_receipt_cannot_publish_success_or_poison_restart(
         "broken_ack",
         "nonterminal",
         "rewritten",
+        "changed_evidence_type",
+        "invalid_evidence_key",
         "lost_goal",
         "invalid_ack",
         "missing_ack",
@@ -565,7 +571,7 @@ def test_untrusted_outcome_after_dispatch_requires_stop_and_review(tmp_path, mon
             final_state=ActionState.SCHEDULED if damage == "nonterminal" else ActionState.COMPLETED,
             evidence_level=EvidenceLevel.TASK_VERIFIED,
             dispatch_result={"accepted": True},
-            verification_result=None,
+            verification_result={"measurement": {"1": 1}},
         )
 
     runtime.action_gateway.register_executor(action.capability_id, ExecutionMode.REAL, execute)
@@ -575,6 +581,10 @@ def test_untrusted_outcome_after_dispatch_requires_stop_and_review(tmp_path, mon
         result = submit(*args, **kwargs).to_dict()
         if damage == "verification":
             result["verified"] = False
+        if damage == "changed_evidence_type":
+            result["verification_result"]["measurement"] = {"1": True}
+        if damage == "invalid_evidence_key":
+            result["verification_result"]["measurement"] = {1: 1}
         if damage in ("broken_ack", "stop_fault", "stop_changed"):
             result["dispatch_result"] = None
         if damage == "invalid_ack":

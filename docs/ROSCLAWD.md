@@ -132,6 +132,14 @@ action in an independent terminal. The daemon checks the challenge,
 current Body, watchdog and capability readiness before issuing the permit.
 The decision, arm and exact permit have separate audit records.
 
+An action ID belongs to one immutable request. Retry the original envelope,
+including its deadline, or query the original ticket when an acknowledgement
+is lost. A retry with a different session, authorization, execution mode or
+payload returns `ACTION_ID_CONFLICT`. This includes changes to JSON value
+types. Cancellation is directed to the executor selected at admission even
+if its capability is registered again. A cancellation request is acknowledged
+separately from terminal evidence and physical stop observation.
+
 An explicit SHADOW approval rehearsal records and consumes a single
 SHADOW-bound permit. Approval and its rollback leave arming unchanged.
 The rehearsal cannot clear an E-Stop or substitute for REAL authorization.
