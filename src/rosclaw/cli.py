@@ -1678,7 +1678,7 @@ def _print_query_results(results: Any, command: str) -> None:
 
 
 def _practice_http_url() -> str:
-    from rosclaw.practice.config import practice_http_endpoint
+    from rosclaw.config.compat import practice_http_endpoint
 
     url = practice_http_endpoint()
     if url and not os.getenv("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL"):

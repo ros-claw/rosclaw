@@ -14,6 +14,7 @@ legacy flat fields only fill slots the caller never set.
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from .models import (
@@ -38,6 +39,13 @@ def _deprecated_once(legacy: str, canonical: str) -> None:
         legacy,
         canonical,
     )
+
+
+def practice_http_endpoint() -> str | None:
+    """A SQL DSN must never enable an HTTP export."""
+    dedicated = os.getenv("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
+    legacy = os.getenv("ROSCLAW_SEEKDB_URL", "")
+    return dedicated or (legacy if legacy.lower().startswith(("http://", "https://")) else None)
 
 
 def normalize_storage_config(value: Any, *, legacy: Any) -> StorageConfig:

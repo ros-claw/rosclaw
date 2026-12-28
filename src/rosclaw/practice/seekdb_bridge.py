@@ -9,7 +9,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from rosclaw.practice.config import get_default_data_root, practice_http_endpoint
+from rosclaw.config.compat import practice_http_endpoint
+from rosclaw.practice.config import get_default_data_root
 from rosclaw.practice.storage.fallback_sync import PracticeHTTPWriter
 
 if TYPE_CHECKING:

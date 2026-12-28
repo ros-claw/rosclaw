@@ -15,13 +15,6 @@ if TYPE_CHECKING:
 PRACTICE_DATA_ROOT_ENV = "ROSCLAW_PRACTICE_DATA_ROOT"
 
 
-def practice_http_endpoint() -> str | None:
-    """A SQL DSN must never enable an HTTP export."""
-    dedicated = os.getenv("ROSCLAW_PRACTICE_HTTP_ADAPTER_URL")
-    legacy = os.getenv("ROSCLAW_SEEKDB_URL", "")
-    return dedicated or (legacy if legacy.lower().startswith(("http://", "https://")) else None)
-
-
 def practice_http_destination(url: str) -> str:
     """Bind host, port and adapter path without putting request credentials into a queue."""
     from urllib.parse import urlsplit

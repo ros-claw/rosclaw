@@ -46,6 +46,17 @@ def build_daemon_runtime(robot_id: str, *, observe_only: str | None = None) -> A
             enable_provider=False,
             enable_sense=False,
             enable_data_plane=False,
+            # Ignore optional data service defaults inherited from the launching shell.
+            seekdb_url=None,
+            seekdb_http_url=None,
+            knowledge_v2_mode="disabled",
+            know_url=None,
+            know_api_key=None,
+            know_store_mode="embedded",
+            know_store_path=None,
+            know_curated_registry_enabled=False,
+            how_url=None,
+            how_api_key=None,
             enable_sandbox=False,
         )
     )

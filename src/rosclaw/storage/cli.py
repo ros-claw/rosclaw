@@ -14,13 +14,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from rosclaw.config.compat import practice_http_endpoint
 from rosclaw.firstboot.config import load_rosclaw_yaml
 from rosclaw.firstboot.workspace import resolve_home
 from rosclaw.memory.seekdb_client import SeekDBSQLStore
 from rosclaw.practice.config import (
     get_default_data_root,
     practice_http_destination,
-    practice_http_endpoint,
 )
 from rosclaw.practice.storage.catalog import PracticeCatalog, reconcile_catalog_path
 from rosclaw.practice.storage.events import iter_recording_events, recording_lines

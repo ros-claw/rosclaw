@@ -5,8 +5,11 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
 
-def test_daemon_starts_and_stops_with_data_and_memory_imports_blocked(tmp_path):
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_daemon_starts_and_stops_with_data_and_memory_imports_blocked(tmp_path, configured):
     check = textwrap.dedent("""
         import sys
         from importlib.abc import MetaPathFinder
@@ -29,9 +32,17 @@ def test_daemon_starts_and_stops_with_data_and_memory_imports_blocked(tmp_path):
         assert InstalledRegistry().list() == []
         from rosclaw.daemon.cli import build_daemon_runtime
         from rosclaw.kernel import ActionEnvelope, ExecutionMode
+        from rosclaw.core.runtime import RuntimeConfig
+        RuntimeConfig()
         runtime = build_daemon_runtime("data-boundary-fixture")
         try:
             assert runtime.sandbox is None
+            cfg = runtime.config
+            assert cfg.seekdb_url is cfg.storage.structured.dsn is cfg.seekdb_http_url is None
+            assert cfg.know_api_key is cfg.knowledge.api_key is cfg.how_api_key is None
+            assert cfg.know_url is cfg.knowledge.url is cfg.how_url is None
+            assert cfg.knowledge.mode == "disabled" and not cfg.knowledge.enabled
+            assert cfg.knowledge.store_path is None and not cfg.knowledge.curated_registry_enabled
             receipt = runtime.submit_action(ActionEnvelope(
                 actor_id="fixture", agent_framework="test", session_id="fixture-session",
                 body_id="data-boundary-fixture", body_snapshot_hash="sha256:fixture",
@@ -43,9 +54,24 @@ def test_daemon_starts_and_stops_with_data_and_memory_imports_blocked(tmp_path):
         finally:
             runtime.stop()
     """)
+    env = {**os.environ, "ROSCLAW_HOME": str(tmp_path)}
+    for name, value in {
+        "ROSCLAW_SEEKDB_URL": "mysql://user:test@db.invalid/lab",
+        "ROSCLAW_PRACTICE_HTTP_ADAPTER_URL": "http://adapter.invalid",
+        "ROSCLAW_KNOWLEDGE_MODE": "service",
+        "ROSCLAW_KNOW_SEEKDB_PATH": "/example/service",
+        "ROSCLAW_KNOW_CURATED_REGISTRY_ENABLED": "1",
+        "ROSCLAW_KNOW_API_KEY": "example",
+        "ROSCLAW_HOW_API_KEY": "example",
+        "ROSCLAW_KNOW_URL": "http://know.invalid",
+        "ROSCLAW_HOW_URL": "http://how.invalid",
+    }.items():
+        env.pop(name, None)
+        if configured:
+            env[name] = value
     result = subprocess.run(
         [sys.executable, "-c", check],
-        env={**os.environ, "ROSCLAW_HOME": str(tmp_path)},
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,

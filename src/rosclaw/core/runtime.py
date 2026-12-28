@@ -33,6 +33,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
+from rosclaw.config.compat import practice_http_endpoint
 from rosclaw.core.event_bus import Event, EventBus, EventPriority
 from rosclaw.core.lifecycle import LifecycleMixin, LifecycleState
 from rosclaw.firstboot.workspace import get_rosclaw_home
@@ -42,13 +43,6 @@ if TYPE_CHECKING:
     from rosclaw.sense.collectors.base import BodyStateCollector
 
 logger = logging.getLogger("rosclaw.core.runtime")
-
-
-def _seekdb_http_url_from_env() -> str | None:
-    """Resolve the HTTP bridge URL without treating SQL DSNs as HTTP endpoints."""
-    from rosclaw.practice.config import practice_http_endpoint
-
-    return practice_http_endpoint()
 
 
 @dataclass
@@ -102,9 +96,8 @@ class RuntimeConfig:
     seekdb_backend: str = "mysql"
     seekdb_path: str | None = None
     seekdb_url: str | None = field(default_factory=lambda: os.environ.get("ROSCLAW_SEEKDB_URL"))
-    # HTTP URL for the optional rosclaw_practice SeekDB bridge (ExperienceCommitter).
-    # This is NOT a SQL DSN; it targets the rosclaw_practice HTTP adapter.
-    seekdb_http_url: str | None = field(default_factory=_seekdb_http_url_from_env)
+    # Optional HTTP adapter, configured separately from the SQL destination.
+    seekdb_http_url: str | None = field(default_factory=practice_http_endpoint)
     seekdb_fallback_dir: str = field(
         default_factory=lambda: os.environ.get(
             "ROSCLAW_SEEKDB_FALLBACK_DIR",
