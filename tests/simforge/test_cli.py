@@ -377,3 +377,28 @@ def test_missing_schema_is_machine_readable(tmp_path, monkeypatch, capsys):
     result = json.loads(capsys.readouterr().out)
     assert not result["valid"]
     assert result["failures"][0]["task"] == "schema"
+
+
+def test_installed_simforge_refuses_unpacked_sources_and_dangling_markers(tmp_path):
+    from rosclaw.simforge.paths import external_output
+
+    source = tmp_path / "sdist"
+    package = source / "src/rosclaw"
+    package.mkdir(parents=True)
+    (source / "pyproject.toml").touch()
+    (package / "__init__.py").touch()
+    detached = tmp_path / "detached"
+    detached.mkdir()
+    (detached / ".git").symlink_to(tmp_path / "missing")
+    link = tmp_path / "indirect"
+    link.symlink_to(source, target_is_directory=True)
+    for parent in (source, package, link, detached):
+        target = parent / "raw"
+        with pytest.raises(SystemExit, match="outside the source checkout"):
+            external_output(target)
+        assert not target.exists()
+
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "pyproject.toml").touch()
+    assert external_output(other / "new") == other / "new"

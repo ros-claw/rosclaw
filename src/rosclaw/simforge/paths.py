@@ -17,9 +17,15 @@ def source_checkout() -> Path:
 def external_output(path: str | Path) -> Path:
     """Keep private inputs, keys and raw results out of versioned worktrees."""
     resolved = Path(path).expanduser().resolve()
-    root = source_checkout()
-    if resolved.is_relative_to(root) or any(
-        (item / ".git").exists() for item in (resolved, *resolved.parents)
+    # A wheel may be invoked inside a different ROSClaw source archive.
+    # A git archive or sdist has no .git marker. Never import from it.
+    if resolved.is_relative_to(source_checkout()) or any(
+        os.path.lexists(parent / ".git")
+        or (
+            (parent / "pyproject.toml").is_file()
+            and (parent / "src/rosclaw/__init__.py").is_file()
+        )
+        for parent in (resolved, *resolved.parents)
     ):
         raise SystemExit("SimForge output must be outside the source checkout and Git worktrees")
     return resolved
