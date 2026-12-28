@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import os
 import re
+from typing import Literal
 
 from powercontext.plugins import (
+    ApiError,
     ArtifactPlugin,
     ArtifactSnapshot,
     ArtifactWriter,
@@ -54,6 +56,7 @@ class ExactSearch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=8192)
     filters: SearchFilters = Field(default_factory=SearchFilters)
+    mode: Literal["verify"] | None = None
     limit: int = Field(default=5, strict=True, ge=1, le=16)
 
 
@@ -213,6 +216,10 @@ class PhysicalMemory:
             raise InvalidContent(
                 "Use an action ID with optional filters or a configured history profile"
             ) from None
+        if search.mode == "verify" and (
+            search.filters.body_id is None or search.filters.evidence_domain is None
+        ):
+            raise InvalidContent("Verification requires a body and an evidence domain")
         # Prepared Context passes the whole prompt to every enabled family.
         # An unrelated prompt must not invalidate the other sections.
         try:
@@ -264,6 +271,12 @@ class PhysicalMemory:
                 read_confirmed_receipts, self.receipt_scope, self.url, locators, interactive=True
             )
         except ReceiptStoreUnavailableError:
+            # A deployment probe needs to distinguish a failed reader from a missing
+            # fact. Ordinary searches must still omit this section without disruption.
+            if search.mode == "verify":
+                raise ApiError(
+                    424, "receipt_store_unavailable", "The physical receipt reader is unavailable"
+                ) from None
             return SearchResult()
         hits = []
         for (item, receipt, passage), fact in zip(candidates, confirmed, strict=True):

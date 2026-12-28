@@ -544,6 +544,13 @@ excludes CLI startup and retry sleeps. A missing or retired artifact,
 access denial or evidence mismatch stops the check. It cannot write,
 reactivate an artifact, or approve execution.
 
+The probe uses the bundled plugin's `verify` mode for both search and
+Prepared Context. `RECEIPT_STORE_UNAVAILABLE` stops the probe even if a
+direct link was visible. Check the reader path, the matching plugin exports,
+and the reader's access to SeekDB. Repeat the same viewer probe after repair.
+`SEARCH_MISMATCH` means search did not confirm the exact revision and lineage.
+Neither status establishes that the original receipt is missing.
+
 ### Review a runtime queue
 
 Memory indexing and the optional Practice HTTP adapter can share the runtime

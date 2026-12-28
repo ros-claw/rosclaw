@@ -99,10 +99,11 @@ async def _check_search(
     )
     filters = {"body_id": body, "evidence_domain": fact["evidence_domain"]}
     path = f"/v1/scopes/{scope}/artifacts/{FAMILY}/search"
-    payload = {"query": fact["action_id"], "filters": filters, "limit": 2}
+    search = {"filters": filters, "mode": "verify"}
+    payload = {"query": fact["action_id"], "limit": 2, **search}
     if prepare:
         path = "/v1/context/prepare"
-        section = {"family": FAMILY, "limit": 2, "search": {"filters": filters}}
+        section = {"family": FAMILY, "limit": 2, "search": search}
         payload = {
             "scope_id": scope,
             "query": fact["action_id"],
@@ -136,6 +137,7 @@ async def _check_search(
             error = result.get("error")
             code = error.get("code") if isinstance(error, dict) else None
             if (response.status_code, code) in {
+                (424, "receipt_store_unavailable"),
                 (504, "plugin_timeout"),
                 (503, "plugin_unavailable"),
             }:

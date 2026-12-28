@@ -90,8 +90,9 @@ def test_search_warmup_rechecks_direct_link_before_ready(check, monkeypatch, pen
     assert check("FOUND", "FOUND", "FOUND") == (0, ["FOUND", "FOUND", "FOUND"])
 
 
-def test_search_mismatch_is_not_ready(check, monkeypatch):
-    monkeypatch.setattr(probe, "_search_status", lambda *_: "SEARCH_MISMATCH")
+@pytest.mark.parametrize("status", ["SEARCH_MISMATCH", "RECEIPT_STORE_UNAVAILABLE"])
+def test_search_mismatch_is_not_ready(check, monkeypatch, status):
+    monkeypatch.setattr(probe, "_search_status", lambda *_: status)
     assert check("FOUND") == (1, ["FOUND"])
 
 
@@ -107,6 +108,9 @@ def test_search_mismatch_is_not_ready(check, monkeypatch):
         ("denied", "POWERCONTEXT_ACCESS_DENIED"),
         ("timeout", "PLUGIN_TIMEOUT"),
         ("pending", "PLUGIN_UNAVAILABLE"),
+        ("unavailable", "RECEIPT_STORE_UNAVAILABLE"),
+        ("other_424", "INVALID_SEARCH"),
+        ("wrong_status", "INVALID_SEARCH"),
         ("other_504", "INVALID_SEARCH"),
         ("duplicate_key", "SEARCH_UNVERIFIED"),
     ],
@@ -132,6 +136,9 @@ def test_search_worker_must_serve_same_verified_revision(tmp_path, monkeypatch, 
     codes = {
         "timeout": (504, "plugin_timeout"),
         "pending": (503, "plugin_unavailable"),
+        "unavailable": (424, "receipt_store_unavailable"),
+        "other_424": (424, "unknown"),
+        "wrong_status": (503, "receipt_store_unavailable"),
         "denied": (403, "forbidden"),
         "other_504": (504, "unknown"),
     }
@@ -174,6 +181,7 @@ def test_search_worker_must_serve_same_verified_revision(tmp_path, monkeypatch, 
             "Bearer viewer",
             {
                 "query": "slide-2",
+                "mode": "verify",
                 "filters": {"body_id": "sled", "evidence_domain": "SHADOW"},
                 "limit": 2,
             },
@@ -435,6 +443,7 @@ def test_probe_never_passes_after_its_total_budget(monkeypatch, capsys, slow):
         "omission",
         "privileged",
         "timeout",
+        "reader_unavailable",
         "withdrawn",
     ],
 )
@@ -517,6 +526,11 @@ def test_prepared_context_requires_the_exact_rendered_receipt(monkeypatch, capsy
             )
         if fault == "privileged":
             return httpx2.Response(403, json={"private": True})
+        if fault == "reader_unavailable":
+            error = {"code": "receipt_store_unavailable", "message": "private"}
+            return httpx2.Response(
+                424, stream=httpx2.ByteStream(json.dumps({"error": error}).encode())
+            )
         if fault == "timeout":
             raise httpx2.ReadTimeout("private")
         return httpx2.Response(200, stream=httpx2.ByteStream(json.dumps(payload).encode()))
@@ -534,6 +548,7 @@ def test_prepared_context_requires_the_exact_rendered_receipt(monkeypatch, capsy
         "withdrawn": "ARTIFACT_WITHDRAWN",
         "privileged": "POWERCONTEXT_ACCESS_DENIED",
         "timeout": "PLUGIN_TIMEOUT",
+        "reader_unavailable": "RECEIPT_STORE_UNAVAILABLE",
     }.get(fault, code)
     assert list(result["stages_ms"]) == ["read", "search", "prepare"] + (
         ["recheck"] if fault in ("none", "withdrawn") else []
@@ -543,7 +558,7 @@ def test_prepared_context_requires_the_exact_rendered_receipt(monkeypatch, capsy
         (
             "/v1/scopes/pc-lab/artifacts/physical-memory/search",
             "Bearer viewer",
-            {"query": "slide-2", "limit": 2, "filters": filters},
+            {"query": "slide-2", "limit": 2, "filters": filters, "mode": "verify"},
         ),
         (
             "/v1/context/prepare",
@@ -555,7 +570,11 @@ def test_prepared_context_requires_the_exact_rendered_receipt(monkeypatch, capsy
                 "include_receipt": True,
                 "assembly": {
                     "sections": [
-                        {"family": "physical-memory", "limit": 2, "search": {"filters": filters}}
+                        {
+                            "family": "physical-memory",
+                            "limit": 2,
+                            "search": {"filters": filters, "mode": "verify"},
+                        }
                     ]
                 },
             },

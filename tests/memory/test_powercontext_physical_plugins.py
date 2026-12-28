@@ -167,6 +167,12 @@ def test_artifact_generation_checks_the_original_source_and_revision(monkeypatch
         "absent",
         "changed",
         "unavailable",
+        "verify_unavailable",
+        "verify_absent",
+        "verify_wrong_body",
+        "verify_no_body",
+        "verify_no_domain",
+        "verify_bad_mode",
         "withdrawn_during_read",
         "revision_during_read",
         "wrong_body",
@@ -180,7 +186,7 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
     import hashlib
     from unittest.mock import AsyncMock, Mock
 
-    from powercontext.plugins import ArtifactPage, SearchRequest
+    from powercontext.plugins import ArtifactPage, InvalidContent, SearchRequest
 
     from rosclaw_receipts.physical import (
         FAMILY,
@@ -242,7 +248,7 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
             )
         )
         confirmed = [None] if fault == "limited_batch" else [None, second]
-    elif fault == "absent":
+    elif fault in ("absent", "verify_absent"):
         confirmed = [None]
     elif fault == "changed":
         confirmed = [receipt.model_copy(update={"revision": "2"})]
@@ -254,8 +260,8 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
 
     def lookup(*args, **kwargs):
         row = page.items[0]
-        if fault == "unavailable":
-            raise ReceiptStoreUnavailableError("offline")
+        if fault in ("unavailable", "verify_unavailable", "verify_wrong_body"):
+            raise ReceiptStoreUnavailableError("private-reader-details")
         if fault == "withdrawn_during_read":
             current[key] = row.model_copy(update={"lifecycle_state": "deprecated"})
         if fault == "revision_during_read":
@@ -268,17 +274,40 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
     monkeypatch.setitem(declaration.setup.__globals__, "read_confirmed_receipts", read)
     filters = {
         "wrong_body": {"body_id": "other"},
+        "verify_wrong_body": {"body_id": "other", "evidence_domain": "SHADOW"},
+        "verify_no_body": {"evidence_domain": "SHADOW"},
+        "verify_no_domain": {"body_id": "body"},
+        "verify_bad_mode": {"body_id": "body", "evidence_domain": "SHADOW"},
+        "verify_absent": {"body_id": "body", "evidence_domain": "SHADOW"},
+        "verify_unavailable": {"body_id": "body", "evidence_domain": "SHADOW"},
         "wrong_domain": {"evidence_domain": "SIMULATION"},
     }
+    mode = "unknown" if fault == "verify_bad_mode" else "verify"
     request = SearchRequest(
         scope_id="pc-a",
         search={
             "query": "move",
+            **({"mode": mode} if fault.startswith("verify_") else {}),
             "filters": filters.get(fault, {}),
             "limit": 1 if fault == "limited_batch" else 5,
         },
         max_bytes=1 if fault == "budget" else None,
     )
+    if fault in {"verify_no_body", "verify_no_domain", "verify_bad_mode"}:
+        with pytest.raises(InvalidContent):
+            asyncio.run(memory.search_artifacts(request))
+        read.assert_not_called()
+        reads.list.assert_not_awaited()
+        return
+    if fault == "verify_unavailable":
+        with pytest.raises(ApiError) as failure:
+            asyncio.run(memory.search_artifacts(request))
+        assert failure.value.status == 424
+        assert failure.value.code == "receipt_store_unavailable"
+        assert "private" not in str(failure.value)
+        read.assert_called_once()
+        reads.get.assert_not_awaited()
+        return
     result = asyncio.run(memory.search_artifacts(request))
     if fault in {"active", "filtered_batch"}:
         (hit,) = result.hits
@@ -291,6 +320,7 @@ def test_search_checks_governance_and_direct_receipt_identity(monkeypatch, fault
         "filtered_batch",
         "limited_batch",
         "absent",
+        "verify_absent",
         "changed",
         "unavailable",
         "withdrawn_during_read",
