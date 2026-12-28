@@ -117,6 +117,11 @@ class PowerContextReceiptDelivery:
         status, record = self._request("GET", exact, None)
         if status != 404:
             return str(self._position(locator, status, record))
+        # A missing route or scope is also an HTTP 404. Only absence of
+        # the exact Source permits creation, including after an uncertain POST.
+        error = record.get("error") if isinstance(record, dict) else None
+        if not isinstance(error, dict) or error.get("code") != "source_not_found":
+            raise ValueError("PowerContext did not confirm Source absence")
         status, record = self._request(
             "POST", self._collection, {"source_type": SOURCE_TYPE, "content": content}
         )
@@ -172,7 +177,7 @@ def open_powercontext(
             try:
                 deadline = time.monotonic() + 4
                 with client.stream(method, path, json=payload) as response:
-                    if response.status_code not in {200, 201}:
+                    if response.status_code not in {200, 201, 404, 409}:
                         return response.status_code, None
                     if response.headers.get("content-encoding", "identity") != "identity":
                         raise ValueError(
@@ -187,6 +192,9 @@ def open_powercontext(
                                 "PowerContext Source acknowledgement exceeded its limit"
                             )
                         content.extend(chunk)
+                    if response.status_code == 409:
+                        # Conflicts never acknowledge a write. Reconcile via exact GET.
+                        return response.status_code, None
                     return response.status_code, parse_json_object(bytes(content))
             except httpx2.TransportError:
                 raise OSError("PowerContext Source transport is unavailable") from None

@@ -201,6 +201,10 @@ scope and socket binding across restarts.
 The PowerContext worker queues only exact locators from committed SQL facts.
 It checks for an existing Source before retrying a lost acknowledgement and
 records the position only after verifying the captured Source and its projection.
+The writer creates a Source only after the exact lookup returns HTTP 404
+with PowerContext's `source_not_found` error code. A missing scope, an
+unknown route or an incomplete reply cannot trigger a write. After a
+transport failure the worker repeats the lookup before attempting creation.
 A compact creation response requires a read of the same Source at the same
 position. A conflicting response fails even if a later read would match.
 The `powercontext_outbox` counters

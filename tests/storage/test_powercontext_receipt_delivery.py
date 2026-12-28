@@ -7,6 +7,8 @@ from rosclaw.storage.pc_receipt_delivery import PowerContextReceiptDelivery, bin
 from rosclaw.storage.receipt_facts import TARGET, flush_daemon_receipts
 from rosclaw_receipts.physical import SOURCE_TYPE, ReceiptLocator
 
+MISSING = (404, {"error": {"code": "source_not_found"}})
+
 
 @pytest.fixture
 def locator():
@@ -52,7 +54,7 @@ def test_reconciliation_requires_captured_source(locator, conflict, missing):
         del content["payload"]["name"]
     else:
         del content[missing]
-    prefix = [(404, None), (409, None)] if conflict else []
+    prefix = [MISSING, (409, None)] if conflict else []
     request = Mock(side_effect=[*prefix, (200, incomplete)])
     with pytest.raises(ValueError, match="acknowledgement"):
         PowerContextReceiptDelivery("pc-a", request).deliver(locator.model_dump(mode="json"))
@@ -63,7 +65,7 @@ def test_compact_post_ack_requires_readback_of_same_position(locator):
     payload = locator.model_dump(mode="json")
     for position in (1, 2):
         stored = record(locator) | {"position": position}
-        request = Mock(side_effect=[(404, None), (201, compact_record(locator)), (200, stored)])
+        request = Mock(side_effect=[MISSING, (201, compact_record(locator)), (200, stored)])
         delivery = PowerContextReceiptDelivery("pc-a", request)
         if position == 1:
             assert delivery.deliver(payload) == "1"
@@ -76,12 +78,12 @@ def test_compact_post_ack_requires_readback_of_same_position(locator):
 
 def test_full_post_does_not_need_an_extra_read_or_mask_a_conflict(locator):
     payload = locator.model_dump(mode="json")
-    request = Mock(side_effect=[(404, None), (201, record(locator))])
+    request = Mock(side_effect=[MISSING, (201, record(locator))])
     assert PowerContextReceiptDelivery("pc-a", request).deliver(payload) == "1"
     assert request.call_count == 2
     wrong = record(locator)
     wrong["content"]["projections"] = []
-    request = Mock(side_effect=[(404, None), (201, wrong)])
+    request = Mock(side_effect=[MISSING, (201, wrong)])
     with pytest.raises(ValueError, match="acknowledgement"):
         PowerContextReceiptDelivery("pc-a", request).deliver(payload)
     assert request.call_count == 2
@@ -91,7 +93,7 @@ def test_compact_ack_readback_outage_recovers_without_reposting(locator):
     payload = locator.model_dump(mode="json")
     request = Mock(
         side_effect=[
-            (404, None),
+            MISSING,
             (201, compact_record(locator)),
             (503, None),
             (200, record(locator)),
@@ -105,7 +107,7 @@ def test_compact_ack_readback_outage_recovers_without_reposting(locator):
 
 
 def test_lost_post_ack_recovers_by_exact_get_without_repeat_post(locator):
-    request = Mock(side_effect=[(404, {}), OSError("lost ACK"), (200, record(locator))])
+    request = Mock(side_effect=[MISSING, OSError("lost ACK"), (200, record(locator))])
     delivery = PowerContextReceiptDelivery("pc-a", request)
     payload = locator.model_dump(mode="json")
     with pytest.raises(OSError, match="lost ACK"):
@@ -239,7 +241,7 @@ def test_retryable_source_status_is_an_outage(locator, status):
 
 
 def test_concurrent_creation_must_reconcile_the_exact_source(locator):
-    request = Mock(side_effect=[(404, None), (409, None), (200, record(locator))])
+    request = Mock(side_effect=[MISSING, (409, None), (200, record(locator))])
     delivery = PowerContextReceiptDelivery("pc-a", request)
     assert delivery.deliver(locator.model_dump(mode="json")) == "1"
     first, post, last = request.call_args_list
@@ -396,3 +398,89 @@ def test_source_cannot_acknowledge_contradictory_content_identity(locator, field
     with pytest.raises(ValueError, match="acknowledgement"):
         PowerContextReceiptDelivery("pc-a", request).deliver(locator.model_dump(mode="json"))
     request.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    [
+        ("absent", None),
+        ("already_created", None),
+        ("wrong_scope", ValueError),
+        ("untyped", ValueError),
+        ("duplicate", ValueError),
+        ("truncated", OSError),
+        ("oversize", ValueError),
+        ("encoding", ValueError),
+        ("outage", OSError),
+    ],
+)
+def test_socket_writer_checks_missing_source_before_post(tmp_path, locator, fault, expected):
+    import json
+    import socketserver
+    import threading
+    from contextlib import suppress
+    from http.server import BaseHTTPRequestHandler
+
+    from rosclaw.storage.pc_receipt_delivery import open_powercontext
+
+    pytest.importorskip("httpx2")
+    requests = []
+    endpoint = tmp_path / "pc.sock"
+    success = json.dumps(record(locator)).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, status, data):
+            requests.append((self.command, self.path))
+            self.send_response(status)
+            if fault == "encoding":
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(data) + (fault == "truncated")))
+            self.end_headers()
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(data)
+
+        def do_GET(self):
+            if len(requests) == 2:
+                self.respond(200, success)
+                return
+            missing = b'{"error":{"code":"source_not_found","message":"missing","details":null}}'
+            data = {
+                "wrong_scope": b'{"error":{"code":"scope_not_found"}}',
+                "untyped": b"{}",
+                "duplicate": b'{"error":{"code":"other","code":"source_not_found"}}',
+                "oversize": missing + b" " * 65536,
+                "outage": b"unavailable",
+            }.get(fault, missing)
+            self.respond(503 if fault == "outage" else 404, data)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if fault == "already_created":
+                self.respond(409, b'{"error":{"code":"source_conflict"}}')
+            else:
+                self.respond(201, success)
+
+    with socketserver.UnixStreamServer(str(endpoint), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        try:
+            with open_powercontext(endpoint, "pc-a", "local-writer") as client:
+                if expected:
+                    with pytest.raises(expected):
+                        client.deliver(locator.model_dump(mode="json"))
+                else:
+                    assert client.deliver(locator.model_dump(mode="json")) == "1"
+        finally:
+            server.shutdown()
+            thread.join()
+    base = "/v1/scopes/pc-a/sources"
+    exact = ("GET", f"{base}/{SOURCE_TYPE}/{locator.source_id}")
+    calls = [exact]
+    if not expected:
+        calls.append(("POST", base))
+    if fault == "already_created":
+        calls.append(exact)
+    assert requests == calls
