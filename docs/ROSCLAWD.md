@@ -570,7 +570,12 @@ credentials described by
 - `cancel_action` seals queued work before dispatch. Running work may
   support cancellation through its executor or a pending publication barrier.
   A `cancel_requested` response leaves the action running until its terminal
-  receipt arrives. If motion may still be active, use `emergency_stop`.
+  receipt arrives. The daemon fences first publication before calling an
+  executor outside the scheduler lock. A definite refusal after dispatch
+  leaves the original execution limits in force. An exception, invalid reply
+  or failure to acknowledge within 250 ms requests a safety stop. The deadline
+  bounds only the local callback. It does not measure physical stopping time.
+  If motion may still be active, use `emergency_stop`.
 - `emergency_stop` bypasses the action queue, but software ACK is not physical
   stop evidence and does not replace a certified E-stop. The daemon and ROS
   compatibility CLIs return a nonzero status unless physical stop observation

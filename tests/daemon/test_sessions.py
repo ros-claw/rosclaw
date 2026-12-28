@@ -1104,3 +1104,149 @@ def test_lease_does_not_advance_after_authority_changes(monkeypatch, cause):
     finally:
         release.set()
         service.close()
+
+
+@pytest.mark.parametrize("response", ["accept", "reject", "error", "invalid", "wedged"])
+def test_active_cancellation_never_holds_the_scheduler_or_reports_an_unconfirmed_stop(
+    tmp_path, response, monkeypatch
+):
+    """One in-flight callback. Status, watchdog and terminal evidence remain independent."""
+    runtime = _runtime()
+    entered, release = threading.Event(), threading.Event()
+    signalling, reply = threading.Event(), threading.Event()
+    attempted = []
+    stopped = threading.Event()
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("cancel-blocked", ttl_ms=10_000)
+
+    def stop(*args, **kwargs):
+        stopped.set()
+        return {"final_status": "UNKNOWN", "physical_stop_observed": False}
+
+    class Executor:
+        def __call__(self, envelope):
+            entered.set()
+            assert release.wait(5)
+            return ActionExecutionResult(
+                final_state=ActionState.CANCELLED
+                if response == "accept"
+                else ActionState.COMPLETED,
+                evidence_level=EvidenceLevel.TASK_VERIFIED,
+                dispatch_result={"accepted": True},
+            )
+
+        def request_cancel(self, key):
+            attempted.append(key)
+            signalling.set()
+            assert reply.wait(5)
+            if response == "error":
+                raise OSError("no signal receipt")
+            if response == "invalid":
+                return 1
+            return response != "reject"
+
+    monkeypatch.setattr(runtime, "request_emergency_stop", stop)
+    runtime.action_gateway.register_executor(
+        action.capability_id, action.execution_mode, Executor()
+    )
+    with DaemonLedger(tmp_path / "state" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=runtime, ledger=ledger)
+        service.start()
+        try:
+            service.request_action(action, peer)
+            assert entered.wait(2)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                try:
+                    first = pool.submit(service.cancel_action, action.action_id, peer)
+                    assert signalling.wait(1)
+                    reader = pool.submit(service.get_action_status, action.action_id, peer)
+                    assert reader.result(timeout=1)["state"] == "RUNNING"
+                    second = pool.submit(service.cancel_action, action.action_id, peer)
+                    if response == "wedged":
+                        # A late callback must not prevent the watchdog from enforcing a lease.
+                        with service._lock:
+                            service._jobs[action.action_id].lease_expires_monotonic = (
+                                time.monotonic() - 1
+                            )
+                        assert stopped.wait(1)
+                    else:
+                        reply.set()
+                    result = first.result(timeout=2)
+                    other = second.result(timeout=2)
+                    assert result == other
+                    assert result["cancelled"] is False
+                    assert not result.get("physical_stop_observed")
+                    if response == "accept":
+                        assert result["cancel_requested"] is True
+                    else:
+                        assert result["code"] == "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP"
+                    if response != "reject":
+                        assert attempted == [action.action_id]
+                    release.set()
+                    final = _wait_state(
+                        service,
+                        action.action_id,
+                        peer,
+                        "CANCELLED" if response == "accept" else "FINISHED",
+                    )
+                    expected = {
+                        "accept": "CANCELLED",
+                        "reject": "COMPLETED",
+                        "error": "FAILED",
+                        "invalid": "FAILED",
+                        "wedged": "TIMED_OUT",
+                    }
+                    assert final["final_state"] == expected[response]
+                    assert stopped.is_set() == (response in {"error", "invalid", "wedged"})
+                    if response in {"invalid", "error"}:
+                        assert final["error_code"] == "ACTION_CANCEL_UNCONFIRMED"
+                    if response == "wedged":
+                        assert final["error_code"] == "ACTION_LEASE_EXPIRED"
+                finally:
+                    release.set()
+                    reply.set()
+        finally:
+            release.set()
+            reply.set()
+            service.close()
+        persisted = service._load_persisted_job(action.action_id)
+        assert persisted.to_dict()["final_state"] == final["final_state"]
+        events = [
+            e.event_type for e in ledger.events(entity_kind="ACTION", entity_id=action.action_id)
+        ]
+        assert events.count("ACTION_CANCEL_REQUESTED") == int(response == "accept")
+        assert events[-1] == "ACTION_TERMINAL"
+
+
+def test_saturated_cancellation_cannot_queue_late_calls_or_manufacture_an_ack(monkeypatch):
+    runtime = _runtime()
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("cancel-saturated", ttl_ms=10_000)
+    entered, release = threading.Event(), threading.Event()
+    signals = []
+    executor = _blocking_executor(entered, release)
+    executor.request_cancel = lambda key: signals.append(key) is None
+    runtime.action_gateway.register_executor(action.capability_id, action.execution_mode, executor)
+    stops = []
+
+    def stop(*args, **kwargs):
+        stops.append(args)
+        return {"final_status": "UNKNOWN", "physical_stop_observed": False}
+
+    monkeypatch.setattr(runtime, "request_emergency_stop", stop)
+    service = DaemonControlPlane(runtime=runtime, max_workers=1)
+    service.start()
+    try:
+        service.request_action(action, peer)
+        assert entered.wait(1)
+        with service._cancel_slots:
+            result = service.cancel_action(action.action_id, peer)
+            assert result["code"] == "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP"
+        assert result == service.cancel_action(action.action_id, peer)
+        release.set()
+        final = _wait_state(service, action.action_id, peer, "FINISHED")
+        assert final["error_code"] == "ACTION_CANCEL_UNCONFIRMED"
+        assert not final["cancel_requested"] and not signals and len(stops) == 1
+    finally:
+        release.set()
+        service.close()

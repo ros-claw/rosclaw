@@ -373,3 +373,77 @@ def test_verified_claim_is_current_until_publication(station, monkeypatch, phase
         assert status["final_state"] == "COMPLETED"
         if phase == "short_window":
             assert 0 < sent[0] <= 0.08
+
+
+@pytest.mark.parametrize("callback", ["refuse", "timeout", "raise"])
+def test_cancel_blocks_first_publication_even_during_a_slow_executor_callback(station, callback):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.kernel import ActionExecutionResult, ActionState
+
+    service, action = station.control, station.action
+    cap = action.capability_id
+    generation = service.get_runtime_status(OWNER)["daemon_instance_id"]
+    service._publication_capabilities.add(cap)
+    started, signalling, release = threading.Event(), threading.Event(), threading.Event()
+    checked = threading.Event()
+    sent = []
+    grants = []
+
+    class Executor:
+        def __call__(self, request):
+            started.set()
+            assert signalling.wait(3)
+            grants.append(
+                service._admit_publication(
+                    cap,
+                    request.action_id,
+                    "synthetic",
+                    generation,
+                    lambda expires: sent.append(expires) is None,
+                )
+            )
+            checked.set()
+            return ActionExecutionResult(
+                final_state=ActionState.CANCELLED,
+                evidence_level=EvidenceLevel.REQUESTED,
+                dispatch_result={"accepted": False},
+            )
+
+        def request_cancel(self, key):
+            signalling.set()
+            assert release.wait(3)
+            if callback == "raise":
+                raise OSError("fixture")
+            return callback == "timeout"
+
+    service.runtime.action_gateway.register_executor(cap, ExecutionMode.REAL, Executor())
+    station.decide(station.request())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            assert started.wait(1)
+            cancel = pool.submit(service.cancel_action, action.action_id, OWNER)
+            assert checked.wait(1) and not sent
+            assert grants == [False]
+            if callback != "timeout":
+                release.set()
+            result = cancel.result(timeout=2)
+            assert result["cancelled"] is False
+            job = service._jobs[action.action_id]
+            job.future.result(timeout=2)
+            status = service.get_action_status(action.action_id, OWNER)
+            if callback == "refuse":
+                assert result["cancel_requested"] is True
+                assert status["final_state"] == "CANCELLED"
+            else:
+                assert result["code"] == "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP"
+                assert status["final_state"] == "FAILED"
+                assert status["error_code"] == "ACTION_CANCEL_UNCONFIRMED"
+                assert service.get_runtime_status(OWNER)["supervision_state"] == "ESTOPPED"
+                assert not status["receipt"]["safety_stop"]["physical_stop_observed"]
+            restored = service._load_persisted_job(action.action_id)
+            assert restored.to_dict()["cancel_requested"] == status["cancel_requested"]
+            assert restored.to_dict()["receipt"] == status["receipt"]
+        finally:
+            release.set()

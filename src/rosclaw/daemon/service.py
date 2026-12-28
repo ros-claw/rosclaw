@@ -122,6 +122,15 @@ class ControlPlaneError(RuntimeError):
 
 
 @dataclass
+class _Cancellation:
+    """Join concurrent callers and keep a terminal append behind cancellation."""
+
+    done: threading.Event = field(default_factory=threading.Event)
+    requested: bool = False
+    write_failed: bool = False
+
+
+@dataclass
 class _ActionJob:
     action: ActionEnvelope
     peer: PeerCredentials
@@ -159,8 +168,7 @@ class _ActionJob:
     publication_rejection: str | None = None
     publication_sent: bool = False
     cancel_requested: bool = False
-    cancel_write: threading.Event | None = None
-    cancel_write_failed: bool = False
+    cancellation: _Cancellation | None = None
     finishing: bool = False
     committing: bool = False
     starting: bool = False
@@ -346,6 +354,9 @@ class DaemonControlPlane:
             max_workers=max(1, max_workers),
             thread_name_prefix="rosclawd-action",
         )
+        # A stuck adapter may occupy at most one slot per cancellation. Never
+        # enqueue behind it or consume a slot in the executor or E-stop path.
+        self._cancel_slots = threading.BoundedSemaphore(max(1, max_workers))
         self._queue_capacity = queue_capacity
         self._max_retained_actions = max(
             queue_capacity,
@@ -2765,73 +2776,119 @@ class DaemonControlPlane:
                     "state": job.state,
                     "message": "Action is already terminal.",
                 }
-            persist_cancel = (
-                job.state == "RUNNING"
+            attempt = job.cancellation
+            leader = (
+                attempt is None
+                and job.state == "RUNNING"
                 and job.terminal_override is None
                 and not job.cancel_requested
                 and not job.finishing
-                and (
-                    not job.executor_dispatch_started
-                    or self.runtime.action_gateway.cancel_admitted(
-                        job.action.action_id, job.envelope_digest
-                    )
-                    or (
-                        job.action.capability_id in self._publication_capabilities
-                        and job.action.execution_mode is ExecutionMode.REAL
-                        and not job.publication_sent
-                    )
-                )
             )
-            if persist_cancel:
-                job.cancel_requested = True
-                job.cancel_write = threading.Event()
-            pending = job.cancel_write
-            if not queued and pending is None:
-                return {
-                    "action_id": action_id,
-                    "cancelled": False,
-                    "state": job.state,
-                    "code": "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP",
-                    "message": (
-                        "The action has started. Cancellation is not reported as a physical stop; "
-                        "use emergency_stop when motion may be active."
-                    ),
-                }
+            if leader:
+                # The reservation fences new dispatch and first publication
+                # immediately. Only an accepted request goes into the ledger.
+                attempt = job.cancellation = _Cancellation()
+                signal = job.executor_dispatch_started
         if queued:
             assert job.terminal_override is not None
             self._reject(job, *job.terminal_override)
             return self._queued_cancel_result(job)
-        assert pending is not None
-        # Signal and fence the executor first. A stalled journal must not hold
-        # the scheduler lock or allow the terminal record to overtake cancel.
-        if persist_cancel:
-            try:
-                if self.ledger is not None:
-                    self.ledger.append(
-                        "ACTION_CANCEL_REQUESTED",
-                        entity_kind="ACTION",
-                        entity_id=action_id,
-                        payload={"lease_checkpoint": job.lease_checkpoint()},
-                    )
-            except Exception as exc:  # noqa: BLE001
-                job.cancel_write_failed = True
-                self._fail_action_write(job, exc, "Action cancellation could not be persisted.")
-            finally:
-                pending.set()
-        else:
-            pending.wait()
-        if job.cancel_write_failed:
-            raise ControlPlaneError(
-                "LEDGER_UNAVAILABLE", "rosclawd could not record the active cancellation request."
-            )
+        if attempt is not None:
+            if leader:
+                try:
+                    self._cancel_running(job, attempt, signal)
+                finally:
+                    attempt.done.set()
+            else:
+                attempt.done.wait()
+            if attempt.write_failed:
+                raise ControlPlaneError(
+                    "LEDGER_UNAVAILABLE",
+                    "rosclawd could not record the active cancellation request.",
+                )
+            if attempt.requested:
+                return {
+                    "action_id": action_id,
+                    "cancel_requested": True,
+                    "cancelled": False,
+                    "state": "RUNNING",
+                    "physical_stop_observed": False,
+                    "message": "Cancellation requested. Read the terminal receipt for evidence.",
+                }
         return {
             "action_id": action_id,
-            "cancel_requested": True,
             "cancelled": False,
             "state": "RUNNING",
-            "physical_stop_observed": False,
-            "message": "Cancellation requested. Read the terminal receipt for evidence.",
+            "code": "ACTIVE_ACTION_REQUIRES_EMERGENCY_STOP",
+            "message": "Cancellation unconfirmed. Use emergency_stop if motion may be active.",
         }
+
+    def _signal_cancel(self, job: _ActionJob) -> bool | None:
+        """Return False only for a definite refusal. Silence is an unknown outcome."""
+        if not self._cancel_slots.acquire(blocking=False):
+            return None
+        result: Future[bool | None] = Future()
+        deadline = time.monotonic() + 0.25
+
+        def signal() -> None:
+            reply = None
+            try:
+                if time.monotonic() < deadline:
+                    reply = self.runtime.action_gateway.cancel_admitted(
+                        job.action.action_id, job.envelope_digest
+                    )
+            except Exception:
+                logger.exception("Executor cancellation failed for %s", job.action.action_id)
+            finally:
+                self._cancel_slots.release()
+                result.set_result(reply if time.monotonic() < deadline else None)
+
+        try:
+            threading.Thread(target=signal, name="rosclawd-cancel", daemon=True).start()
+        except RuntimeError:
+            self._cancel_slots.release()
+            return None
+        try:
+            return result.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            return None
+
+    def _cancel_running(self, job: _ActionJob, attempt: _Cancellation, signal: bool) -> None:
+        """Signal without the scheduler lock. Reserve a durable record only on acceptance."""
+        accepted = self._signal_cancel(job) if signal else True
+        with self._lock:
+            if accepted is None:
+                if job.terminal_override is None:
+                    job.terminal_override = (
+                        ActionState.FAILED,
+                        "ACTION_CANCEL_UNCONFIRMED",
+                        "The executor did not confirm the cancellation request.",
+                    )
+            elif accepted or (
+                job.action.capability_id in self._publication_capabilities
+                and job.action.execution_mode is ExecutionMode.REAL
+                and not job.publication_sent
+            ):
+                job.cancel_requested = attempt.requested = True
+                checkpoint = job.lease_checkpoint()
+            else:
+                # An executor may support cancellation only after goal handoff.
+                job.cancellation = None
+                return
+        if accepted is None:
+            self._stop_overridden_action(job, "cancellation could not be confirmed")
+            return
+        try:
+            if self.ledger is not None:
+                self.ledger.append(
+                    "ACTION_CANCEL_REQUESTED",
+                    entity_kind="ACTION",
+                    entity_id=job.action.action_id,
+                    payload={"lease_checkpoint": checkpoint},
+                )
+        except Exception as exc:  # noqa: BLE001
+            attempt.write_failed = True
+            self._fail_action_write(job, exc, "Action cancellation could not be persisted.")
 
     @staticmethod
     def _queued_cancel_result(job: _ActionJob) -> dict[str, Any]:
@@ -3162,7 +3219,7 @@ class DaemonControlPlane:
             receipt_payload = receipt.to_dict()
         with self._lock:
             job.finishing = True
-            pending_cancel = job.cancel_write
+            pending_cancel = job.cancellation
             if job.executor_dispatch_started and job.terminal_override is None:
                 job.terminal_override = self._interruption(job, utc_now(), time.monotonic())
             overridden = job.terminal_override is not None
@@ -3196,7 +3253,7 @@ class DaemonControlPlane:
             if needs_review:
                 self._supervision_state = SupervisionState.ESTOPPED
             unverified_cancel = (
-                job.cancel_requested
+                (job.cancel_requested or pending_cancel is not None)
                 and job.executor_dispatch_started
                 and action.execution_mode is ExecutionMode.REAL
                 and receipt_payload.get("final_state") not in {"COMPLETED", "CANCELLED"}
@@ -3209,13 +3266,17 @@ class DaemonControlPlane:
                 if needs_review
                 else "active cancellation could not be verified"
             )
-            stop = self._request_safety_stop(f"action {action.action_id} {reason}")
+            self._stop_overridden_action(job, reason)
             receipt.verification_result = {
                 **(receipt_payload.get("verification_result") or {}),
-                "emergency_stop": stop,
+                "emergency_stop": job.stop_receipt
+                or {
+                    "final_status": "UNKNOWN",
+                    "physical_stop_observed": False,
+                },
             }
         if pending_cancel is not None:
-            pending_cancel.wait()
+            pending_cancel.done.wait()
         with self._lock:
             if job.terminal_override is not None:
                 self._apply_terminal_override(job, receipt)
@@ -3312,7 +3373,7 @@ class DaemonControlPlane:
                 "DAEMON_STOPPING",
                 "rosclawd is stopping. No executor was dispatched.",
             )
-        if job.cancel_requested:
+        if job.cancellation is not None or job.cancel_requested:
             return (
                 ActionState.CANCELLED,
                 "ACTION_CANCELLED_BEFORE_DISPATCH",
@@ -3570,6 +3631,7 @@ class DaemonControlPlane:
                     action.execution_mode is not ExecutionMode.REAL
                     or job.state != "RUNNING"
                     or job.terminal_override is not None
+                    or job.cancellation is not None
                     or job.cancel_requested
                     or job.finishing
                     or job.session_lost
@@ -3733,7 +3795,9 @@ class DaemonControlPlane:
             finally:
                 done.set()
 
-    def _stop_overridden_action(self, job: _ActionJob) -> None:
+    def _stop_overridden_action(
+        self, job: _ActionJob, reason: str = "terminated by rosclawd watchdog"
+    ) -> None:
         with self._lock:
             if job.stop_requested:
                 leader = False
@@ -3753,9 +3817,7 @@ class DaemonControlPlane:
                     "emergency_stop_latched": True,
                 }
             else:
-                receipt = self._request_safety_stop(
-                    f"action {job.action.action_id} terminated by rosclawd watchdog"
-                )
+                receipt = self._request_safety_stop(f"action {job.action.action_id} {reason}")
             with self._lock:
                 job.stop_receipt = receipt
         finally:

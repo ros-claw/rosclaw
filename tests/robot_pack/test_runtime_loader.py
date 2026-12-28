@@ -2443,3 +2443,38 @@ def test_signed_pack_runs_through_daemon_permit_and_canonical_receipt(
     assert receipt_ok, receipt_message
     assert daemon_status["hardware_actions_executed"] == 1
     assert daemon_status["permits"]["consumed_actions"] == 1
+
+
+def test_busy_worker_drops_heartbeat_without_delaying_the_watchdog(tmp_path):
+    """Creating or cleaning up a worker must not extend any action's supervision."""
+    import struct
+
+    instance, source = _limo_instance(tmp_path)
+    executor = LimoNavigationExecutor(
+        instance,
+        adapter_source=source,
+        active_cancel_supported=True,
+    )
+    read_fd, write_fd = os.pipe()
+    try:
+        os.set_blocking(read_fd, False)
+        os.set_blocking(write_fd, False)
+        executor._active_worker = SimpleNamespace(
+            action_id="fixture", supervision_fd=write_fd, stop_requested_at=None
+        )
+        with ThreadPoolExecutor(max_workers=1) as pool, executor._worker_lock:
+            blocked = pool.submit(executor.report_action_supervision, "fixture", 100.0)
+            assert blocked.result(timeout=0.5) is None
+        executor.report_action_supervision("unrelated", 101.0)
+        with pytest.raises(BlockingIOError):
+            os.read(read_fd, 8)
+        executor.report_action_supervision("fixture", 102.0)
+        assert os.read(read_fd, 8) == struct.pack("!d", 102.0)
+        executor._active_worker.stop_requested_at = 103.0
+        executor.report_action_supervision("fixture", 104.0)
+        with pytest.raises(BlockingIOError):
+            os.read(read_fd, 8)
+    finally:
+        executor._active_worker = None
+        os.close(write_fd)
+        os.close(read_fd)

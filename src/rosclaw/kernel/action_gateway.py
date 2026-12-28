@@ -165,9 +165,9 @@ class ActionGateway:
         if isinstance(snapshot, ExecutionReceipt):
             return False
         request, digest = snapshot
-        return self.cancel_admitted(request.action_id, digest)
+        return self.cancel_admitted(request.action_id, digest) is True
 
-    def cancel_admitted(self, action_id: str, envelope_digest: str) -> bool:
+    def cancel_admitted(self, action_id: str, envelope_digest: str) -> bool | None:
         """Use the daemon's already bound digest without serializing under its lock."""
         with self._lock:
             flight = self._inflight.get(action_id)
@@ -178,7 +178,10 @@ class ActionGateway:
             ):
                 return False
         cancel = getattr(flight.executor, "request_cancel", None)
-        return callable(cancel) and cancel(action_id) is True
+        if not callable(cancel):
+            return False
+        response = cancel(action_id)
+        return response if isinstance(response, bool) else None
 
     def discard_receipt(self, action_id: str) -> bool:
         """Discard one terminal in-memory receipt after external retention."""

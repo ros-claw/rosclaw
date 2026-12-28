@@ -988,8 +988,12 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
         return True
 
     def report_action_supervision(self, action_id: str, checked_at: float) -> None:
-        """Forward the daemon's latest safety check to its exact active worker."""
-        with self._worker_lock:
+        """Forward a current safety check without blocking the daemon watchdog."""
+        # Process creation and teardown own this lock. Drop a busy tick rather
+        # than delay other actions or send an old check when the lock clears.
+        if not self._worker_lock.acquire(blocking=False):
+            return
+        try:
             worker = self._active_worker
             if (
                 worker is None
@@ -1002,6 +1006,8 @@ class LimoNavigationExecutor(_LimoFixedWorkerExecutor):
             # A non-reading worker cannot extend the previous timestamp.
             with contextlib.suppress(BlockingIOError, BrokenPipeError):
                 os.write(worker.supervision_fd, struct.pack("!d", checked_at))
+        finally:
+            self._worker_lock.release()
 
     def _run_worker(self, action: ActionEnvelope) -> subprocess.CompletedProcess[str]:
         if not self._active_cancel_supported:

@@ -821,7 +821,7 @@ class RosCoverageSimulationExecutor:
     def request_cancel(self, action_id: str) -> bool:
         """Signal only a dispatched, still active navigation-only SIM goal.
 
-        The daemon calls this while holding the job lock. The executor thread
+        The daemon signals outside the scheduler lock. The executor thread
         owns transport I/O, lease revocation and verification of the result.
         """
         with self._cancel_lock:
