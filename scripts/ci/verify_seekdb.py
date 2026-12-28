@@ -9,6 +9,7 @@ from pathlib import Path
 
 SQL = "tests.integration.seekdb.test_sql_concurrency"
 ROLES = "tests.integration.seekdb.test_fact_roles"
+ISOLATION = (ROLES, "test_candidate_authority_isolation")
 CONSUMER = {
     (SQL, f"test_fact_consumer_dies_after_sql_commit[{feed}]")
     for feed in ("receipt", "recording")
@@ -30,6 +31,7 @@ REQUIRED = {
     ("tests.storage.test_practice_legacy", "test_legacy_practice_replay_keeps_scope_and_outcome"),
     (SQL, "test_immutable_fact_conflict_rolls_back_sibling_writes"),
     PROJECTION,
+    ISOLATION,
     *CONSUMER,
     *RECOVERY,
     *RESTORE,
@@ -65,6 +67,35 @@ REQUIRED = {
         for fault in ("damaged-fixture", "damaged-simulation", "duplicate-view", "second-source")
     ),
 }
+
+
+def _check_isolation(case: ET.Element) -> None:
+    """Require two actual database principals, protected rows and every denied operation."""
+    props = case.findall("properties/property")
+    values = {p.get("name"): p.get("value", "") for p in props}
+    protected = ("daemon_receipt_facts", "practice_recording_facts", "truth", "permits")
+
+    def denied(role: str, *other: str) -> bool:
+        operations = (*protected, *other)
+        checks = values.get(f"{role}_denied", "").split(",")
+        return len(checks) == len(operations) and all(
+            re.fullmatch(f"{name}=(1044|1142|1143)", result)
+            for name, result in zip(operations, checks, strict=True)
+        )
+
+    if not (
+        len(props) == len(values)
+        and values.get("attempts") == values.get("reviewed") == "1"
+        and all(
+            re.fullmatch("[0-9a-f]{64}", values.get(key, ""))
+            for key in ("author_id", "judge_id", "before_sha256")
+        )
+        and values["author_id"] != values["judge_id"]
+        and values["before_sha256"] == values.get("after_sha256")
+        and denied("author", "answers", "grade")
+        and denied("judge", "attempt")
+    ):
+        raise ValueError("missing or inconsistent candidate authority isolation evidence")
 
 
 def _check_recovery(case: ET.Element, feed: str) -> None:
@@ -128,6 +159,8 @@ def verify(report: Path) -> None:
         raise ValueError(f"SeekDB gate incomplete. {missing=}, {repeated=}, {incomplete=}")
     for case in cases:
         key = case.get("classname", ""), case.get("name", "")
+        if key == ISOLATION:
+            _check_isolation(case)
         if key == PROJECTION or key in CONSUMER:
             props = case.findall("properties/property")
             values = {p.get("name"): p.get("value") for p in props}

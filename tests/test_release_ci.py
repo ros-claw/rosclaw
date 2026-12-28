@@ -160,6 +160,22 @@ def _passing_engine_report():
     suite = ET.SubElement(root, "testsuite")
     for module, name in sorted(REQUIRED):
         case = ET.SubElement(suite, "testcase", classname=module, name=name)
+        if name == "test_candidate_authority_isolation":
+            props = ET.SubElement(case, "properties")
+            common = (
+                "daemon_receipt_facts=1142,practice_recording_facts=1142,truth=1142,permits=1142"
+            )
+            for key, value in {
+                "author_id": "d" * 64,
+                "judge_id": "e" * 64,
+                "attempts": "1",
+                "reviewed": "1",
+                "author_denied": common + ",answers=1142,grade=1142",
+                "judge_denied": common + ",attempt=1142",
+                "before_sha256": "a" * 64,
+                "after_sha256": "a" * 64,
+            }.items():
+                ET.SubElement(props, "property", name=key, value=value)
         if name.startswith("test_fact_consumer_dies_after_sql_commit["):
             props = ET.SubElement(case, "properties")
             for key, value in {
@@ -243,6 +259,7 @@ def test_seekdb_gate_requires_each_critical_case_once(tmp_path, mode):
     assert any("knowledge_usage_ledger_failure" in case.get("name") for case in suite)
     assert any("stop_and_ledger_replay" in case.get("name") for case in suite)
     assert any("exact_receipt_isolation" in case.get("name") for case in suite)
+    assert ("tests.integration.seekdb.test_fact_roles", "test_candidate_authority_isolation") in REQUIRED
     ET.ElementTree(root).write(report)
     verify(report)
     case = suite[0]
@@ -420,4 +437,45 @@ def test_seekdb_gate_rejects_missing_or_changed_consumer_recovery(tmp_path, feed
     report = tmp_path / "wrong-recovery.xml"
     ET.ElementTree(root).write(report)
     with pytest.raises(ValueError, match="consumer"):
+        verify(report)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("judge_id", "d" * 64),
+        ("author_id", ""),
+        ("judge_id", "private"),
+        ("author_id", "duplicate"),
+        ("attempts", "0"),
+        ("reviewed", "0"),
+        ("author_denied", ""),
+        ("judge_denied", "duplicate"),
+        ("author_denied", "receipt,recording"),
+        ("judge_denied", "bad-code"),
+        ("before_sha256", "abc"),
+        ("after_sha256", "b" * 64),
+        ("after_sha256", "duplicate"),
+    ],
+)
+def test_seekdb_gate_requires_role_isolation_evidence(tmp_path, field, bad):
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import verify
+
+    root, suite = _passing_engine_report()
+    case = next(item for item in suite if item.get("name") == "test_candidate_authority_isolation")
+    props = case.find("properties")
+    item = next(p for p in props if p.get("name") == field)
+    if not bad:
+        props.remove(item)
+    elif bad == "duplicate":
+        props.append(deepcopy(item))
+    elif bad == "bad-code":
+        item.set("value", item.get("value").replace("1142", "1062"))
+    else:
+        item.set("value", bad)
+    report = tmp_path / "roles.xml"
+    ET.ElementTree(root).write(report)
+    with pytest.raises(ValueError, match="authority isolation"):
         verify(report)

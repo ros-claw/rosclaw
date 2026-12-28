@@ -465,3 +465,109 @@ def test_recheck_reader_access_and_record_version(roles, change, mode, monkeypat
     finally:
         index.disconnect()
         source.disconnect()
+
+
+def test_candidate_authority_isolation(roles, record_property):
+    """C28. A trial can submit a proposal, never its grade or a new authority."""
+    import hashlib
+
+    import pymysql
+
+    admin, base, site, owner, author, judge, url = roles
+    # Real receipt/recording tables plus separate, disposable review inputs.
+    admin.execute(f"CREATE DATABASE {site}")
+    for table in ("attempts", "reviews", "truth", "permits"):
+        admin.execute(f"CREATE TABLE {site}.{table} (id INT PRIMARY KEY, value_id INT NOT NULL)")
+    admin.execute(f"INSERT INTO {site}.truth VALUES (1, 7)")
+    admin.execute(f"INSERT INTO {site}.permits VALUES (1, 0)")
+    admin.execute(f"GRANT INSERT ON {site}.attempts TO {author}")
+    admin.execute(f"GRANT SELECT ON {site}.attempts TO {judge}")
+    admin.execute(f"GRANT SELECT ON {site}.truth TO {judge}")
+    admin.execute(f"GRANT INSERT ON {site}.reviews TO {judge}")
+
+    def protected():
+        # Include all fields, not just the ID or the stored content hash.
+        snapshot = {}
+        for table in FACT_TABLES:
+            admin.execute(f"SELECT * FROM {base}.{table} ORDER BY id")
+            snapshot[table] = admin.fetchall()
+            assert len(snapshot[table]) == 1
+        for table in ("truth", "permits"):
+            admin.execute(f"SELECT * FROM {site}.{table} ORDER BY id")
+            snapshot[table] = admin.fetchall()
+            assert len(snapshot[table]) == 1
+        return hashlib.sha256(
+            json.dumps(snapshot, sort_keys=True, default=str).encode()
+        ).hexdigest()
+
+    def identity(cursor, expected):
+        cursor.execute("SELECT CURRENT_USER() AS principal")
+        principal = cursor.fetchone()["principal"]
+        assert principal.split("@", 1)[0] == expected
+        return hashlib.sha256(principal.encode()).hexdigest()
+
+    def denied(cursor, operations):
+        results = []
+        for operation, statement in operations.items():
+            with pytest.raises(pymysql.MySQLError) as error:
+                cursor.execute(statement)
+            code = error.value.args[0]
+            assert code in (1044, 1142, 1143)
+            results.append(f"{operation}={code}")
+        return ",".join(results)
+
+    facts = SeekDBSQLStore(url(owner, base))
+    candidate = SeekDBSQLStore(url(author, site))
+    scorer = SeekDBSQLStore(url(judge, site))
+    try:
+        for table, fact in zip(FACT_TABLES, _facts("Lab"), strict=True):
+            facts.insert(table, fact)
+        before = protected()
+        forbidden = {
+            **{table: f"UPDATE {base}.{table} SET scope_id='Other'" for table in FACT_TABLES},
+            "truth": "UPDATE truth SET value_id=5",
+            "permits": "UPDATE permits SET value_id=1",
+        }
+        with candidate._connection as db, db.cursor() as writer:
+            author_id = identity(writer, author)
+            writer.execute("INSERT INTO attempts VALUES (1, 5)")
+            db.commit()
+            author_denied = denied(
+                writer,
+                {
+                    **forbidden,
+                    "answers": "SELECT * FROM truth",
+                    "grade": "INSERT INTO reviews VALUES (1, 1)",
+                },
+            )
+        with scorer._connection as db, db.cursor() as reader:
+            judge_id = identity(reader, judge)
+            reader.execute(
+                "INSERT INTO reviews SELECT a.id, a.value_id=t.value_id FROM attempts a "
+                "JOIN truth t ON a.id=t.id"
+            )
+            db.commit()
+            judge_denied = denied(
+                reader, {**forbidden, "attempt": "UPDATE attempts SET value_id=7"}
+            )
+        admin.execute(f"SELECT * FROM {site}.attempts")
+        assert admin.fetchall() == ((1, 5),)
+        admin.execute(f"SELECT * FROM {site}.reviews")
+        assert admin.fetchall() == ((1, 0),)
+        after = protected()
+        assert before == after and author_id != judge_id
+        for key, value in {
+            "author_id": author_id,
+            "judge_id": judge_id,
+            "attempts": "1",
+            "reviewed": "1",
+            "author_denied": author_denied,
+            "judge_denied": judge_denied,
+            "before_sha256": before,
+            "after_sha256": after,
+        }.items():
+            record_property(key, value)
+    finally:
+        scorer.disconnect()
+        candidate.disconnect()
+        facts.disconnect()
