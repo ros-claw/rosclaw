@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from rosclaw.memory.seekdb_client import ROSCLAW_STRUCTURED_SCHEMAS, SeekDBSQLStore
+from rosclaw.storage.snapshot_files import OfflineSnapshotError, _offline_sqlite_stamp
 
 
 class LegacyArchive:
@@ -17,17 +18,35 @@ class LegacyArchive:
     _validate_table_and_columns = staticmethod(SeekDBSQLStore._validate_table_and_columns)
 
     def __init__(self, db_path: str):
-        self._db_path = db_path
+        self._db_path = Path(db_path).expanduser().absolute()
+        self._stamp: tuple[int, ...] | None = None
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
 
     def connect(self) -> None:
-        if self._conn is None:
-            path = Path(self._db_path).expanduser().absolute()
-            self._conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA query_only=ON")
-            self._conn.execute("BEGIN")
+        with self._lock:
+            if self._conn is not None:
+                self.verify_snapshot()
+                return
+            try:
+                self._stamp = _offline_sqlite_stamp(self._db_path)
+            except FileNotFoundError as exc:
+                raise sqlite3.OperationalError("legacy archive not found") from exc
+            uri = self._db_path.as_uri() + "?mode=ro&immutable=1"
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("BEGIN")
+                self.verify_snapshot()
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn
+
+    def verify_snapshot(self) -> None:
+        if self._stamp is None or self._stamp != _offline_sqlite_stamp(self._db_path):
+            raise OfflineSnapshotError("SQLite recovery copy changed during inspection")
 
     def is_connected(self) -> bool:
         return self._conn is not None
@@ -37,12 +56,14 @@ class LegacyArchive:
             if self._conn:
                 self._conn.close()
                 self._conn = None
+                self._stamp = None
 
     @property
     def _connection(self) -> Any:
         if self._conn is None:
             self.connect()
         assert self._conn is not None
+        self.verify_snapshot()
         return self._conn
 
     # Columns that are persisted as JSON strings and should be re-hydrated on read.
@@ -98,6 +119,7 @@ class LegacyArchive:
         with self._lock:
             cursor = self._connection.execute(sql, params)
             rows = cursor.fetchall()
+            self.verify_snapshot()
         results = []
         json_columns = self._json_columns(table)
         for row in rows:
@@ -115,22 +137,33 @@ class LegacyArchive:
         sql = f"SELECT COUNT(*) FROM {table}{where}"
         with self._lock:
             cursor = self._connection.execute(sql, params)
-            return cursor.fetchone()[0]
+            count = cursor.fetchone()[0]
+            self.verify_snapshot()
+            return count
 
     def list_tables(self) -> list[str]:
         with self._lock:
-            return [row[0] for row in self._connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
-            )]
+            tables = [
+                row[0]
+                for row in self._connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'"
+                )
+            ]
+            self.verify_snapshot()
+            return tables
 
     def snapshot_rows(self, table: str) -> Iterator[dict[str, Any]]:
         """Export raw cells under the read transaction opened by connect()."""
         self._validate_table_and_columns(table)
-        with self._lock, contextlib.closing(self._connection.execute(
-            f'SELECT * FROM "{table}" ORDER BY id COLLATE BINARY'
-        )) as cursor:
+        with (
+            self._lock,
+            contextlib.closing(
+                self._connection.execute(f'SELECT * FROM "{table}" ORDER BY id COLLATE BINARY')
+            ) as cursor,
+        ):
             for row in cursor:
                 yield dict(row)
+            self.verify_snapshot()
 
     def _where(self, table: str, filters: dict | None) -> tuple[str, list[Any]]:
         self._validate_table_and_columns(table, list(filters or {}))

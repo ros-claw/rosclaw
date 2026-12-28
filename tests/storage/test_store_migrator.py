@@ -545,3 +545,125 @@ def test_legacy_cli_rejects_wrong_bundle_and_unrecognized_sqlite(pair, tmp_path,
     old.unlink()
     assert _dispatch(export) == 1
     assert not old.exists()
+
+
+@pytest.fixture
+def checkpointed_archive(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "recovery" / "old #?.db"
+    path.parent.mkdir()
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("CREATE TABLE benchmarks (id TEXT PRIMARY KEY, score REAL)")
+        db.execute("INSERT INTO benchmarks VALUES ('r', 0.5)")
+    assert list(path.parent.iterdir()) == [path]
+    return path
+
+
+def _export_snapshot(source, bundle):
+    from rosclaw.entrypoint import _dispatch
+
+    return _dispatch(
+        ["db", "legacy-export", "--source-sqlite", str(source), "--bundle", str(bundle)]
+    )
+
+
+def test_checkpointed_export_leaves_source_directory_unchanged(checkpointed_archive, tmp_path):
+    source = checkpointed_archive
+    before = source.read_bytes()
+    for seq in range(2):
+        out = tmp_path / f"out-{seq}"
+        assert _export_snapshot(source, out) == 0
+        assert json.loads((out / "benchmarks.jsonl").read_bytes())["score"] == 0.5
+        assert source.read_bytes() == before
+        assert list(source.parent.iterdir()) == [source]
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-journal", "-shm"])
+@pytest.mark.parametrize("symlink", [False, True])
+def test_export_refuses_journal_without_touching_it(
+    checkpointed_archive, tmp_path, capsys, suffix, symlink
+):
+    source = checkpointed_archive
+    journal = source.with_name(source.name + suffix)
+    if symlink:
+        journal.symlink_to("absent")
+    else:
+        journal.touch()
+    out = tmp_path / "out"
+    assert _export_snapshot(source, out) == 1
+    assert "checkpointed" in capsys.readouterr().err
+    assert not out.exists()
+    assert journal.is_symlink() if symlink else journal.read_bytes() == b""
+    assert set(source.parent.iterdir()) == {source, journal}
+
+
+def test_export_never_skips_committed_wal_rows(checkpointed_archive, tmp_path, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    source = checkpointed_archive
+    before = source.read_bytes()
+    out = tmp_path / "out"
+    with closing(sqlite3.connect(source)) as writer:
+        writer.execute("INSERT INTO benchmarks VALUES ('pending', 0.25)")
+        writer.commit()
+        assert source.read_bytes() == before
+        assert _export_snapshot(source, out) == 1
+        assert "checkpointed" in capsys.readouterr().err
+        assert not out.exists()
+    assert _export_snapshot(source, out) == 0
+    assert json.loads(capsys.readouterr().out)["rows"] == {"benchmarks": 2}
+
+
+@pytest.mark.parametrize("change", ["wal", "edit", "replace"])
+def test_export_does_not_publish_if_frozen_source_changes(
+    checkpointed_archive, tmp_path, capsys, monkeypatch, change
+):
+    from rosclaw.storage.legacy_archive import LegacyArchive
+
+    source = checkpointed_archive
+    original = LegacyArchive.snapshot_rows
+
+    def interrupted(archive, table):
+        yield from original(archive, table)
+        if change == "wal":
+            source.with_name(source.name + "-wal").touch()
+        elif change == "edit":
+            with source.open("ab") as output:
+                output.write(b"changed")
+        else:
+            clone = tmp_path / "new.db"
+            clone.write_bytes(source.read_bytes())
+            clone.replace(source)
+
+    monkeypatch.setattr(LegacyArchive, "snapshot_rows", interrupted)
+    out = tmp_path / "out"
+    assert _export_snapshot(source, out) == 1
+    assert "legacy-export failed" in capsys.readouterr().err
+    assert not out.exists()
+    assert list(tmp_path.iterdir()) == [source.parent]
+
+
+@pytest.mark.parametrize("alias", ["hardlink", "symlink", "ancestor"])
+def test_export_refuses_aliased_archive(tmp_path, checkpointed_archive, alias, capsys):
+    source = checkpointed_archive
+    other = tmp_path / "alias"
+    if alias == "hardlink":
+        other.hardlink_to(source)
+        exposed = source
+    elif alias == "symlink":
+        other.symlink_to(source)
+        exposed = other
+    else:
+        other.symlink_to(source.parent, target_is_directory=True)
+        exposed = other / source.name
+    original = source.read_bytes()
+    out = tmp_path / "out"
+    assert _export_snapshot(exposed, out) == 1
+    assert "recovery copy" in capsys.readouterr().err
+    assert not out.exists()
+    assert source.read_bytes() == original
+    assert list(source.parent.iterdir()) == [source]

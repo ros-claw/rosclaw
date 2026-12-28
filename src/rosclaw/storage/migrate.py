@@ -26,6 +26,7 @@ from rosclaw.memory.seekdb_client import (
 )
 from rosclaw.storage.legacy_archive import LegacyArchive
 from rosclaw.storage.snapshot_files import (
+    OfflineSnapshotError,
     _file_at,
     _new_root,
     _private_file,
@@ -310,6 +311,8 @@ class StoreMigrator:
             if len(encoded) > 1048576:
                 raise ValueError("migration manifest exceeds size budget")
             _write(stage / MANIFEST, encoded)
+            if isinstance(self._store, LegacyArchive):
+                self._store.verify_snapshot()
             _publish(stage, target)
         return manifest
 
@@ -412,7 +415,7 @@ def add_legacy_parsers(subparsers: Any) -> None:
         parser.add_argument("--bundle", type=Path, required=True)
         if command == "legacy-export":
             source = parser.add_mutually_exclusive_group(required=True)
-            source.add_argument("--source-sqlite", type=Path, help="Frozen legacy memory database")
+            source.add_argument("--source-sqlite", type=Path, help="Offline, checkpointed legacy SQLite recovery copy")
             source.add_argument(
                 "--source-seekdb-1-3", action="store_true", help="Read ROSCLAW_LEGACY_SEEKDB_URL"
             )
@@ -436,10 +439,7 @@ def _legacy_command(args: argparse.Namespace) -> int:
         if args.db_command == "legacy-export":
             source: LegacyArchive | SeekDBSQLStore
             if args.source_sqlite:
-                db = args.source_sqlite.expanduser().absolute()
-                if db.resolve(strict=True) != db or not db.is_file():
-                    raise ValueError("expected a frozen regular SQLite file without symlinks")
-                source = LegacyArchive(str(db))
+                source = LegacyArchive(str(args.source_sqlite))
             else:
                 source = _legacy_sql("ROSCLAW_LEGACY_SEEKDB_URL")
             try:
@@ -468,6 +468,6 @@ def _legacy_command(args: argparse.Namespace) -> int:
         }, sort_keys=True))
         return 0
     except (sqlite3.Error, MySQLError, OSError, RuntimeError, TypeError, OverflowError, ValueError) as exc:
-        detail = str(exc) if type(exc) in (ValueError, RestoreBusyError) else storage_error(exc)
+        detail = str(exc) if type(exc) in (ValueError, OfflineSnapshotError, RestoreBusyError) else storage_error(exc)
         print(f"{args.db_command} failed: {detail}", file=sys.stderr)
         return 1

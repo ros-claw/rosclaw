@@ -528,7 +528,7 @@ rosclaw db provision --with-index
 
 # 写入账号，使用已完成录制的实际 ID。
 rosclaw practice ingest-seekdb "$practice_id"
-# 可选，从旧库只读导入 experience_graph。
+# 可选，从已关闭并完成检查点的独立旧库副本只读导入 experience_graph。
 rosclaw memory migrate --source-sqlite "$legacy_path" --json
 
 # 索引维护账号，已有有效记忆后再执行。
@@ -603,6 +603,8 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 
 如需[迁移 1.3 领域数据](INSTALL.md#migrate-a-frozen-rosclaw-13-database)，请冻结源库后使用
 `db legacy-export`，单独保存清单摘要，再以 `db legacy-verify` 离线复核。
+请将原始 SQLite 库和日志一起备份。迁移和兼容查询只读取已完成检查点的独立副本。
+遇到 `-wal`、`-shm` 或 `-journal` 时应在另一份副本上恢复，直接删日志可能丢失已提交的数据。
 用 `db legacy-restore` 恢复到已初始化的空 SeekDB。迁移保留历史引用，原始录制文件需另行复制。
 旧记录没有可核实证据时，系统不会据此增加有效贡献计数。
 

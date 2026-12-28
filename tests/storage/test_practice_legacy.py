@@ -465,3 +465,20 @@ def test_legacy_practice_replay_keeps_scope_and_outcome(
     ):
         c.execute("SELECT id FROM practice_recording_facts")
         assert [row[0] for row in c.fetchall()] == [facts[0]["id"]]
+
+
+def test_inspection_detects_late_journal(tmp_path, monkeypatch, capsys):
+    from rosclaw.practice.storage import legacy
+
+    layout, pid = _snapshot(tmp_path / "archive")
+    original = legacy._stream
+    wal = layout.catalog_db_path.with_name(layout.catalog_db_path.name + "-wal")
+
+    def interrupted(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        wal.touch()
+        return stream
+
+    monkeypatch.setattr(legacy, "_stream", interrupted)
+    _run(capsys, layout, pid, ok=False)
+    assert wal.exists()

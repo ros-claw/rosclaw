@@ -696,7 +696,7 @@ rosclaw db provision --with-index
 
 # Writer role, using the ID of a completed recording.
 rosclaw practice ingest-seekdb "$practice_id"
-# Optional import from a read-only legacy experience_graph archive.
+# Optional import from a closed, checkpointed copy of the legacy experience_graph archive.
 rosclaw memory migrate --source-sqlite "$legacy_path" --json
 
 # Index maintenance role, after active memory items exist.
@@ -805,6 +805,8 @@ and individual event times. SQLite URLs, fixture flags and
 For a [full 1.3 domain migration](INSTALL.md#migrate-a-frozen-rosclaw-13-database),
 use `db legacy-export`, `db legacy-verify` and `db legacy-restore` with a frozen
 source and an empty provisioned SeekDB. Keep the export digest separately.
+SQLite imports and compatibility reads require a checkpointed, standalone
+copy. Preserve the original database and its journal files together.
 The bundle preserves historical references. Transfer raw recordings separately.
 
 Local SQLite transactions remain for action recovery, bounded delivery

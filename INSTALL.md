@@ -601,6 +601,20 @@ Keep the original workspace and its journals offline. Make a recovery copy.
 Use the installed 1.5 CLI with a private parent directory on a local disk.
 Each export needs a new bundle path. Choose **one** source.
 
+For SQLite, stop writers and preserve the original database **with** its
+journals. Work on a separate copy with the matching SQLite tooling. Recover
+pending transactions there, complete a checkpoint and close all connections
+before taking the standalone copy. Never remove a WAL or copy only the main
+file from a live database. A database supplied without its WAL may have
+already lost committed rows, which the importer cannot detect.
+
+Use a regular file without hard links or symbolic links. Keep the directory
+offline throughout the operation. The domain exporter, legacy memory import,
+compatibility archive reader and 1.3 Practice converter reject sibling
+`-wal`, `-shm` or `-journal` files, including empty or dangling links.
+Resolve these on a separate recovery copy. These readers never checkpoint
+the original. Online recording and recovery journals are separate.
+
 ```bash
 mkdir -m 700 ./upgrade
 rosclaw db legacy-export --source-sqlite /offline/knowledge.sqlite --bundle ./upgrade/domain

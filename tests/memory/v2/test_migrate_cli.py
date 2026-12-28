@@ -83,3 +83,45 @@ def test_migrate_missing_db_is_clean_error(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["rosclaw", "memory", "migrate"])
     assert main() == 1
     assert "not found" in capsys.readouterr().err
+
+
+def test_migrate_requires_checkpoint_before_opening_destination(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore
+
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
+    db = tmp_path / "memory.sqlite"
+    _seed_legacy(db)
+    store = MagicMock(spec=SeekDBSQLStore, wraps=InMemoryStructuredStore())
+    monkeypatch.setattr("rosclaw.cli._practice_seekdb_client", lambda args: store)
+    monkeypatch.setattr(
+        sys, "argv", ["rosclaw", "memory", "migrate", "--source-sqlite", str(db), "--json"]
+    )
+    with closing(sqlite3.connect(db)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("UPDATE experience_graph SET instruction='recovered' WHERE id='exp_1'")
+        writer.commit()
+        assert main() != 0
+        assert "checkpointed" in capsys.readouterr().err
+        store.connect.assert_not_called()
+    assert main() == 0
+    assert json.loads(capsys.readouterr().out)["migrated"] == 3
+    assert list(tmp_path.glob("memory.sqlite*")) == [db]
+
+
+def test_migrate_malformed_file_is_clean_error(tmp_path, monkeypatch, capsys):
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    db = tmp_path / "archive"
+    db.write_bytes(b"not a database")
+    store = MagicMock(spec=SeekDBSQLStore)
+    monkeypatch.setattr("rosclaw.cli._practice_seekdb_client", lambda args: store)
+    monkeypatch.setattr(
+        sys, "argv", ["rosclaw", "memory", "migrate", "--source-sqlite", str(db), "--json"]
+    )
+    assert main() == 2
+    assert "legacy memory archive" in capsys.readouterr().err
+    store.connect.assert_not_called()
+    assert db.read_bytes() == b"not a database"

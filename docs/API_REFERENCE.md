@@ -428,7 +428,8 @@ from rosclaw.e_urdf import EUrdfParser   # alias (same class)
 
 Use `rosclaw memory migrate --source-sqlite "$archive" --json` to copy
 `experience_graph` into SeekDB memory items. Keep the original file for
-other tables. The 1.5 SDK has no SQLite writer.
+other tables. Supply a closed, [checkpointed recovery copy](../INSTALL.md#migrate-a-frozen-rosclaw-13-database).
+This command writes memory items only to SeekDB.
 
 ### Issue 4: PraxisEventType enum
 - **Problem**: Tests expected `PraxisEventType.MOVE` but enum didn't exist

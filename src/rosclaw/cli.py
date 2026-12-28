@@ -2881,8 +2881,11 @@ def cmd_memory_migrate(args: argparse.Namespace) -> int:
     Delegates to :meth:`MemoryRepository.migrate_experience_graph`, which is
     idempotent by content-hash dedup — rerunning never duplicates.
     """
+    import sqlite3
+
     from rosclaw.memory.repository import MemoryRepository
     from rosclaw.storage.legacy_archive import LegacyArchive
+    from rosclaw.storage.snapshot_files import OfflineSnapshotError
 
     db_path = Path(args.source_sqlite).expanduser() if args.source_sqlite else _memory_db_path()
     if not db_path.exists():
@@ -2903,6 +2906,10 @@ def cmd_memory_migrate(args: argparse.Namespace) -> int:
             return 2
         store.connect()
         stats = MemoryRepository(store).migrate_experience_graph(limit=args.limit, source=source)
+    except OfflineSnapshotError as exc:
+        raise StoreConfigurationError(str(exc)) from exc
+    except (OSError, sqlite3.Error) as exc:
+        raise StoreConfigurationError("Could not read the legacy memory archive") from exc
     finally:
         source.disconnect()
         store.disconnect()
@@ -5104,7 +5111,7 @@ def _main() -> int:
     memory_migrate_parser.add_argument(
         "--limit", type=int, default=10_000, help="Max legacy rows to scan"
     )
-    memory_migrate_parser.add_argument("--source-sqlite", help="Read-only legacy experience archive")
+    memory_migrate_parser.add_argument("--source-sqlite", help="Offline, checkpointed legacy experience archive")
     memory_migrate_parser.add_argument("--json", action="store_true", help="JSON output")
 
     from rosclaw.evolution.hardware.cli import add_acceptance_parser

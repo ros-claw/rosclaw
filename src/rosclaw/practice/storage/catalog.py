@@ -542,11 +542,9 @@ class PracticeCatalog:
         if read_only:
             uri = self._db_path.absolute().as_uri() + "?mode=ro"
             if offline_snapshot:
-                for suffix in ("-wal", "-journal", "-shm"):
-                    sidecar = self._db_path.with_name(self._db_path.name + suffix)
-                    if sidecar.exists() or sidecar.is_symlink():
-                        raise ValueError("expected an offline, checkpointed Practice catalog")
-                # The caller pins the complete main file. Never create WAL sidecars.
+                from rosclaw.storage.snapshot_files import _offline_sqlite_stamp
+
+                self._archive_stamp = _offline_sqlite_stamp(self._db_path)
                 uri += "&immutable=1"
             self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         else:
@@ -1376,3 +1374,8 @@ class PracticeCatalog:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
+        if self._offline_snapshot and exc_type is None:
+            from rosclaw.storage.snapshot_files import _offline_sqlite_stamp
+
+            if self._archive_stamp != _offline_sqlite_stamp(self._db_path):
+                raise ValueError("offline Practice catalog changed during inspection")

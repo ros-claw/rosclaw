@@ -10,12 +10,39 @@ import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from io import BufferedReader
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from rosclaw.utils.files import open_directory
 
 _TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}")
+
+
+class OfflineSnapshotError(ValueError):
+    """The supplied recovery copy is not stable or requires journal recovery."""
+
+
+def _offline_sqlite_stamp(path: Path) -> tuple[int, ...]:
+    """Check a trusted, closed recovery copy before using SQLite immutable mode.
+
+    SQLite ignores pending transactions with immutable=1. A WAL, rollback
+    journal or shared memory file therefore invalidates this snapshot, even
+    if empty. Do not open a writer to recover it in place.
+    """
+    path = path.absolute()
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path.resolve(strict=True) != path:
+        raise OfflineSnapshotError("expected a regular SQLite recovery copy without aliases")
+    for suffix in ("-wal", "-journal", "-shm"):
+        try:
+            path.with_name(path.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise OfflineSnapshotError(
+            "expected an offline, checkpointed SQLite copy with no journal files"
+        )
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _token(value: str, name: str) -> str:
@@ -31,7 +58,7 @@ def _check_reference(root: Path, path: Path, reference: str) -> None:
         raise ValueError("catalog file reference does not match the sealed episode")
 
 
-def _file_at(root: Path, path: Path) -> BinaryIO:
+def _file_at(root: Path, path: Path) -> BufferedReader:
     if not path.is_relative_to(root) or path.resolve(strict=True) != path:
         raise ValueError("recording evidence must be an unlinked file under the data root")
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
@@ -45,7 +72,7 @@ def _file_at(root: Path, path: Path) -> BinaryIO:
 
 
 @contextmanager
-def _stable_file(root: Path, path: Path) -> Iterator[tuple[BinaryIO, int]]:
+def _stable_file(root: Path, path: Path) -> Iterator[tuple[BufferedReader, int]]:
     with _file_at(root, path) as handle:
         before = os.fstat(handle.fileno())
         yield handle, before.st_size

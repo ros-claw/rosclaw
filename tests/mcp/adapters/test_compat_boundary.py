@@ -298,3 +298,26 @@ def test_status_pairs_each_blocker_with_safe_observed_value():
     }
     assert "private" not in str(result)
     assert result["usable_for_real_execution"] is False
+
+
+async def test_compat_archive_does_not_create_or_ignore_journals(client, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from tests.legacy_archive import seed_archive
+
+    path = tmp_path / "data/memory/knowledge.sqlite"
+    seed_archive(path, "experience_graph", [])
+    with closing(sqlite3.connect(path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute(
+            "INSERT INTO experience_graph(id, robot_id, event_type, timestamp) "
+            "VALUES ('item','other','test',1)"
+        )
+        writer.commit()
+        with pytest.raises(MCPError) as exc:
+            await client.query_memory("inspect")
+        assert exc.value.code == "MEMORY_QUERY_FAILED"
+        assert exc.value.details["usable_for_real_execution"] is False
+    assert (await client.query_memory("inspect"))["count"] == 0
+    assert list(path.parent.iterdir()) == [path]

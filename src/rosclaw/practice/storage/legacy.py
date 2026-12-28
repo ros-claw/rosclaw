@@ -470,7 +470,11 @@ def _prepare(
     paths = recovery._paths(copy, pid, sid, eid)
     if mcap:
         _copy_asset(
-            root, layout.mcap_path(pid).relative_to(root).as_posix(), *mcap, paths["events_mcap"]
+            root,
+            layout.mcap_path(pid).relative_to(root).as_posix(),
+            mcap[0],
+            mcap[1],
+            paths["events_mcap"],
         )
     manifest.update(
         episode_id=eid,
