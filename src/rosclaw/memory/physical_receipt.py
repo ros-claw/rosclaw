@@ -15,11 +15,11 @@ from rosclaw_receipts.physical import (
     FAMILY,
     MAX_BATCH,
     PROJECTION,
-    REQUEST,
     RESULTS,
     SOURCE_TYPE,
     HistoricalReceipt,
     HistorySelector,
+    ReaderRequest,
     ReceiptLocator,
     contract_digest,
     validate_powercontext_scope,
@@ -111,7 +111,10 @@ def main(argv: list[str] | None = None) -> int:
         payload = sys.stdin.buffer.read(1024 * MAX_BATCH + 1)
         if len(payload) > 1024 * MAX_BATCH:
             return 2
-        request = REQUEST.validate_json(payload)
+        message = ReaderRequest.model_validate_json(payload)
+        if message.contract != contract_digest(Path(rosclaw_receipts.__file__).parent):
+            return 2
+        request = message.request
         store = SeekDBSQLStore(url, pool_size=1, connect_timeout=2, read_timeout=2)
         try:
             if isinstance(request, HistorySelector):

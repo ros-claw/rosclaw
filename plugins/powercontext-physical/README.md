@@ -48,6 +48,12 @@ reader. This check runs the reader in isolated mode with an empty
 environment and closed input. It does not connect to SeekDB. A missing,
 older or incompatible reader fails activation. If a replacement fails,
 check the version digests since the previous version can remain active.
+After activation, each batch and latest-receipt request includes the
+plugin contract digest. The reader verifies it before opening a database
+connection. A mismatched deployment can interrupt search or capture
+even when the server still lists both plugins as loaded. Check the
+viewer probe again after any in-place reader change.
+
 To roll back, restore the previous reader and both matching exports
 together. Recheck the known receipt as a viewer before routing prompts.
 The digest checks deployment consistency. It cannot authenticate a reader

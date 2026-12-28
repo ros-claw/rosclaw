@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -89,6 +90,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
     from rosclaw.contracts.physical_memory import (
         EpisodeSearch,
         PhysicalMemoryQuery,
+        ProcedureSelector,
         RecordingSearch,
         RecordingStreams,
         RecordingWindow,
@@ -124,10 +126,10 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
                 if args.recording_search is not None
                 else None
             ),
-            procedure={
-                "skill_id": args.skill_id,
-                "body_snapshot_hash": args.body_snapshot_hash,
-            }
+            procedure=ProcedureSelector(
+                skill_id=args.skill_id,
+                body_snapshot_hash=args.body_snapshot_hash,
+            )
             if args.skill_id is not None or args.body_snapshot_hash is not None
             else None,
             compare_current_body=args.compare_current_body,
@@ -167,7 +169,7 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
 
         # Each bounded reader closes its own connection even when the response deadline passed.
         @contextlib.contextmanager
-        def _connection(self):
+        def _connection(self) -> Iterator[SeekDBSQLStore]:
             store = SeekDBSQLStore(
                 self.url,
                 pool_size=1,
@@ -180,33 +182,44 @@ def query_configured_physical_memory(query: PhysicalMemoryQuery) -> dict[str, An
             finally:
                 store.disconnect()
 
-        def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
+        def read_receipt_facts(self, filters: dict[str, str]) -> list[dict[str, Any]]:
             with self._connection() as store:
                 return store.read_receipt_facts(filters)
 
         def recent_recordings(
             self, *, scope_id: str, body_id: str, limit: int, domains: tuple[str, ...]
-        ) -> list[dict]:
+        ) -> list[dict[str, Any]]:
             with self._connection() as store:
-                return store.recent_recordings(scope_id=scope_id, body_id=body_id, limit=limit, domains=domains)
+                return store.recent_recordings(
+                    scope_id=scope_id, body_id=body_id, limit=limit, domains=domains
+                )
 
         def find_practice_recordings(
             self, *, scope_id: str, body_id: str, practice_id: str, domains: tuple[str, ...]
-        ) -> list[dict]:
+        ) -> list[dict[str, Any]]:
             with self._connection() as store:
                 return store.find_practice_recordings(
                     scope_id=scope_id, body_id=body_id, practice_id=practice_id, domains=domains
                 )
 
-        def read_practice_recording_fact(self, *, scope_id: str, fact_id: str) -> dict | None:
+        def read_practice_recording_fact(
+            self, *, scope_id: str, fact_id: str
+        ) -> dict[str, Any] | None:
             with self._connection() as store:
                 return store.read_practice_recording_fact(scope_id=scope_id, fact_id=fact_id)
 
         def search_receipt_facts(
-            self, filters: dict[str, str], *, not_before: str | None, limit: int, before: str | None = None
-        ) -> list[dict]:
+            self,
+            filters: dict[str, str],
+            *,
+            not_before: str | None,
+            limit: int,
+            before: str | None = None,
+        ) -> list[dict[str, Any]]:
             with self._connection() as store:
-                return store.search_receipt_facts(filters, not_before=not_before, before=before, limit=limit)
+                return store.search_receipt_facts(
+                    filters, not_before=not_before, before=before, limit=limit
+                )
 
     result = build_retrieval_facade().retrieve_physical(
         query,
@@ -313,7 +326,8 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     from rosclaw.kernel.contracts import EvidenceDomain
 
     p = memory_subparsers.add_parser(
-        "powercontext-plugins", help="Print the bundled physical Source and Artifact plugin directory"
+        "powercontext-plugins",
+        help="Print the bundled physical Source and Artifact plugin directory",
     )
     p.add_argument(
         "--export",
@@ -352,17 +366,29 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     p.add_argument("--purpose", choices=["DIAGNOSIS", "HISTORY", "PLAN"], default="DIAGNOSIS")
     p.add_argument("--action-id")
     p.add_argument(
-        "--include-powercontext", action="store_true",
+        "--include-powercontext",
+        action="store_true",
         help="Verify a PowerContext artifact for --action-id or the first returned --episode-search hit",
     )
-    p.add_argument("--episode-search", help="JSON search by capability_id, final_state, fault_code and [not_before, before)")
     p.add_argument(
-        "--recent-recordings", action="store_true", help="Find recording IDs with --domain UNKNOWN or FIXTURE"
+        "--episode-search",
+        help="JSON search by capability_id, final_state, fault_code and [not_before, before)",
     )
-    p.add_argument("--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN or FIXTURE")
-    p.add_argument("--practice-id", help="Exact capture batch name, requiring --domain UNKNOWN or FIXTURE")
     p.add_argument(
-        "--recording-streams", nargs="?", const="{}",
+        "--recent-recordings",
+        action="store_true",
+        help="Find recording IDs with --domain UNKNOWN or FIXTURE",
+    )
+    p.add_argument(
+        "--recording-id", help="Sealed Practice fact ID, requiring --domain UNKNOWN or FIXTURE"
+    )
+    p.add_argument(
+        "--practice-id", help="Exact capture batch name, requiring --domain UNKNOWN or FIXTURE"
+    )
+    p.add_argument(
+        "--recording-streams",
+        nargs="?",
+        const="{}",
         help='List verified recording windows. To page backwards supply {"end_ns":"..."}',
     )
     p.add_argument("--recording-window", help="JSON selector for an exact MCAP window")
@@ -400,4 +426,5 @@ def dispatch_physical_memory_argv(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="rosclaw memory")
     add_physical_memory_parsers(parser.add_subparsers(required=True))
     args = parser.parse_args(argv)
-    return args.v2_handler(args)
+    handler: Callable[[argparse.Namespace], int] = args.v2_handler
+    return handler(args)

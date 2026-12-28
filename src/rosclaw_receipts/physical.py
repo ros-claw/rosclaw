@@ -113,7 +113,7 @@ class HistoricalReceipt(ReceiptLocator):
         return value
 
     @classmethod
-    def from_history(cls, report: dict) -> HistoricalReceipt:
+    def from_history(cls, report: dict[str, Any]) -> HistoricalReceipt:
         receipt, evidence = report["value"], report["evidence"]
         return cls(
             scope_id=evidence["scope_id"],
@@ -135,7 +135,7 @@ class HistoricalReceipt(ReceiptLocator):
         return hashlib.sha256(f"{FAMILY}\0{self.evidence_id}\0".encode()).hexdigest()
 
     @property
-    def direct_lineage(self) -> dict:
+    def direct_lineage(self) -> dict[str, list[dict[str, str]]]:
         return {
             "sources": [{"source_type": SOURCE_TYPE, "source_id": self.source_id}],
             "artifacts": [],
@@ -167,9 +167,16 @@ class HistorySelector(BaseModel):
 
 MAX_BATCH = 50
 LocatorBatch = Annotated[list[ReceiptLocator], Field(min_length=1, max_length=MAX_BATCH)]
-REQUEST = TypeAdapter(LocatorBatch | HistorySelector)
 RESULTS = TypeAdapter(list[HistoricalReceipt | None])
 _UNAVAILABLE = "The physical receipt store is unavailable"
+
+
+class ReaderRequest(BaseModel):
+    """Bind each read to the plugin contract, even after a reader replacement."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    contract: Digest
+    request: LocatorBatch | HistorySelector
 
 
 def contract_digest(root: Path) -> str:
@@ -219,10 +226,11 @@ def _read_core(
     if not os.path.isabs(python) or not scope or not url or not 1 <= count <= MAX_BATCH:
         raise ReceiptStoreUnavailableError(_UNAVAILABLE)
     try:
+        message = ReaderRequest(contract=contract_digest(Path(__file__).parent), request=request)
         result = subprocess.run(
             [python, "-I", "-B", "-m", "rosclaw.memory.physical_receipt"],
             env={"ROSCLAW_MEMORY_SCOPE": scope, "ROSCLAW_MEMORY_SEEKDB_URL": url},
-            input=REQUEST.dump_json(request),
+            input=message.model_dump_json().encode(),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=3 if interactive else min(8 + count * 2, 50),

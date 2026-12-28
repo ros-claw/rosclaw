@@ -490,6 +490,9 @@ On PowerContext 1.6.2, the bundled plugins check the portable receipt
 contract against the isolated Core reader before activation. If a replacement
 fails to load, verify the installed reader and both plugin digests. Even
 after activation a worker can restart or lose access to its database.
+Each read checks the plugin contract again before opening SeekDB.
+Roll back both plugins and the Core reader together, then repeat the
+viewer probe before using history.
 The usual history command can return
 partial SQL evidence with exit code zero. Its exact link check reads the
 artifact, captured Source and governance directly. A verified link alone cannot
