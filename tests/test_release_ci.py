@@ -211,6 +211,10 @@ def test_seekdb_gate_requires_each_critical_case_once(tmp_path, mode):
             f"test_live_fact_followers_recover_without_manual_flush[{feed}]",
         ) in REQUIRED
     assert any("immutable_fact_conflict" in case.get("name") for case in suite)
+    assert (
+        "tests.integration.seekdb.test_sql_concurrency",
+        "test_domain_13_requires_all_historical_tables_and_version_checksums",
+    ) in REQUIRED
     assert any("knowledge_usage_proof_survives_upgrade_and_restore" in case.get("name") for case in suite)
     assert any("knowledge_usage_filters_retain_opaque_identities" in case.get("name") for case in suite)
     assert any("knowledge_usage_ledger_failure" in case.get("name") for case in suite)

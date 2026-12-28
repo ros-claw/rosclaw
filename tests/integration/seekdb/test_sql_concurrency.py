@@ -17,6 +17,15 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture
 def store():
+    yield from _disposable_store()
+
+
+@pytest.fixture
+def migration_target():
+    yield from _disposable_store()
+
+
+def _disposable_store():
     port = os.getenv("ROSCLAW_TEST_SEEKDB_RESTORE_PORT")
     if not port:
         pytest.skip("requires a disposable SeekDB server")
@@ -1583,8 +1592,13 @@ def test_domain_conflicting_restore_cannot_modify_any_table(store, tmp_path):
     assert store.count("benchmarks") == 0 and store.query("robots")[0]["name"] == "other"
 
 
-def test_domain_13_requires_all_historical_tables_and_version_checksums(store, tmp_path):
-    from rosclaw.storage.migrate import StoreMigrator
+def test_domain_13_requires_all_historical_tables_and_version_checksums(
+    store, migration_target, tmp_path
+):
+    import json
+
+    from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
+    from rosclaw.storage.migrate import StoreMigrator, manifest_digest
 
     with pytest.raises(ValueError):
         StoreMigrator(store).dump(tmp_path / "current", legacy_sql=True)
@@ -1605,11 +1619,30 @@ def test_domain_13_requires_all_historical_tables_and_version_checksums(store, t
         conn.commit()
     with pytest.raises(ValueError):
         StoreMigrator(store).dump(tmp_path / "implicit")
+    # A partial backport with a current proof column is not the 1.3 schema.
+    with pytest.raises(ValueError, match="unexpected domain schema for knowledge_usage_events"):
+        StoreMigrator(store).dump(tmp_path / "hybrid", legacy_sql=True)
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("ALTER TABLE knowledge_usage_events DROP COLUMN evidence_sha256")
+        cursor.execute(
+            "INSERT INTO knowledge_usage_events "
+            "(id, knowledge_unit_id, reference_pack_id, receipt_id, verdict) "
+            "VALUES ('legacy-id','Camera','pack-1','receipt-1','useful')"
+        )
     manifest = StoreMigrator(store).dump(tmp_path / "legacy", legacy_sql=True)
     assert len(manifest["tables"]) == 37
     assert manifest["kind"] == "sql-1.3"
-    import json
     assert json.loads((tmp_path / "legacy/selective_intervention_ledger.jsonl").read_text())["evidence_domain"] is None
+    migrator = StoreMigrator(migration_target)
+    for _ in range(2):
+        counts = migrator.restore(tmp_path / "legacy", manifest_sha256=manifest_digest(manifest))
+        assert counts["knowledge_usage_events"] == 1
+        assert StoreMigrator.parity(manifest, migration_target)["ok"]
+    row, = migration_target.query("knowledge_usage_events", {"knowledge_unit_id": "Camera"})
+    assert row["id"] == "legacy-id" and row["verdict"] == "useful"
+    assert row["reference_pack_id"] == "pack-1" and row["receipt_id"] == "receipt-1"
+    assert row["evidence_sha256"] is None
+    assert not KnowledgeUsageLedger(migration_target).aggregate(strict=True)
     with store._connection as conn, conn.cursor() as cursor:
         cursor.execute("UPDATE schema_migrations SET checksum = 'unverified' WHERE version = '037'")
         conn.commit()
