@@ -96,6 +96,43 @@ class _DepthUnavailableError(ValueError):
     pass
 
 
+def _cosine_distance(a: list[float], b: list[float]) -> float:
+    """Distance between validated, finite, nonzero features of equal length."""
+    if a == b:
+        return 0.0
+
+    def unit(vector: list[float]) -> list[float]:
+        # Subnormal norms can round down to the largest component.
+        scale = max(map(abs, vector))
+        scaled = [x / scale for x in vector]
+        norm = math.hypot(*scaled)
+        return [x / norm for x in scaled]
+
+    left, right = unit(a), unit(b)
+    # Away from parallel vectors a direct dot product keeps the orthogonal
+    # boundary exact for cancelling pairs and avoids error near opposite vectors.
+    cosine = math.fsum(x * y for x, y in zip(left, right, strict=True))
+    if cosine < 0.5:
+        return min(2.0, 1.0 - cosine)
+    # Half the squared chord length avoids cancellation when cos(theta) rounds to one.
+    distance = 0.5 * math.fsum((x - y) ** 2 for x, y in zip(left, right, strict=True))
+    if distance:
+        return distance
+
+    # Preserve a strict zero threshold even when a difference underflowed.
+    pivot = max(range(len(a)), key=lambda i: abs(a[i]))
+    an, ad = a[pivot].as_integer_ratio()
+    bn, bd = b[pivot].as_integer_ratio()
+    # Compare the two ratios by exact integer products, without rounding
+    # back to a float or dividing by a potentially zero component.
+    for x, y in zip(a, b, strict=True):
+        xn, xd = x.as_integer_ratio()
+        yn, yd = y.as_integer_ratio()
+        if xn * bn * yd * ad != yn * an * xd * bd:
+            return math.ulp(0.0)
+    return 0.0
+
+
 class VisualComparison:
     """The reference stays local to one scoped read. No vector crosses the tool boundary."""
 
@@ -159,16 +196,13 @@ class VisualComparison:
             or len(feature.vector) != len(seed.vector)
         ):
             raise ValueError("incompatible image features")
-        a, b = seed.vector, feature.vector
-        na, nb = math.hypot(*a), math.hypot(*b)
-        score = 1.0 if a == b else math.fsum((x / na) * (y / nb) for x, y in zip(a, b, strict=True))
-        distance = min(2.0, max(0.0, 1.0 - score))
+        distance = _cosine_distance(seed.vector, feature.vector)
         if distance > ref.max_cosine_distance:
             return None
         return {
             **evidence,
             "cosine_distance": distance,
-            "dimensions": len(b),
+            "dimensions": len(feature.vector),
             "model": feature.model.model_dump(),
             "preprocessing_sha256": feature.preprocessing_sha256,
             "scope": feature.scope.model_dump(),
@@ -399,7 +433,7 @@ def _sample_pixels(
         and payload.get("rectified") is True
         and intrinsics
         and min(intrinsics[:2]) > 0
-        and type(unit) in (int, float)
+        and unit is not None and type(unit) in (int, float)
         and 0 < unit <= sys.float_info.max / 65535
     ):
         from rosclaw.perception.handcam.calibration import CameraIntrinsics

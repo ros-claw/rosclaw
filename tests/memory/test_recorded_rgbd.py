@@ -47,7 +47,7 @@ class Images:
         path.parent.mkdir(parents=True, exist_ok=True)
         with McapWriter(path) as writer:
             for idx, payload in enumerate(frames):
-                writer.write(
+                assert writer.write(
                     dict(
                         **(CONTEXT | context),
                         event_id=f"cam-{idx}",
@@ -541,7 +541,7 @@ def test_nearby_visual_frames_rank_by_same_embedding_space_without_exposing_vect
         "other-frame",
         "wrong-dimension",
         "zero",
-        "nan",
+        "nonfinite-norm",
         "oversized",
         "bool",
         "no-planes",
@@ -577,8 +577,8 @@ def test_incompatible_or_unverified_embedding_does_not_rank(tmp_path, fault):
         vector["vector"] = [1, 0, 0]
     if fault == "zero":
         vector["vector"] = [0, 0]
-    if fault == "nan":
-        vector["vector"] = [float("nan"), 0]
+    if fault == "nonfinite-norm":
+        vector["vector"] = [1.7e308, 1.7e308]
     if fault == "bool":
         vector["vector"] = [True, 0]
     if fault == "oversized":
@@ -590,6 +590,45 @@ def test_incompatible_or_unverified_embedding_does_not_rank(tmp_path, fault):
     db.seal([_embedded([1, 0])], "valid")
     report = _compare(db, seed)
     assert report["status"] == "PARTIAL" and len(report["hits"]) == 1
+
+
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), -float("inf")])
+def test_nonfinite_features_rejected_at_write_and_legacy_read(tmp_path, bad_number):
+    from mcap.writer import Writer
+
+    from rosclaw.contracts.perception import VisualEmbedding
+
+    frame = _embedded([bad_number, 0])
+    with pytest.raises(ValueError):
+        VisualEmbedding.model_validate(frame["visual_embedding"])
+    event = dict(
+        **CONTEXT, event_id="cam-0", timestamp_ns=STAMP, source_timestamp_ns=701,
+        robot_id="lab", practice_id="legacy", body_id="cam1", event_type="camera.rgbd_frame", payload=frame,
+    )
+    with McapWriter(tmp_path / "current.mcap") as out:
+        assert out.write(event) is False
+
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "seed")
+    key = db.seal([_embedded([1, 0])], "legacy")
+    assert len(_compare(db, seed)["hits"]) == 1
+
+    # A permissive exporter may have produced a structurally valid MCAP around
+    # invalid JSON. Supply matching asset and fact hashes to exercise that reader.
+    fact = db.facts[key]
+    path = tmp_path / fact["asset"]["path"]
+    with path.open("wb") as stream:
+        writer = Writer(stream)
+        writer.start()
+        channel = writer.register_channel("/rosclaw/events", "json", 0)
+        writer.add_message(channel, STAMP, json.dumps(event, allow_nan=True).encode(), STAMP)
+        writer.finish()
+    fact["asset"].update(size_bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    fact.pop("content_hash")
+    fact["content_hash"] = _canonical_sha256(fact)
+    result = _compare(db, seed)
+    assert result["status"] == "ABSTAIN" and not result["hits"]
+    assert result["omissions"] == {"visual": "RECORDING_INVALID"}
 
 
 def test_approximate_reference_and_candidates_share_decoded_budget(tmp_path, monkeypatch):
@@ -1023,3 +1062,60 @@ def test_recording_page_cannot_change_after_validation(tmp_path, monkeypatch):
     assert "private" not in json.dumps(result)
     assert [hit["value"]["practice_id"] for hit in result["hits"]] == ["first", "later"]
     assert all(hit["evidence"]["scope_id"] == "team" for hit in result["hits"])
+
+
+@pytest.mark.parametrize("tiny_seed", [True, False])
+def test_nearly_underflowing_embedding_cannot_turn_an_oblique_vector_into_an_exact_match(tmp_path, tiny_seed):
+    import math
+
+    unit = math.ulp(0.0)
+    diagonal = [unit, unit]
+    horizontal = [1.0, 0.0]
+    db = Images(tmp_path)
+    seed = db.seal([_embedded(diagonal if tiny_seed else horizontal)], "seed")
+    db.seal([_embedded(horizontal if tiny_seed else diagonal)], "candidate")
+    strict = _compare(db, seed, max_cosine_distance=0.2)
+    assert not strict["hits"] and strict["status"] == "ABSTAIN"
+    permissive = _compare(db, seed, max_cosine_distance=0.3)
+    [hit] = permissive["hits"]
+    [match] = hit["value"]["window"]["matches"]
+    assert match["similarity"]["cosine_distance"] == pytest.approx(1 - math.sqrt(0.5))
+
+
+def test_zero_distance_gate_refuses_small_nonzero_angle(tmp_path):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1.0, 0.0])], "seed")
+    db.seal([_embedded([1.0, 1e-10])], "tilted")
+    db.seal([_embedded([2.0, 0.0])], "parallel")
+    exact = _compare(db, seed, max_cosine_distance=0)
+    assert [hit["value"]["practice_id"] for hit in exact["hits"]] == ["parallel"]
+    near = _compare(db, seed, max_cosine_distance=1e-19)
+    assert [hit["value"]["practice_id"] for hit in near["hits"]] == ["parallel", "tilted"]
+    [match] = near["hits"][1]["value"]["window"]["matches"]
+    assert match["similarity"]["cosine_distance"] == pytest.approx(5e-21, rel=1e-12, abs=0)
+
+
+def test_distance_rounding_cannot_make_distinct_directions_exact(tmp_path):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1e250, 0.0])], "seed")
+    db.seal([_embedded([1e250, 1e-250])], "tilted")
+    db.seal([_embedded([1e-250, 0.0])], "parallel")
+    db.seal([_embedded([-1e250, 0.0])], "opposite")
+    db.seal([_embedded([0.0, 2.0])], "orthogonal")
+    exact = _compare(db, seed, max_cosine_distance=0)
+    assert [hit["value"]["practice_id"] for hit in exact["hits"]] == ["parallel"]
+    result = _compare(db, seed, max_cosine_distance=2)
+    scores = {
+        hit["value"]["practice_id"]: hit["value"]["window"]["matches"][0]["similarity"]["cosine_distance"]
+        for hit in result["hits"]
+    }
+    assert scores["parallel"] == 0 < scores["tilted"] < scores["orthogonal"] == 1 < scores["opposite"] == 2
+
+
+def test_inclusive_orthogonal_distance_boundary(tmp_path):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([7, 23])], "seed")
+    db.seal([_embedded([-23, 7])], "orthogonal")
+    [hit] = _compare(db, seed, max_cosine_distance=1)["hits"]
+    [match] = hit["value"]["window"]["matches"]
+    assert match["similarity"]["cosine_distance"] == 1
