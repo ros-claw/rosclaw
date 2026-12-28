@@ -9,6 +9,10 @@ from pathlib import Path
 
 SQL = "tests.integration.seekdb.test_sql_concurrency"
 ROLES = "tests.integration.seekdb.test_fact_roles"
+CONSUMER = {
+    (SQL, f"test_fact_consumer_dies_after_sql_commit[{feed}]")
+    for feed in ("receipt", "recording")
+}
 PROJECTION = (SQL, "test_sql_projection_recovers_unprovisioned_index")
 RECOVERY = {
     (SQL, f"test_live_fact_followers_recover_without_manual_flush[{feed}]"): feed
@@ -26,6 +30,7 @@ REQUIRED = {
     ("tests.storage.test_practice_legacy", "test_legacy_practice_replay_keeps_scope_and_outcome"),
     (SQL, "test_immutable_fact_conflict_rolls_back_sibling_writes"),
     PROJECTION,
+    *CONSUMER,
     *RECOVERY,
     *RESTORE,
     (
@@ -123,10 +128,21 @@ def verify(report: Path) -> None:
         raise ValueError(f"SeekDB gate incomplete. {missing=}, {repeated=}, {incomplete=}")
     for case in cases:
         key = case.get("classname", ""), case.get("name", "")
-        if key == PROJECTION:
+        if key == PROJECTION or key in CONSUMER:
             props = case.findall("properties/property")
             values = {p.get("name"): p.get("value") for p in props}
-            if (
+            if key in CONSUMER:
+                if (
+                    len(props) != len(values)
+                    or values.get("lost_ack") != "47"
+                    or values.get("before") != "1"
+                    or values.get("after") != "1"
+                    or values.get("confirmed") != "1"
+                    or not re.fullmatch(r"[0-9a-f]{64}", values.get("sql_sha256", ""))
+                    or values.get("staged_sha256") != values.get("sql_sha256")
+                ):
+                    raise ValueError("missing or inconsistent consumer recovery evidence")
+            elif (
                 len(props) != len(values)
                 or values.get("offline_mode") != "source_memory_v2_lexical"
                 or values.get("online_mode") != "active_bm25_metadata"

@@ -3030,3 +3030,93 @@ def test_sql_projection_recovers_unprovisioned_index(store, tmp_path, monkeypatc
         admin.disconnect()
         with store._connection as conn, conn.cursor() as cursor:
             cursor.execute(f"DROP DATABASE IF EXISTS `{store._database}_index`")
+
+
+def _consume_fact(path, target, dsn, *, interrupt=False):
+    """Exit after the real writer returned, before any durable local acknowledgement."""
+    from contextlib import closing
+
+    from rosclaw.storage import practice_recording_facts, receipt_facts
+    from rosclaw.storage.fact_delivery import FactCursor, fact_retry_limit
+    from rosclaw.storage.outbox import OutboxStore, OutboxWorker
+
+    class LosingConsumer(OutboxStore):
+        def mark_delivered(self, *args, **kwargs):
+            os._exit(47)
+
+    sql = SeekDBSQLStore(dsn)
+    queue_type = LosingConsumer if interrupt else OutboxStore
+    with closing(queue_type(str(path))) as queue:
+        assert FactCursor(queue, target, path.with_suffix(".cursor")).destination(False) == dsn
+        sql.connect()
+        try:
+            writer = (
+                receipt_facts._ReceiptFactWriter(sql, None)
+                if target == receipt_facts.TARGET
+                else practice_recording_facts._RecordingWriter(sql)
+            )
+            return OutboxWorker(
+                queue, writer, target=target, owner_id="restarted",
+                retry_limit=fact_retry_limit, lease_sec=0.1, batch_size=1,
+            ).flush()
+        finally:
+            sql.disconnect()
+
+
+@pytest.mark.parametrize("feed", ["receipt", "recording"])
+def test_fact_consumer_dies_after_sql_commit(store, tmp_path, monkeypatch, record_property, feed):
+    import multiprocessing
+    from contextlib import closing
+
+    from rosclaw.contracts.common import fact_digest
+    from rosclaw.storage import practice_recording_facts, receipt_facts
+    from rosclaw.storage.fact_delivery import FactCursor
+    from rosclaw.storage.outbox import OutboxStore
+    from tests.integration.seekdb.test_fact_roles import _facts
+
+    receipt, recording = _facts("lab")
+    table, fact = (
+        (receipt_facts.TARGET, receipt)
+        if feed == "receipt"
+        else (practice_recording_facts.TARGET, recording)
+    )
+    path = tmp_path / "private" / "queue"
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", store._url)
+    with closing(OutboxStore(str(path))) as queue:
+        FactCursor(queue, table, path.with_suffix(".cursor")).destination(False)
+        job = queue.enqueue(table, fact, idempotency_key=fact["id"])
+    child = multiprocessing.get_context("spawn").Process(
+        target=_consume_fact, args=(path, table, store._url), kwargs={"interrupt": True}
+    )
+    child.start()
+    try:
+        child.join(30)
+        assert child.exitcode == 47
+        record_property("lost_ack", str(child.exitcode))
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    with closing(OutboxStore(str(path))) as queue:
+        [leased] = queue.records()
+        assert leased.id == job and leased.status == "inflight"
+        assert queue.stats()["delivered"] == 0
+        assert leased.lease_expires_at is not None
+        time.sleep(max(0, leased.lease_expires_at - time.time()) + 0.01)
+    before = store.query(table)
+    assert before == [fact]
+    assert _consume_fact(path, table, store._url) == 1
+    assert _consume_fact(path, table, store._url) == 0
+    after = store.query(table)
+    assert after == before
+    with closing(OutboxStore(str(path))) as queue:
+        [confirmed] = queue.records()
+        assert confirmed.id == job and confirmed.status == "delivered"
+        assert confirmed.idempotency_key == fact["id"] and not queue.dead_letters()
+        record_property("confirmed", str(queue.stats()["delivered"]))
+    record_property("before", str(len(before)))
+    record_property("after", str(len(after)))
+    record_property("staged_sha256", fact_digest(fact))
+    record_property("sql_sha256", fact_digest(after[0]))

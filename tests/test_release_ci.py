@@ -160,6 +160,17 @@ def _passing_engine_report():
     suite = ET.SubElement(root, "testsuite")
     for module, name in sorted(REQUIRED):
         case = ET.SubElement(suite, "testcase", classname=module, name=name)
+        if name.startswith("test_fact_consumer_dies_after_sql_commit["):
+            props = ET.SubElement(case, "properties")
+            for key, value in {
+                "lost_ack": "47",
+                "before": "1",
+                "after": "1",
+                "confirmed": "1",
+                "staged_sha256": "a" * 64,
+                "sql_sha256": "a" * 64,
+            }.items():
+                ET.SubElement(props, "property", name=key, value=value)
         if name == "test_sql_projection_recovers_unprovisioned_index":
             props = ET.SubElement(case, "properties")
             for key, value in {
@@ -381,4 +392,23 @@ def test_seekdb_gate_checks_projection_recovery_readback(tmp_path, corruption):
     report = tmp_path / "incomplete.xml"
     ET.ElementTree(root).write(report)
     with pytest.raises(ValueError, match="projection"):
+        verify(report)
+
+
+@pytest.mark.parametrize("feed", ["receipt", "recording"])
+@pytest.mark.parametrize("field", ["lost_ack", "before", "after", "confirmed", "sql_sha256"])
+def test_seekdb_gate_rejects_missing_or_changed_consumer_recovery(tmp_path, feed, field):
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import REQUIRED, SQL, verify
+
+    name = f"test_fact_consumer_dies_after_sql_commit[{feed}]"
+    assert (SQL, name) in REQUIRED
+    root, suite = _passing_engine_report()
+    case = next(c for c in suite if c.get("name") == name)
+    prop = case.find(f"properties/property[@name='{field}']")
+    prop.set("value", "0" if field != "sql_sha256" else "b" * 64)
+    report = tmp_path / "wrong-recovery.xml"
+    ET.ElementTree(root).write(report)
+    with pytest.raises(ValueError, match="consumer"):
         verify(report)
