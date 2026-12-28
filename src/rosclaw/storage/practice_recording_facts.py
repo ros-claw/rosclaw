@@ -277,6 +277,15 @@ def add_practice_recordings_parser(subparsers: Any) -> None:
             recovery.add_argument("--receipt", type=Path, help="Separate exported recovery file")
         recovery.set_defaults(func=cmd_recovery)
 
+    migration = subparsers.add_parser(
+        "practice-migrate-1-3", help="Inspect or convert a closed 1.3 Practice snapshot"
+    )
+    migration.add_argument("--data-root", required=True, type=Path)
+    migration.add_argument("--practice-id", required=True)
+    migration.add_argument("--source-sha256", help="Reviewed digest from the inspection pass")
+    migration.add_argument("--out", type=Path, help="New offline Practice workspace")
+    migration.set_defaults(func=cmd_recovery, legacy_practice=True)
+
     lookup = subparsers.add_parser("practice-recording", help="Read one Practice recording fact")
     lookup.add_argument("fact_id")
     lookup.add_argument(
@@ -289,7 +298,13 @@ def cmd_recovery(args: argparse.Namespace) -> int:
     from rosclaw.practice.storage.recovery import recover
 
     try:
-        print(json.dumps(recover(args)))
+        if getattr(args, "legacy_practice", False):
+            from rosclaw.practice.storage.legacy import migrate_recording
+
+            result = migrate_recording(args)
+        else:
+            result = recover(args)
+        print(json.dumps(result))
         return 0
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         print(json.dumps({"status": "RECOVERY_FAILED", "reason": str(exc)}))

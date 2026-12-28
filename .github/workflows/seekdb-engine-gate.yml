@@ -30,6 +30,7 @@ on:
       - "tests/test_release_ci.py"
       - "tests/integration/seekdb/**"
       - "tests/storage/**"
+      - "tests/fixtures/practice/**"
       - "tests/conftest.py"
       - "tests/how/test_rule_efficacy.py"
       - "tests/how/test_recorded_regime.py"
@@ -90,7 +91,7 @@ jobs:
         run: |
           python -m pytest -q tests/storage/test_seekdb_benchmark.py tests/storage/test_fact_checkpoints.py \
             tests/storage/test_powercontext_handoff.py tests/storage/test_powercontext_receipt_delivery.py
-          python -m pytest tests/storage/test_physical_backup.py \
+          python -m pytest tests/storage/test_physical_backup.py tests/storage/test_practice_legacy.py \
             tests/integration/seekdb/test_sql_concurrency.py \
             tests/integration/seekdb/test_experiment_fork.py \
             tests/how/test_recorded_regime.py::test_recorded_thermal_review_rechecks_the_sql_history_after_removal \

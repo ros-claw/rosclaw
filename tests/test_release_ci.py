@@ -250,8 +250,10 @@ def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
     paths = spec.get("on", spec.get(True))["pull_request"]["paths"]
     assert "src/rosclaw/memory/runtime_retrieval/**" in paths
     assert "scripts/ci/verify_seekdb.py" in paths
+    assert "tests/fixtures/practice/**" in paths
     steps = spec["jobs"]["gate-h1-server"]["steps"]
     (run,) = (s["run"] for s in steps if "exact-sql.xml" in s.get("run", ""))
+    assert "tests/storage/test_practice_legacy.py" in run
     assert run.index("--junitxml=") < run.index(
         'python scripts/ci/verify_seekdb.py "$RUNNER_TEMP/exact-sql.xml"'
     )

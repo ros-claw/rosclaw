@@ -32,6 +32,8 @@ from rosclaw.storage.snapshot_files import (
     _token,
     _write,
 )
+from rosclaw.utils.files import parse_json_object
+from rosclaw.utils.yaml import load_unique_yaml
 
 _FORMAT = "practice.recovery.v1"
 _MAX_RECEIPT = 1024 * 1024
@@ -203,8 +205,53 @@ def _receipt(layout: PracticeLayout, pid: str, expected: str, path: Path | None)
     return receipt
 
 
+def verify_episode(
+    manifest: dict[str, Any],
+    episode: dict[str, Any],
+    eid: str,
+    body_id: str | None,
+    *,
+    legacy_clocks: bool = False,
+) -> None:
+    """The original 1.3 writer sampled the two end times separately."""
+    status = manifest["status"]
+    # Early v1 writers carried these references only in the session summary.
+    # A newer pair must carry the whole set and agree with the pinned receipt.
+    has_references = "episode_id" in manifest or "episode_id" in episode or "body_id" in episode
+    if (
+        episode["schema_version"] != "practice.episode.v1"
+        or type(episode["event_count"]) is not int
+        or (not legacy_clocks and episode["end_time"] != manifest["end_time"])
+        or (
+            has_references
+            and (
+                manifest.get("episode_id") != eid
+                or episode.get("episode_id") != eid
+                or "body_id" not in episode
+                or episode["body_id"] != body_id
+            )
+        )
+        or any(
+            episode[k] != manifest[k]
+            for k in (
+                "practice_id",
+                "session_id",
+                "robot_id",
+                "robot_type",
+                "task",
+                "sources",
+                "start_time",
+                "event_count",
+                "duration_ms",
+            )
+        )
+        or any(episode[k] != status[k] for k in ("outcome", "reward", "failure_labels"))
+    ):
+        raise ValueError("episode does not match the sealed manifest")
+
+
 def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    data = json.loads(receipt)
+    data = parse_json_object(receipt)
     if not isinstance(data, dict) or data["format"] != _FORMAT or data["practice_id"] != pid:
         raise ValueError("recovery identity mismatch")
     sid = _token(data["session_id"], "session ID")
@@ -229,8 +276,8 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
             raise ValueError(f"changed or oversized recording metadata: {kind}")
         documents[kind] = raw
     try:
-        manifest = yaml.safe_load(documents["manifest"])
-        summary = yaml.safe_load(documents["summary"])
+        manifest = load_unique_yaml(documents["manifest"], plain=True)
+        summary = load_unique_yaml(documents["summary"], plain=True)
     except yaml.YAMLError as exc:
         raise ValueError("invalid recording metadata") from exc
     if (
@@ -245,40 +292,9 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
         raise ValueError("manifest identity mismatch")
     task = manifest["task"]
     status = manifest["status"]
-    episode = json.loads(documents["episode_json"])
+    episode = parse_json_object(documents["episode_json"])
     recording_domain(data["metadata"], manifest, episode)
-    # Early v1 writers carried these references only in the session summary.
-    # A newer pair must carry the whole set and agree with the pinned receipt.
-    has_references = "episode_id" in manifest or "episode_id" in episode or "body_id" in episode
-    if (
-        episode["schema_version"] != "practice.episode.v1"
-        or (
-            has_references
-            and (
-                manifest.get("episode_id") != eid
-                or episode.get("episode_id") != eid
-                or "body_id" not in episode
-                or episode["body_id"] != data["body_id"]
-            )
-        )
-        or any(
-            episode[k] != manifest[k]
-            for k in (
-                "practice_id",
-                "session_id",
-                "robot_id",
-                "robot_type",
-                "task",
-                "sources",
-                "start_time",
-                "end_time",
-                "event_count",
-                "duration_ms",
-            )
-        )
-        or any(episode[k] != status[k] for k in ("outcome", "reward", "failure_labels"))
-    ):
-        raise ValueError("episode does not match the sealed manifest")
+    verify_episode(manifest, episode, eid, data["body_id"])
     if (
         not isinstance(summary, dict)
         or any(

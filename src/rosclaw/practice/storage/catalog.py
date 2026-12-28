@@ -529,14 +529,25 @@ class PracticeCatalog:
         db_path: Path | str,
         *,
         read_only: bool = False,
+        offline_snapshot: bool = False,
         event_batch_size: int = 500,
         event_flush_ms: float = 300.0,
         event_max_queue: int = 2000,
     ):
         self._db_path = Path(db_path)
         self._read_only = read_only
+        self._offline_snapshot = offline_snapshot
+        if offline_snapshot and not read_only:
+            raise ValueError("offline catalogs must be read-only")
         if read_only:
             uri = self._db_path.absolute().as_uri() + "?mode=ro"
+            if offline_snapshot:
+                for suffix in ("-wal", "-journal", "-shm"):
+                    sidecar = self._db_path.with_name(self._db_path.name + suffix)
+                    if sidecar.exists() or sidecar.is_symlink():
+                        raise ValueError("expected an offline, checkpointed Practice catalog")
+                # The caller pins the complete main file. Never create WAL sidecars.
+                uri += "&immutable=1"
             self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         else:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -954,13 +965,29 @@ class PracticeCatalog:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) FROM practices").fetchone()[0])
 
+    def recorded_event(self, event_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def _recorded_ids(rows: sqlite3.Cursor) -> set[str]:
+        from rosclaw.practice.storage.events import check_event_id
+
+        ids: set[str] = set()
+        for row in rows:
+            check_event_id(row[0], ids)
+        return ids
+
     def recording_event_ids(self, practice_id: str) -> tuple[set[str], set[str]]:
         """Read source and index identities from the same catalog snapshot."""
         with self._lock:
             source = self._conn.execute(
                 "SELECT event_id FROM events WHERE practice_id = ?", (practice_id,)
             )
-            ids = {row[0] for row in source if row[0]}
+            ids = self._recorded_ids(source)
             practice = self.get_practice(practice_id)
             if not practice:
                 return ids, set()
@@ -968,7 +995,7 @@ class PracticeCatalog:
             index = self._conn.execute(
                 f"SELECT event_id FROM practice_event_index WHERE {column} = ?", (practice[column],)
             )
-            return ids, {row[0] for row in index if row[0]}
+            return ids, self._recorded_ids(index)
 
     @classmethod
     @contextlib.contextmanager
@@ -1182,12 +1209,7 @@ class PracticeCatalog:
             ).fetchone()
         if row is None:
             return None
-        data = dict(row)
-        data = self._decode_json_field(data, "failure_labels_json")
-        data = self._decode_json_field(data, "metrics_json")
-        if "success" in data and data["success"] is not None:
-            data["success"] = bool(data["success"])
-        return data
+        return self._decode_episode_row(row)
 
     def list_episodes(
         self,
@@ -1327,21 +1349,25 @@ class PracticeCatalog:
                 record[json_field] = json.dumps(record[json_field], ensure_ascii=False)
         return record
 
-    @staticmethod
-    def _decode_json_field(data: dict[str, Any], json_field: str) -> dict[str, Any]:
+    def _decode_json_field(self, data: dict[str, Any], json_field: str) -> dict[str, Any]:
         data = dict(data)
         value = data.get(json_field)
-        if isinstance(value, str):
+        if self._offline_snapshot and value is not None:
+            from rosclaw.utils.files import parse_json_value
+
+            data[json_field] = parse_json_value(value)
+        elif isinstance(value, str):
             with contextlib.suppress(json.JSONDecodeError):
                 data[json_field] = json.loads(value)
         return data
 
-    @classmethod
-    def _decode_episode_row(cls, row: sqlite3.Row) -> dict[str, Any]:
+    def _decode_episode_row(self, row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
-        data = cls._decode_json_field(data, "failure_labels_json")
-        data = cls._decode_json_field(data, "metrics_json")
+        data = self._decode_json_field(data, "failure_labels_json")
+        data = self._decode_json_field(data, "metrics_json")
         if "success" in data and data["success"] is not None:
+            if self._offline_snapshot and data["success"] not in (0, 1):
+                raise ValueError("invalid episode success flag")
             data["success"] = bool(data["success"])
         return data
 

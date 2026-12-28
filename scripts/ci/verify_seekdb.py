@@ -22,6 +22,7 @@ RESTORE = {
     for combined in (False, True)
 }
 REQUIRED = {
+    ("tests.storage.test_practice_legacy", "test_legacy_practice_replay_keeps_scope_and_outcome"),
     (SQL, "test_immutable_fact_conflict_rolls_back_sibling_writes"),
     *RECOVERY,
     *RESTORE,

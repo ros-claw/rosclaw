@@ -643,6 +643,8 @@ commit reply is lost, retry the identical bundle and digest. An exact match
 succeeds without new rows. A different destination is rejected. Reconcile
 deletions and actual asset availability before enabling search. Retain
 the frozen source for rollback. For sealed 1.5 facts use physical backup below.
+Use the [separate recording importer](#import-a-closed-13-practice-recording)
+for a closed 1.3 Practice workspace.
 
 The [checkout migration script](scripts/seekdb/migrate_1_3_to_1_4.sh)
 also supports offline collection migrations with a fresh collection database.
@@ -1044,6 +1046,53 @@ Narrow the time range on `RECORDING_SIZE_LIMIT`. Window reads make no claim
 about untouched chunks. Use `--verify-data-root` for full-file verification.
 Restore indexed snapshots with a version that supports `chunks_v1` in the
 recording asset. Older readers may reject that additional field.
+
+### Import a closed 1.3 Practice recording
+
+Install the `recording` extra. Start with a trusted, frozen backup of the
+entire Practice data root including its local catalog, manifests, episode
+files and every JSONL segment. Use a clean checkpointed copy with no open
+writers, WAL, shared memory or rollback journal. Preserve all originals.
+Never delete journal files to get a backup through inspection.
+
+Inspect one nonempty PracticeRecorder or PracticeCoordinator session at a
+time. Use a private directory outside the backup with space for temporary
+and final copies.
+
+```bash
+mkdir -m 700 ./conversion
+rosclaw db practice-migrate-1-3 --data-root /offline/practice \
+  --practice-id PRACTICE_ID
+```
+
+Check the session, outcome, original verification result, segment list and
+event count against your own records. An existing single MCAP must reproduce
+the JSONL stream. Without MCAP, conversion encodes that stream into a new
+MCAP. Older writers did not seal every rotated segment. The returned
+`source_sha256` binds the files at inspection time and cannot establish
+their history before inspection. Keep incomplete or disputed backups offline.
+
+Set `SOURCE_SHA256` to the reviewed digest. Choose a fresh destination.
+
+```bash
+rosclaw db practice-migrate-1-3 --data-root /offline/practice \
+  --practice-id PRACTICE_ID --source-sha256 "$SOURCE_SHA256" \
+  --out ./conversion/copy
+```
+
+Save the new `recovery_sha256` separately. Conversion checks the reconstructed
+recording before publishing the local directory. The converted manifest keeps
+the original close times, historical outcome and previous verification result.
+The new seal covers the converted bytes. The evidence domain stays `UNKNOWN`.
+Delivery to SeekDB is a separate decision. To prepare an import for inspection
+without sending it, stage the converted catalog in a private local queue.
+
+```bash
+mkdir -m 700 ./conversion/queue
+rosclaw db practice-recordings --outbox ./conversion/queue/outbox.sqlite \
+  --data-root ./conversion/copy --practice-id PRACTICE_ID --scope site-a \
+  --index-chunks --stage-only
+```
 
 ### Recover a sealed Practice recording
 

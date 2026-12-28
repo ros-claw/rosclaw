@@ -1,0 +1,322 @@
+{
+  "revision": "311fe755ce5a7ea651346510b9dadb09b2a12adf",
+  "recorder": {
+    "catalog": {
+      "practices": [
+        {
+          "practice_id": "practice-A",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "robot_id": "robot",
+          "robot_type": null,
+          "task_id": "task-1",
+          "task_name": null,
+          "skill_id": null,
+          "start_time": "2026-12-28T01:21:30.187009Z",
+          "end_time": "2026-12-28T01:21:30.504779Z",
+          "duration_ms": 17.32992,
+          "outcome": "SUCCESS",
+          "reward": null,
+          "manifest_path": "/tmp/example/recorder/sessions/practice-A/manifest.yaml",
+          "events_jsonl_path": "/tmp/example/recorder/sessions/practice-A/raw/events.jsonl",
+          "replay_path": null,
+          "failure_report_path": null,
+          "seekdb_committed": null,
+          "fact_ingested": 0,
+          "memory_distilled": 0,
+          "last_fact_ingest_at": null,
+          "last_memory_distill_at": null,
+          "fact_ingest_error": null,
+          "memory_distill_error": null,
+          "reconcile_required": 0
+        }
+      ],
+      "events": [
+        {
+          "event_id": "evt_20261228T012130Z_f6653923fa7e",
+          "practice_id": "practice-A",
+          "source": "runtime",
+          "event_type": "observation",
+          "timestamp_ns": 1798420890203234048,
+          "timestamp_utc": "2026-12-28T01:21:30.203234Z",
+          "action_id": null,
+          "task_id": "task-1",
+          "skill_id": null,
+          "payload_ref": null,
+          "tags": ""
+        },
+        {
+          "event_id": "evt_20261228T012130Z_f63d0e328d81",
+          "practice_id": "practice-A",
+          "source": "runtime",
+          "event_type": "observation",
+          "timestamp_ns": 1798420890204233984,
+          "timestamp_utc": "2026-12-28T01:21:30.204234Z",
+          "action_id": null,
+          "task_id": "task-1",
+          "skill_id": null,
+          "payload_ref": null,
+          "tags": ""
+        }
+      ],
+      "practice_sessions": [
+        {
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "practice_id": "practice-A",
+          "body_id": "body-A",
+          "task_name": null,
+          "started_at": "2026-12-28T01:21:30.187009Z",
+          "ended_at": "2026-12-28T01:21:30.504932Z",
+          "status": "closed",
+          "outcome": "success",
+          "event_count": 2,
+          "artifact_count": 1,
+          "metadata_json": "{\"body_id\": \"body-A\", \"sources\": {}, \"seekdb_enabled\": false, \"flush_barrier\": {\"ok\": true, \"target\": 2, \"jsonl_watermark\": 2, \"mcap_watermark\": 0, \"events_watermark\": 2, \"event_index_watermark\": 2, \"failed_sequences\": {}}}"
+        }
+      ],
+      "practice_episodes": [
+        {
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "body_id": "body-A",
+          "skill_id": null,
+          "policy_id": null,
+          "started_at": "2026-12-28T01:21:30.187009Z",
+          "ended_at": "2026-12-28T01:21:30.504932Z",
+          "outcome": "success",
+          "success": 1,
+          "failure_labels_json": "[]",
+          "metrics_json": "{\"duration_ms\": 17.32992, \"reward\": null, \"source_event_count\": 2}"
+        }
+      ],
+      "practice_artifacts": [
+        {
+          "artifact_id": "summary_ep_20261228T012130Z_71a6f0b5",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "artifact_type": "summary",
+          "path": "/tmp/example/recorder/sessions/5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9/episodes/ep_20261228T012130Z_71a6f0b5/artifacts/summary/summary_ep_20261228T012130Z_71a6f0b5.yaml",
+          "sha256": "e38f9bf04388be127558f941a7956d2e5dea87eb0c721dafbdbf84b1a45756b1",
+          "size_bytes": 354,
+          "schema_name": "yaml.snapshot",
+          "created_at": "2026-12-28T01:21:30.506741Z",
+          "metadata_json": "{\"schema_version\": \"EpisodeSummaryPayload\"}"
+        },
+        {
+          "artifact_id": "practice-A_events_jsonl",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "artifact_type": "events_jsonl",
+          "path": "/tmp/example/recorder/sessions/practice-A/raw/events.jsonl",
+          "sha256": "959d65e1829bf348c0cb42c66883cbd503d6d0364a51220f1846381d3b283de5",
+          "size_bytes": 1370,
+          "schema_name": "jsonl.event.stream",
+          "created_at": "2026-12-28T01:21:30.513455Z",
+          "metadata_json": "{\"practice_id\": \"practice-A\", \"artifact_type\": \"events_jsonl\"}"
+        },
+        {
+          "artifact_id": "practice-A_episode_json",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "artifact_type": "episode_json",
+          "path": "/tmp/example/recorder/sessions/practice-A/episode.json",
+          "sha256": "87d1835d554f871f100de8e703c4b9e7464c14e7e1872e340b8ad61186f9db62",
+          "size_bytes": 1230,
+          "schema_name": "json.episode_summary",
+          "created_at": "2026-12-28T01:21:30.513652Z",
+          "metadata_json": "{\"practice_id\": \"practice-A\", \"artifact_type\": \"episode_json\"}"
+        },
+        {
+          "artifact_id": "practice-A_manifest",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "artifact_type": "manifest",
+          "path": "/tmp/example/recorder/sessions/practice-A/manifest.yaml",
+          "sha256": "d12bb5e88bad48f7f3436bd3ea12977bd18e8d1a8b4cfdea1c7187fea5b574e0",
+          "size_bytes": 1146,
+          "schema_name": "yaml.snapshot",
+          "created_at": "2026-12-28T01:21:30.513745Z",
+          "metadata_json": "{\"practice_id\": \"practice-A\", \"artifact_type\": \"manifest\"}"
+        }
+      ],
+      "practice_event_index": [
+        {
+          "event_id": "evt_20261228T012130Z_f6653923fa7e",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "timestamp_ns": 1798420890203234048,
+          "event_type": "observation",
+          "artifact_id": "/tmp/example/recorder/sessions/practice-A/raw/events.jsonl",
+          "byte_offset": 0,
+          "summary_json": "{\"source\": \"runtime\", \"robot_id\": \"robot\", \"body_id\": \"body-A\", \"task_id\": \"task-1\", \"skill_id\": null}"
+        },
+        {
+          "event_id": "evt_20261228T012130Z_f63d0e328d81",
+          "session_id": "5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9",
+          "episode_id": "ep_20261228T012130Z_71a6f0b5",
+          "timestamp_ns": 1798420890204233984,
+          "event_type": "observation",
+          "artifact_id": "/tmp/example/recorder/sessions/practice-A/raw/events.jsonl",
+          "byte_offset": 685,
+          "summary_json": "{\"source\": \"runtime\", \"robot_id\": \"robot\", \"body_id\": \"body-A\", \"task_id\": \"task-1\", \"skill_id\": null}"
+        }
+      ]
+    },
+    "files": {
+      "sessions/5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9/episodes/ep_20261228T012130Z_71a6f0b5/artifact_manifest.yaml": "schema_version: artifact_manifest.v1\nsession_id: 5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9\nepisode_id: ep_20261228T012130Z_71a6f0b5\nartifacts:\n  summary_ep_20261228T012130Z_71a6f0b5:\n    artifact_id: summary_ep_20261228T012130Z_71a6f0b5\n    artifact_type: summary\n    path: /tmp/example/recorder/sessions/5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9/episodes/ep_20261228T012130Z_71a6f0b5/artifacts/summary/summary_ep_20261228T012130Z_71a6f0b5.yaml\n    sha256: e38f9bf04388be127558f941a7956d2e5dea87eb0c721dafbdbf84b1a45756b1\n    size_bytes: 354\n    schema_name: yaml.snapshot\n    created_at: '2026-12-28T01:21:30.506741Z'\n    session_id: 5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9\n    episode_id: ep_20261228T012130Z_71a6f0b5\n    metadata:\n      schema_version: EpisodeSummaryPayload\n",
+      "sessions/5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9/episodes/ep_20261228T012130Z_71a6f0b5/artifacts/summary/summary_ep_20261228T012130Z_71a6f0b5.yaml": "episode_id: ep_20261228T012130Z_71a6f0b5\nsession_id: 5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9\nbody_id: body-A\nskill_id: null\npolicy_id: null\noutcome: success\nsuccess: true\nfailure_labels: []\nevent_count: 2\ncontact_event_distribution: {}\nprimary_event_distribution: {}\nmetrics:\n  duration_ms: 17.32992\n  reward: null\n  source_event_count: 2\nartifact_refs: {}\n",
+      "sessions/practice-A/episode.json": "{\n  \"schema_version\": \"practice.episode.v1\",\n  \"practice_id\": \"practice-A\",\n  \"session_id\": \"5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9\",\n  \"robot_id\": \"robot\",\n  \"robot_type\": null,\n  \"task\": {\n    \"task_id\": \"task-1\",\n    \"task_name\": null,\n    \"skill_id\": null\n  },\n  \"sources\": {},\n  \"start_time\": \"2026-12-28T01:21:30.187009Z\",\n  \"end_time\": \"2026-12-28T01:21:30.512960Z\",\n  \"duration_ms\": 17.32992,\n  \"outcome\": \"SUCCESS\",\n  \"reward\": null,\n  \"event_count\": 2,\n  \"failure_labels\": [],\n  \"artifacts\": {\n    \"events_jsonl\": \"/tmp/example/recorder/sessions/practice-A/raw/events.jsonl\",\n    \"mcap\": \"/tmp/example/recorder/sessions/practice-A/raw/events.mcap\",\n    \"timeline_jsonl\": \"/tmp/example/recorder/sessions/practice-A/timeline.jsonl\",\n    \"manifest\": \"/tmp/example/recorder/sessions/practice-A/manifest.yaml\",\n    \"frames\": \"/tmp/example/recorder/sessions/practice-A/frames\",\n    \"artifacts\": \"/tmp/example/recorder/sessions/practice-A/artifacts\",\n    \"provider\": \"/tmp/example/recorder/sessions/practice-A/provider\",\n    \"sandbox\": \"/tmp/example/recorder/sessions/practice-A/sandbox\",\n    \"runtime\": \"/tmp/example/recorder/sessions/practice-A/runtime\",\n    \"metrics\": \"/tmp/example/recorder/sessions/practice-A/metrics\"\n  }\n}",
+      "sessions/practice-A/manifest.yaml": "schema_version: practice.manifest.v1\npractice_id: practice-A\nsession_id: 5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9\nrobot_id: robot\nrobot_type: null\nbody_id: body-A\ntask:\n  task_id: task-1\n  task_name: null\n  skill_id: null\nstart_time: '2026-12-28T01:21:30.187009Z'\nend_time: '2026-12-28T01:21:30.510301Z'\nduration_ms: 17.32992\nevent_count: 2\nsources: {}\nartifacts:\n  events_jsonl: /tmp/example/recorder/sessions/practice-A/raw/events.jsonl\n  mcap: /tmp/example/recorder/sessions/practice-A/raw/events.mcap\n  timeline_jsonl: /tmp/example/recorder/sessions/practice-A/timeline.jsonl\n  episode_json: /tmp/example/recorder/sessions/practice-A/episode.json\n  frames: /tmp/example/recorder/sessions/practice-A/frames\n  artifacts: /tmp/example/recorder/sessions/practice-A/artifacts\n  provider: /tmp/example/recorder/sessions/practice-A/provider\n  sandbox: /tmp/example/recorder/sessions/practice-A/sandbox\n  runtime: /tmp/example/recorder/sessions/practice-A/runtime\n  metrics: /tmp/example/recorder/sessions/practice-A/metrics\nseekdb:\n  enabled: false\n  committed: null\n  table: praxis_events\nstatus:\n  outcome: SUCCESS\n  failure_labels: []\n  reward: null\n",
+      "sessions/practice-A/raw/events.jsonl": "{\"schema_version\": \"practice.event.v1\", \"practice_id\": \"practice-A\", \"session_id\": \"5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9\", \"episode_id\": \"ep_20261228T012130Z_71a6f0b5\", \"robot_id\": \"robot\", \"body_id\": \"body-A\", \"source\": \"runtime\", \"event_type\": \"observation\", \"timestamp_ns\": 1798420890203234048, \"timestamp_utc\": \"2026-12-28T01:21:30.203234Z\", \"source_timestamp_ns\": null, \"sequence_id\": 1, \"trace_id\": \"practice-A\", \"parent_event_id\": null, \"event_id\": \"evt_20261228T012130Z_f6653923fa7e\", \"frame_id\": null, \"task_id\": \"task-1\", \"skill_id\": null, \"action_id\": null, \"policy_id\": null, \"payload\": {\"index\": 0, \"value\": \"历史观测0\"}, \"payload_ref\": {}, \"quality\": {}, \"tags\": []}\n{\"schema_version\": \"practice.event.v1\", \"practice_id\": \"practice-A\", \"session_id\": \"5c27293f-cf9b-4f68-b7b0-3c6a60cc09b9\", \"episode_id\": \"ep_20261228T012130Z_71a6f0b5\", \"robot_id\": \"robot\", \"body_id\": \"body-A\", \"source\": \"runtime\", \"event_type\": \"observation\", \"timestamp_ns\": 1798420890204233984, \"timestamp_utc\": \"2026-12-28T01:21:30.204234Z\", \"source_timestamp_ns\": null, \"sequence_id\": 2, \"trace_id\": \"practice-A\", \"parent_event_id\": null, \"event_id\": \"evt_20261228T012130Z_f63d0e328d81\", \"frame_id\": null, \"task_id\": \"task-1\", \"skill_id\": null, \"action_id\": null, \"policy_id\": null, \"payload\": {\"index\": 1, \"value\": \"历史观测1\"}, \"payload_ref\": {}, \"quality\": {}, \"tags\": []}\n"
+    }
+  },
+  "coordinator": {
+    "catalog": {
+      "practices": [
+        {
+          "practice_id": "prac_20261228T012132Z_3ede3b",
+          "session_id": "sess_20261228T012132Z_1583e34877a5",
+          "episode_id": "ep_20261228T012132Z_fd4630f9",
+          "robot_id": "robot",
+          "robot_type": null,
+          "task_id": "task-1",
+          "task_name": null,
+          "skill_id": null,
+          "start_time": "2026-12-28T01:21:32.049482Z",
+          "end_time": "2026-12-28T01:21:32.154815Z",
+          "duration_ms": 105.281834,
+          "outcome": "FAILED",
+          "reward": 0.0,
+          "manifest_path": "/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/manifest.yaml",
+          "events_jsonl_path": "/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/raw/events.jsonl",
+          "replay_path": null,
+          "failure_report_path": null,
+          "seekdb_committed": null,
+          "fact_ingested": 0,
+          "memory_distilled": 0,
+          "last_fact_ingest_at": null,
+          "last_memory_distill_at": null,
+          "fact_ingest_error": null,
+          "memory_distill_error": null,
+          "reconcile_required": 0
+        }
+      ],
+      "events": [
+        {
+          "event_id": "evt_20261228T012132Z_165e96eca12b",
+          "practice_id": "prac_20261228T012132Z_3ede3b",
+          "source": "runtime",
+          "event_type": "observation",
+          "timestamp_ns": 1798420892055865088,
+          "timestamp_utc": "2026-12-28T01:21:32.055878Z",
+          "action_id": null,
+          "task_id": "task-1",
+          "skill_id": null,
+          "payload_ref": null,
+          "tags": ""
+        },
+        {
+          "event_id": "evt_20261228T012132Z_14d3aa68afb0",
+          "practice_id": "prac_20261228T012132Z_3ede3b",
+          "source": "runtime",
+          "event_type": "observation",
+          "timestamp_ns": 1798420892056222976,
+          "timestamp_utc": "2026-12-28T01:21:32.056227Z",
+          "action_id": null,
+          "task_id": "task-1",
+          "skill_id": null,
+          "payload_ref": null,
+          "tags": ""
+        },
+        {
+          "event_id": "evt_20261228T012132Z_0850dcf5cc0d",
+          "practice_id": "prac_20261228T012132Z_3ede3b",
+          "source": "runtime",
+          "event_type": "observation",
+          "timestamp_ns": 1798420892056706048,
+          "timestamp_utc": "2026-12-28T01:21:32.056709Z",
+          "action_id": null,
+          "task_id": "task-1",
+          "skill_id": null,
+          "payload_ref": null,
+          "tags": ""
+        }
+      ],
+      "practice_sessions": [
+        {
+          "session_id": "sess_20261228T012132Z_1583e34877a5",
+          "practice_id": "prac_20261228T012132Z_3ede3b",
+          "body_id": "body-A",
+          "task_name": null,
+          "started_at": "2026-12-28T01:21:32.049482Z",
+          "ended_at": "2026-12-28T01:21:32.155655Z",
+          "status": "closed",
+          "outcome": "FAILED",
+          "event_count": 3,
+          "artifact_count": 3,
+          "metadata_json": "{\"body_id\": \"body-A\"}"
+        }
+      ],
+      "practice_episodes": [
+        {
+          "episode_id": "ep_20261228T012132Z_fd4630f9",
+          "session_id": "sess_20261228T012132Z_1583e34877a5",
+          "body_id": "body-A",
+          "skill_id": null,
+          "policy_id": null,
+          "started_at": "2026-12-28T01:21:32.049482Z",
+          "ended_at": "2026-12-28T01:21:32.155788Z",
+          "outcome": "FAILED",
+          "success": 0,
+          "failure_labels_json": "[\"historical_timeout\"]",
+          "metrics_json": "{\"reward\": 0.0, \"duration_ms\": 105.281834, \"source_event_count\": 3}"
+        }
+      ],
+      "practice_artifacts": [
+        {
+          "artifact_id": "prac_20261228T012132Z_3ede3b_events_jsonl",
+          "session_id": "sess_20261228T012132Z_1583e34877a5",
+          "episode_id": "ep_20261228T012132Z_fd4630f9",
+          "artifact_type": "events_jsonl",
+          "path": "/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/raw/events.jsonl",
+          "sha256": "5947694be7f95b86d3ba422960b1ee5daae0d150b5b8d5a219f2d20b936d93b8",
+          "size_bytes": 719,
+          "schema_name": "jsonl.event.stream",
+          "created_at": "2026-12-28T01:21:32.183683Z",
+          "metadata_json": "{\"practice_id\": \"prac_20261228T012132Z_3ede3b\", \"artifact_type\": \"events_jsonl\"}"
+        },
+        {
+          "artifact_id": "prac_20261228T012132Z_3ede3b_episode_json",
+          "session_id": "sess_20261228T012132Z_1583e34877a5",
+          "episode_id": "ep_20261228T012132Z_fd4630f9",
+          "artifact_type": "episode_json",
+          "path": "/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/episode.json",
+          "sha256": "345e90d93afe2564485e01ce27be6d1eed289de8b24fa3550735645117431c2f",
+          "size_bytes": 1651,
+          "schema_name": "json.episode_summary",
+          "created_at": "2026-12-28T01:21:32.183798Z",
+          "metadata_json": "{\"practice_id\": \"prac_20261228T012132Z_3ede3b\", \"artifact_type\": \"episode_json\"}"
+        },
+        {
+          "artifact_id": "prac_20261228T012132Z_3ede3b_manifest",
+          "session_id": "sess_20261228T012132Z_1583e34877a5",
+          "episode_id": "ep_20261228T012132Z_fd4630f9",
+          "artifact_type": "manifest",
+          "path": "/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/manifest.yaml",
+          "sha256": "42cf087939a3097298bdfb7bbe9be9c1c6c268fb8655bc10def4c5f1f0b9300e",
+          "size_bytes": 1569,
+          "schema_name": "yaml.snapshot",
+          "created_at": "2026-12-28T01:21:32.183847Z",
+          "metadata_json": "{\"practice_id\": \"prac_20261228T012132Z_3ede3b\", \"artifact_type\": \"manifest\"}"
+        }
+      ],
+      "practice_event_index": []
+    },
+    "files": {
+      "sessions/prac_20261228T012132Z_3ede3b/episode.json": "{\n  \"schema_version\": \"practice.episode.v1\",\n  \"practice_id\": \"prac_20261228T012132Z_3ede3b\",\n  \"session_id\": \"sess_20261228T012132Z_1583e34877a5\",\n  \"robot_id\": \"robot\",\n  \"robot_type\": null,\n  \"task\": {\n    \"task_id\": \"task-1\",\n    \"task_name\": null,\n    \"skill_id\": null\n  },\n  \"sources\": {\n    \"dds\": false,\n    \"ros2\": false,\n    \"camera\": false,\n    \"agent\": false,\n    \"provider\": false,\n    \"sandbox\": false,\n    \"runtime\": false,\n    \"human\": false\n  },\n  \"start_time\": \"2026-12-28T01:21:32.049482Z\",\n  \"end_time\": \"2026-12-28T01:21:32.155141Z\",\n  \"duration_ms\": 105.281834,\n  \"outcome\": \"FAILED\",\n  \"reward\": 0.0,\n  \"event_count\": 3,\n  \"failure_labels\": [\n    \"historical_timeout\"\n  ],\n  \"artifacts\": {\n    \"events_jsonl\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/raw/events.jsonl\",\n    \"mcap\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/raw/events.mcap\",\n    \"timeline_jsonl\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/timeline.jsonl\",\n    \"manifest\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/manifest.yaml\",\n    \"frames\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/frames\",\n    \"artifacts\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/artifacts\",\n    \"provider\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/provider\",\n    \"sandbox\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/sandbox\",\n    \"runtime\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/runtime\",\n    \"metrics\": \"/tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/metrics\"\n  }\n}",
+      "sessions/prac_20261228T012132Z_3ede3b/manifest.yaml": "schema_version: practice.manifest.v1\npractice_id: prac_20261228T012132Z_3ede3b\nsession_id: sess_20261228T012132Z_1583e34877a5\nrobot_id: robot\nrobot_type: null\nbody_id: body-A\ntask:\n  task_id: task-1\n  task_name: null\n  skill_id: null\nstart_time: '2026-12-28T01:21:32.049482Z'\nend_time: '2026-12-28T01:21:32.180939Z'\nduration_ms: 105.281834\nevent_count: 3\nsources:\n  dds: false\n  ros2: false\n  camera: false\n  agent: false\n  provider: false\n  sandbox: false\n  runtime: false\n  human: false\nartifacts:\n  events_jsonl: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/raw/events.jsonl\n  mcap: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/raw/events.mcap\n  timeline_jsonl: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/timeline.jsonl\n  episode_json: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/episode.json\n  frames: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/frames\n  artifacts: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/artifacts\n  provider: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/provider\n  sandbox: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/sandbox\n  runtime: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/runtime\n  metrics: /tmp/example/coordinator/sessions/prac_20261228T012132Z_3ede3b/metrics\nseekdb:\n  enabled: false\n  committed: null\n  table: praxis_events\nstatus:\n  outcome: FAILED\n  failure_labels:\n  - historical_timeout\n  reward: 0.0\nfact_verify:\n  passed: false\n  errors: 1\n  warnings: 1\n",
+      "sessions/prac_20261228T012132Z_3ede3b/raw/events.jsonl": "{\"schema_version\": \"practice.event.v1\", \"practice_id\": \"prac_20261228T012132Z_3ede3b\", \"session_id\": \"sess_20261228T012132Z_1583e34877a5\", \"episode_id\": \"ep_20261228T012132Z_fd4630f9\", \"robot_id\": \"robot\", \"body_id\": \"body-A\", \"source\": \"runtime\", \"event_type\": \"observation\", \"timestamp_ns\": 1798420892056706048, \"timestamp_utc\": \"2026-12-28T01:21:32.056709Z\", \"source_timestamp_ns\": null, \"sequence_id\": 3, \"trace_id\": \"prac_20261228T012132Z_3ede3b\", \"parent_event_id\": null, \"event_id\": \"evt_20261228T012132Z_0850dcf5cc0d\", \"frame_id\": null, \"task_id\": \"task-1\", \"skill_id\": null, \"action_id\": null, \"policy_id\": null, \"payload\": {\"index\": 2, \"value\": \"历史观测2\"}, \"payload_ref\": {}, \"quality\": {}, \"tags\": []}\n",
+      "sessions/prac_20261228T012132Z_3ede3b/raw/events.jsonl.001": "{\"schema_version\": \"practice.event.v1\", \"practice_id\": \"prac_20261228T012132Z_3ede3b\", \"session_id\": \"sess_20261228T012132Z_1583e34877a5\", \"episode_id\": \"ep_20261228T012132Z_fd4630f9\", \"robot_id\": \"robot\", \"body_id\": \"body-A\", \"source\": \"runtime\", \"event_type\": \"observation\", \"timestamp_ns\": 1798420892055865088, \"timestamp_utc\": \"2026-12-28T01:21:32.055878Z\", \"source_timestamp_ns\": null, \"sequence_id\": 1, \"trace_id\": \"prac_20261228T012132Z_3ede3b\", \"parent_event_id\": null, \"event_id\": \"evt_20261228T012132Z_165e96eca12b\", \"frame_id\": null, \"task_id\": \"task-1\", \"skill_id\": null, \"action_id\": null, \"policy_id\": null, \"payload\": {\"index\": 0, \"value\": \"历史观测0\"}, \"payload_ref\": {}, \"quality\": {}, \"tags\": []}\n{\"schema_version\": \"practice.event.v1\", \"practice_id\": \"prac_20261228T012132Z_3ede3b\", \"session_id\": \"sess_20261228T012132Z_1583e34877a5\", \"episode_id\": \"ep_20261228T012132Z_fd4630f9\", \"robot_id\": \"robot\", \"body_id\": \"body-A\", \"source\": \"runtime\", \"event_type\": \"observation\", \"timestamp_ns\": 1798420892056222976, \"timestamp_utc\": \"2026-12-28T01:21:32.056227Z\", \"source_timestamp_ns\": null, \"sequence_id\": 2, \"trace_id\": \"prac_20261228T012132Z_3ede3b\", \"parent_event_id\": null, \"event_id\": \"evt_20261228T012132Z_14d3aa68afb0\", \"frame_id\": null, \"task_id\": \"task-1\", \"skill_id\": null, \"action_id\": null, \"policy_id\": null, \"payload\": {\"index\": 1, \"value\": \"历史观测1\"}, \"payload_ref\": {}, \"quality\": {}, \"tags\": []}\n"
+    }
+  }
+}
