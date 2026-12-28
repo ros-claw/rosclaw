@@ -18,6 +18,7 @@ import sysconfig
 from collections.abc import Callable, Iterator
 from concurrent.futures import Executor, Future
 from contextlib import ExitStack, contextmanager, suppress
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, distribution
@@ -37,7 +38,7 @@ from rosclaw.sandbox.validation_worker import (
     MAX_RESULT_BYTES,
     MAX_WORKER_SECONDS,
 )
-from rosclaw.utils.files import parse_json_object
+from rosclaw.utils.files import check_json_fields, parse_json_object
 
 if TYPE_CHECKING:
     from rosclaw.sandbox.verification_plugins import VerificationPlugin, VerificationPluginRegistry
@@ -123,7 +124,13 @@ class ValidationJob:
         self._cancel.set()
 
     def result(self, timeout: float | None = None) -> dict:
-        return self._future.result(timeout=timeout)
+        return deepcopy(self._future.result(timeout=timeout))
+
+
+def _snapshot(request: ValidationRequest) -> ValidationRequest:
+    # Recheck the raw fields. model_copy(update=...) can bypass validation and
+    # model_dump() can silently drop extra fields before the digest is computed.
+    return ValidationRequest.model_validate(deepcopy(vars(request)))
 
 
 def submit_validation(
@@ -136,7 +143,7 @@ def submit_validation(
 ) -> ValidationJob:
     cancellation = Event()
     future = executor.submit(
-        validate, request.model_copy(deep=True), artifact.absolute(),
+        _validate, _snapshot(request), artifact.absolute(),
         timeout_s=timeout_s, cancel=cancellation, plugins=plugins,
     )
     return ValidationJob(future, cancellation)
@@ -151,12 +158,26 @@ def validate(
     plugins: VerificationPluginRegistry | None = None,
 ) -> dict:
     """Check a local evidence snapshot with a bounded, optionally cancellable worker."""
+    return _validate(
+        _snapshot(request), artifact.absolute(), timeout_s=timeout_s, cancel=cancel, plugins=plugins,
+    )
+
+
+def _validate(
+    request: ValidationRequest,
+    artifact: Path,
+    *,
+    timeout_s: float,
+    cancel: Event | None,
+    plugins: VerificationPluginRegistry | None,
+) -> dict:
     if isinstance(timeout_s, bool) or not 0 < timeout_s <= MAX_WORKER_SECONDS:
         raise ValueError(f"Worker timeout must be within (0, {MAX_WORKER_SECONDS}] seconds")
     started_at = datetime.now(UTC)
     request_digest = hashlib.sha256(request.request_id.encode()).hexdigest()
     try:
-        payload = request.model_dump()
+        payload = vars(request)
+        check_json_fields(payload)
         request_bytes = canonical_json(payload).encode()
         request_digest = hashlib.sha256(request_bytes).hexdigest()
         if request.evidence_kind == "NUMERIC_CHECK" and not _bounded_numeric_details(payload):
@@ -174,7 +195,7 @@ def validate(
                 "revision": request.backend_version,
                 "domain": domain,
                 "digest_sha256": request.subject_digest,
-                "ref": artifact.absolute().as_uri(),
+                "ref": artifact.as_uri(),
             }
         )
     return {

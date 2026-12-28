@@ -667,3 +667,83 @@ def test_interpreter_package_alias_cannot_hide_mount_target(tmp_path, monkeypatc
     result = validation._run_namespaced_worker([], ["-c", "print('ran')"], b"", b"", 2, None)
     assert isinstance(result, validation.CheckResult)
     assert result.reason == "VALIDATION_WORKER_ISOLATION_UNAVAILABLE"
+
+
+def test_request_snapshot_binds_every_field_during_check(monkeypatch, replay_request):
+    request, artifact = replay_request
+    expected = request.model_dump()
+    digest = hashlib.sha256(validation.canonical_json(expected).encode()).hexdigest()
+
+    def mutate(header, *_):
+        assert json.loads(header) == expected
+        request.scope_id = "other-site"
+        request.request_id = "other-request"
+        request.property_ids[0] = "other.property"
+        request.assumption_digest = "b" * 64
+        request.subject_digest = "c" * 64
+        request.details["robot_id"] = "other-body"
+        return validation.CheckResult("UNKNOWN", "FIXTURE")
+
+    monkeypatch.setattr(validation, "_run_builtin_worker", mutate)
+    report = validation.validate(request, artifact)
+    assert report["request_digest"] == digest
+    for name in ("scope_id", "request_id", "assumption_digest"):
+        assert report[name] == expected[name]
+    assert report["properties"][0]["property_id"] == expected["property_ids"][0]
+    assert report["evidence"][0]["scope_id"] == expected["scope_id"]
+    assert report["evidence"][0]["digest_sha256"] == expected["subject_digest"]
+
+
+def test_job_result_is_a_detached_copy(monkeypatch, replay_request):
+    monkeypatch.setattr(
+        validation, "_run_builtin_worker",
+        lambda *_: validation.CheckResult("UNKNOWN", "FIXTURE", {"measurements": [1]}),
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        job = validation.submit_validation(executor, *replay_request)
+        first = job.result(timeout=3)
+    first["verdict"] = first["properties"][0]["verdict"] = "PASS"
+    first["details"]["measurements"].append(7)
+    first["evidence"].clear()
+    second = job.result()
+    assert job.status() == second["verdict"] == second["properties"][0]["verdict"] == "UNKNOWN"
+    assert second["details"] == {"measurements": [1]}
+    assert len(second["evidence"]) == 1
+
+
+@pytest.mark.parametrize("update", [{"scope_id": ""}, {"unknown_field": True}, {"property_ids": []}])
+def test_invalid_envelope_cannot_reach_worker(monkeypatch, replay_request, update):
+    request, artifact = replay_request
+    monkeypatch.setattr(validation, "_run_builtin_worker", lambda *_: pytest.fail("invalid input"))
+    with pytest.raises(ValueError):
+        validation.validate(request.model_copy(update=update), artifact)
+
+
+@pytest.mark.parametrize("value", [{1: "mixed"}, {"a": float("inf")}, {"b": float("nan")}])
+def test_lossy_assumptions_do_not_reach_worker(monkeypatch, replay_request, value):
+    request, artifact = replay_request
+    request.details["input"] = value
+    monkeypatch.setattr(validation, "_run_builtin_worker", lambda *_: pytest.fail("invalid input"))
+    result = validation.validate(request, artifact)
+    assert result["verdict"] == "FAIL"
+    assert result["properties"][0]["reason"] == "VALIDATION_REQUEST_INVALID"
+    assert not result["evidence"]
+
+
+def test_queued_request_cannot_rebind_replaced_artifact(monkeypatch, replay_request):
+    request, artifact = replay_request
+    monkeypatch.setattr(validation, "_run_builtin_worker", lambda *_: pytest.fail("changed input"))
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        gate = Event()
+        executor.submit(gate.wait)
+        try:
+            job = validation.submit_validation(executor, request, artifact)
+            artifact.write_bytes(b"replacement")
+            request.subject_digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+            request.scope_id = "other-site"
+        finally:
+            gate.set()
+        result = job.result(timeout=3)
+    assert job.status() == "FAIL" and result["scope_id"] == "site-a"
+    assert result["properties"][0]["reason"] == "SUBJECT_DIGEST_MISMATCH"
+    assert not result["evidence"]
