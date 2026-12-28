@@ -16,6 +16,15 @@ from typing import Any
 from rosclaw.memory.seekdb_client import SeekDBAddress, SeekDBPoolTimeout
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 from rosclaw.storage.snapshot_files import _sync_directory
+from rosclaw.utils.files import parse_json_object
+
+
+def staged_fact(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep transport identity distinct from, and consistent with, the staged fact."""
+    key = payload.get("idempotency_key")
+    if not isinstance(key, str) or not key.strip() or key != payload.get("id"):
+        raise ValueError("fact outbox identity mismatch")
+    return {name: value for name, value in payload.items() if name != "idempotency_key"}
 
 
 def fact_retry_limit(error: Exception) -> int | None:
@@ -122,11 +131,17 @@ class FactCursor:
                 )
             return
         self._raw, previous = row
-        data = json.loads(self._raw)
+        if not isinstance(self._raw, str) or len(self._raw.encode()) > 2048:
+            raise ValueError("invalid or oversized fact checkpoint")
+        try:
+            data = parse_json_object(self._raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("invalid fact checkpoint") from exc
         if (
-            not isinstance(data, dict)
-            or "destination" not in data
+            "destination" not in data
             or data.get("queue") != self.queue
+            or any(type(part) is not int for part in data["queue"])
+            or json.dumps(data, sort_keys=True) != self._raw
         ):
             raise ValueError("invalid checkpoint or replaced outbox. Replay into a fresh queue")
         if data["destination"] is not None and data["destination"] != self._destination():
@@ -169,7 +184,9 @@ class FactCursor:
         if self.saved and self.saved["destination"] not in (None, destination):
             raise ValueError("fact outbox destination is incomplete or changed")
         data = {**data, "queue": self.queue, "destination": destination}
-        raw = json.dumps(data, sort_keys=True)
+        raw = json.dumps(data, sort_keys=True, allow_nan=False)
+        if len(raw.encode()) > 2048:
+            raise ValueError("oversized fact checkpoint")
         self.outbox.advance_checkpoint(self.target, raw, self._raw)
         save_cursor(self.path, data)
         self._raw, self.saved = raw, data

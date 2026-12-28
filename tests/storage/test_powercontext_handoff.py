@@ -149,6 +149,7 @@ def test_interrupted_handoff_replays_the_original_locator_once(follower, monkeyp
         assert follow("two") == int(cut != "delivered")
         assert interrupted == [cut]
     with closing(OutboxStore(str(sql))) as primary, closing(OutboxStore(str(pc))) as secondary:
+        primary.bind_delivery(receipt_facts.TARGET, destination_binding(sql).read_text())
         primary.wake_retries(receipt_facts.TARGET, {job.id for job in primary.records()})
         before = [(job.id, job.idempotency_key) for job in secondary.records()]
         assert len(before) == 2
@@ -181,8 +182,10 @@ def test_purging_delivered_sources_keeps_the_handoff(follower):
     assert follow("one") == 0
     with closing(OutboxStore(str(pc))) as queue:
         [job] = queue.records()
+        target = pc_receipt_delivery.TARGET
+        queue.bind_delivery(target, destination_binding(pc).read_text())
         queue.mark_delivered(job.id)
-        assert queue.purge_delivered(retention_sec=0) == 1
+        assert queue.purge_delivered(retention_sec=0, target=target) == 1
     assert follow("two") == 0
     assert len(starts) == 2
     with closing(OutboxStore(str(pc))) as queue:
@@ -251,6 +254,11 @@ def test_unrelated_ledger_cannot_become_a_source_on_first_pair(
     with closing(OutboxStore(str(sql))) as queue:
         [job] = queue.pending()
         if quarantined:
+            # An offline, unbound spool cannot be settled. Simulate a previous
+            # attempt at the configured destination that was quarantined.
+            from rosclaw.storage.fact_delivery import FactCursor
+
+            FactCursor(queue, receipt_facts.TARGET, sql.with_suffix(".receipt-cursor")).destination(False)
             queue.mark_failed(job.id, "unavailable", max_retries=1)
     assert follow("one") == 1
     assert "fresh" in capsys.readouterr().err

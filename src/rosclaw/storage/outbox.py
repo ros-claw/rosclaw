@@ -154,6 +154,7 @@ class OutboxStore:
         self._max_records = max_records
         self._delivered_retention_sec = delivered_retention_sec
         self._conn: sqlite3.Connection | None = None
+        self._delivery: tuple[str, str | None] | None = None
         self._lock = threading.RLock()
 
     def connect(self) -> None:
@@ -187,12 +188,12 @@ class OutboxStore:
 
     def bind_delivery(self, target: str, destination: str | None) -> None:
         """Claim a dedicated spool, even when the import has no live feed cursor."""
+        if not target.strip() or (destination is not None and (
+            len(destination) != 64 or any(c not in "0123456789abcdef" for c in destination)
+        )):
+            raise ValueError("invalid fact destination binding")
         with self._lock, self._connection as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS outbox_delivery ("
-                "id INTEGER PRIMARY KEY CHECK (id = 1), target TEXT NOT NULL, destination TEXT)"
-            )
             row = db.execute("SELECT target, destination FROM outbox_delivery").fetchone()
             if row is None:
                 # Pre-upgrade queues may already contain undelivered or quarantined facts.
@@ -201,6 +202,11 @@ class OutboxStore:
                         f"SELECT 1 FROM {table} WHERE target != ? LIMIT 1", (target,)
                     ).fetchone():
                         raise ValueError("use a dedicated outbox for each fact type")
+                if db.execute(
+                    "SELECT 1 FROM outbox WHERE status='inflight' AND lease_expires_at >= ? LIMIT 1",
+                    (time.time(),),
+                ).fetchone():
+                    raise ValueError("cannot bind a fact outbox with an active lease")
                 db.execute("INSERT INTO outbox_delivery VALUES (1, ?, ?)", (target, destination))
             elif row["target"] != target:
                 raise ValueError("use a dedicated outbox for each fact type")
@@ -208,6 +214,22 @@ class OutboxStore:
                 db.execute("UPDATE outbox_delivery SET destination = ?", (destination,))
             elif row["destination"] != destination:
                 raise ValueError("fact outbox destination is incomplete or changed")
+
+            self._delivery = (target, destination)
+
+    def _require_delivery(
+        self, db: sqlite3.Connection, target: str | None, *, staging: bool = False
+    ) -> None:
+        """Check the durable binding inside the mutation, including already-open connections."""
+        binding = db.execute("SELECT target, destination FROM outbox_delivery").fetchone()
+        if binding is None:
+            if self._delivery is not None:
+                raise ValueError("fact outbox destination is missing")
+            return
+        if target != binding["target"]:
+            raise ValueError("use a dedicated outbox for each fact type")
+        if self._delivery != tuple(binding) or (not staging and binding["destination"] is None):
+            raise ValueError("fact outbox destination is incomplete or changed")
 
     def checkpoint(self, target: str) -> tuple[str, str | None] | None:
         """Latest committed cursor and digest of the preceding external cursor."""
@@ -233,6 +255,10 @@ class OutboxStore:
 
     def _create_tables(self) -> None:
         with self._lock:
+            self._connection.execute(
+                "CREATE TABLE IF NOT EXISTS outbox_delivery ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), target TEXT NOT NULL, destination TEXT)"
+            )
             self._connection.execute(
                 "CREATE TABLE IF NOT EXISTS outbox_checkpoint ("
                 "target TEXT PRIMARY KEY, cursor TEXT NOT NULL, previous TEXT)"
@@ -353,6 +379,7 @@ class OutboxStore:
             raise ValueError("Conflicting outbox idempotency key")
         with self._lock, self._connection as db:
             db.execute("BEGIN IMMEDIATE")
+            self._require_delivery(db, target, staging=True)
             existing = self._matching_outbox_id(
                 target, idempotency_key, payload_sha, entity_type, entity_id
             )
@@ -454,6 +481,7 @@ class OutboxStore:
             # Different store instances do not share the Python lock. Serialize
             # selection, assignment and snapshot, then validate after commit.
             db.execute("BEGIN IMMEDIATE")
+            self._require_delivery(db, target)
             now = time.time()
             candidates = db.execute(
                 f"""
@@ -572,6 +600,11 @@ class OutboxStore:
         """
         now = time.time()
         with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT target FROM outbox WHERE id = ?", (record_id,)).fetchone()
+            if row is None:
+                return
+            self._require_delivery(db, row["target"])
             cursor = db.execute(
                 """
                 UPDATE outbox
@@ -590,6 +623,8 @@ class OutboxStore:
         """Make delayed retries eligible without changing their identity or failure count."""
         now = time.time()
         with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_delivery(db, target)
             db.executemany(
                 """UPDATE outbox SET next_retry_at = ?
                    WHERE target = ? AND id = ? AND status = 'retry' AND next_retry_at > ?""",
@@ -603,6 +638,8 @@ class OutboxStore:
         retention = self._delivered_retention_sec if retention_sec is None else retention_sec
         cutoff = time.time() - retention
         with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_delivery(db, target)
             cursor = db.execute(
                 "DELETE FROM outbox WHERE status = 'delivered' AND updated_at < ? "
                 "AND (? IS NULL OR target = ?)",
@@ -627,6 +664,7 @@ class OutboxStore:
             ).fetchone()
             if row is None:
                 return
+            self._require_delivery(db, row["target"])
             if row["status"] == "delivered" or row["lease_owner"] != owner:
                 logger.warning(
                     "mark_failed(%s) ignored: lease owned by %s, not %s",
@@ -827,6 +865,7 @@ class OutboxStore:
             if self._conn:
                 self._conn.close()
                 self._conn = None
+                self._delivery = None
 
 
 class OutboxWorker:

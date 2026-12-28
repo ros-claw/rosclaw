@@ -28,6 +28,7 @@ from rosclaw.storage.fact_delivery import (
     fact_retry_limit,
     lock_delivery,
     private_queue,
+    staged_fact,
 )
 from rosclaw.storage.outbox import OutboxStore, OutboxWorker
 from rosclaw.storage.pc_receipt_delivery import TARGET as PC_TARGET
@@ -224,7 +225,7 @@ class _ReceiptFactWriter:
         self._powercontext = powercontext
 
     def save_to_seekdb(self, payload: dict[str, Any]) -> None:
-        payload.pop("idempotency_key", None)
+        payload = staged_fact(payload)
         if self._powercontext is not None and payload["scope_id"] != self._powercontext[1]:
             raise ValueError("Receipt is outside the configured PowerContext delivery scope")
         self._store.write_receipt_fact(payload)

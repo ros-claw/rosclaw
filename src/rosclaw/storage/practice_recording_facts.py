@@ -19,6 +19,7 @@ from rosclaw.storage.fact_delivery import (
     drain_facts,
     lock_delivery,
     private_queue,
+    staged_fact,
 )
 from rosclaw.storage.outbox import OutboxStore, _canonical_sha256
 from rosclaw.storage.snapshot_files import _file_fingerprint, _stable_file, _token
@@ -173,9 +174,12 @@ def stage_recording_feed(
     progress = FactCursor(outbox, TARGET, checkpoint)
     saved = progress.saved
     if saved is not None:
-        if saved.get("source") != source:
+        if (
+            saved.keys() != {"source", "sequence", "position", "digest", "queue", "destination"}
+            or saved["source"] != source
+        ):
             raise ValueError("recording checkpoint source, scope or index mode changed")
-        sequence, position = saved.get("sequence"), saved.get("position")
+        sequence, position = saved["sequence"], saved["position"]
         if type(sequence) is not int or type(position) is not int or not 0 < sequence <= position:
             raise ValueError("invalid recording checkpoint")
     try:
@@ -228,7 +232,7 @@ class _RecordingWriter:
         self._store = store
 
     def save_to_seekdb(self, payload: dict[str, Any]) -> None:
-        payload.pop("idempotency_key", None)
+        payload = staged_fact(payload)
         self._store.write_practice_recording_fact(payload)
 
 

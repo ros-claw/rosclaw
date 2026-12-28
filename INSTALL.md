@@ -546,6 +546,14 @@ delivery command. Inspection works offline and shows counters and up to
 `failed` counts outstanding records with previous failures.
 `oldest_unacknowledged_sec` includes backoff and in-flight time.
 Check `dead_letters` separately. The feed cursor reports staging progress.
+Use one queue per fact type and destination. Offline staging can precede
+the first online binding. After a restart, resume with the original database,
+queue and cursor. The follower checks the destination again before claiming
+or settling work, including on connections opened before the binding.
+An active delivery lease blocks first-time binding. Let the original consumer
+finish or reconcile the remote fact before retrying. Keep the queue and
+its companion files together. If the cursor or identity is inconsistent,
+restore a verified copy or replay the retained feed into a fresh private queue.
 Confirm the final result through SeekDB and, when configured, the
 [PowerContext artifact search](plugins/powercontext-physical/README.md).
 Use separate environments for Core and PowerContext 1.6.2 Server. Run

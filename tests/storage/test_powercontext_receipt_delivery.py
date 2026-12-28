@@ -142,6 +142,7 @@ def test_only_committed_facts_enqueue_a_source(tmp_path, locator):
     store = Mock()
     store.write_receipt_fact.side_effect = OSError("SQL offline")
     fact = {
+        "id": "id-a",
         "scope_id": "site-a",
         "body_id": locator.body_id,
         "action_id": locator.action_id,
@@ -222,7 +223,7 @@ def test_sql_scope_conflict_is_quarantined_before_commit(tmp_path):
     queue = OutboxStore(str(tmp_path / "sql"))
     pc = OutboxStore(str(tmp_path / "pc"))
     store = Mock()
-    queue.enqueue(TARGET, {"scope_id": "other"}, idempotency_key="one")
+    queue.enqueue(TARGET, {"id": "one", "scope_id": "other"}, idempotency_key="one")
     stats = flush_daemon_receipts(queue, store, powercontext=(pc, "site-a"))
     assert stats["dead_letters"] == 1 and stats["retry"] == 0
     store.write_receipt_fact.assert_not_called()

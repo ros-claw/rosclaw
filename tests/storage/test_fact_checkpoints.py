@@ -271,3 +271,132 @@ def test_offline_claim_allows_first_destination_and_credential_rotation(tmp_path
         with closing(OutboxStore(str(path))) as queue:
             assert FactCursor(queue, TARGET, cursor).destination(False) == url
     assert not cursor.exists()
+
+
+@pytest.mark.parametrize("other", ["seekdb_http", "active_projection", "practice_recording_facts"])
+def test_dedicated_queue_rejects_mixed_writes_after_binding(tmp_path, other):
+    from rosclaw.storage.receipt_facts import TARGET
+
+    path = str(tmp_path / "queue")
+    with closing(OutboxStore(path)) as owner, closing(OutboxStore(path)) as stale:
+        stale.connect()
+        owner.bind_delivery(TARGET, "a" * 64)
+        for queue in (owner, stale):
+            with pytest.raises(ValueError, match="dedicated"):
+                queue.enqueue(other, {"id": "misrouted"})
+        assert owner.records() == []
+
+
+@pytest.mark.parametrize("target", [None, "seekdb_http", "daemon_receipt_facts"])
+def test_unbound_consumer_cannot_claim_another_destinations_facts(tmp_path, target):
+    from rosclaw.storage.receipt_facts import TARGET
+
+    path = str(tmp_path / "queue")
+    with closing(OutboxStore(path)) as owner, closing(OutboxStore(path)) as consumer:
+        consumer.connect()
+        owner.bind_delivery(TARGET, "a" * 64)
+        job = owner.enqueue(TARGET, {"id": "first"}, idempotency_key="first")
+        with pytest.raises(ValueError, match="dedicated|destination"):
+            consumer.claim(owner="unbound", target=target)
+        with pytest.raises(ValueError, match="destination"):
+            consumer.bind_delivery(TARGET, "b" * 64)
+        assert owner.records()[0].status == "pending"
+        consumer.bind_delivery(TARGET, "a" * 64)
+        [claimed] = consumer.claim(owner="bound", target=TARGET)
+        assert claimed.id == job
+
+
+def test_dedicated_offline_spool_cannot_deliver_until_bound(tmp_path):
+    from rosclaw.storage.receipt_facts import TARGET
+
+    path = str(tmp_path / "queue")
+    with closing(OutboxStore(path)) as staging, closing(OutboxStore(path)) as follower:
+        staging.bind_delivery(TARGET, None)
+        job = staging.enqueue(TARGET, {"id": "first"}, idempotency_key="first")
+        with pytest.raises(ValueError, match="destination"):
+            staging.claim(owner="too-early", target=TARGET)
+        follower.bind_delivery(TARGET, "a" * 64)
+        with pytest.raises(ValueError, match="destination"):
+            staging.claim(owner="stale", target=TARGET)
+        with pytest.raises(ValueError, match="destination"):
+            staging.enqueue(TARGET, {"id": "other"})
+        assert [r.id for r in follower.claim(owner="bound", target=TARGET)] == [job]
+
+
+@pytest.mark.parametrize("kind", ["receipt", "recording"])
+@pytest.mark.parametrize("mutation", ["unknown", "wrong", "missing"])
+def test_wrong_queue_identity_never_reaches_sql_or_handoff(tmp_path, kind, mutation):
+    from unittest.mock import Mock
+
+    from rosclaw.storage import practice_recording_facts as recording
+    from rosclaw.storage import receipt_facts as receipt
+    from rosclaw.storage.fact_delivery import fact_retry_limit
+    from rosclaw.storage.outbox import OutboxWorker
+
+    target = receipt.TARGET if kind == "receipt" else recording.TARGET
+    store = Mock()
+    with closing(OutboxStore(str(tmp_path / "queue"))) as queue:
+        fact = {} if mutation == "missing" else {"id": "a"}
+        key = None if mutation == "unknown" else "b"
+        job = queue.enqueue(target, fact, idempotency_key=key)
+        writer = (receipt._ReceiptFactWriter(store, None) if kind == "receipt"
+                  else recording._RecordingWriter(store))
+        OutboxWorker(queue, writer, target=target, retry_limit=fact_retry_limit).flush()
+        assert not store.mock_calls
+        assert [row.id for row in queue.dead_letters()] == [job]
+        assert queue.stats()["delivered"] == 0
+
+
+def test_binding_cannot_steal_a_live_lease_and_unbound_handles_cannot_settle(tmp_path):
+    from rosclaw.storage.receipt_facts import TARGET
+
+    path = str(tmp_path / "queue")
+    with closing(OutboxStore(path)) as owner, closing(OutboxStore(path)) as consumer:
+        job = consumer.enqueue(TARGET, {"id": "ready"}, idempotency_key="ready")
+        consumer.claim(owner="in-progress", target=TARGET)
+        with pytest.raises(ValueError, match="lease"):
+            owner.bind_delivery(TARGET, "a" * 64)
+        consumer.mark_delivered(job, owner="in-progress")
+        owner.bind_delivery(TARGET, "a" * 64)
+        other = owner.enqueue(TARGET, {"id": "new"}, idempotency_key="new")
+        for settle in (consumer.mark_delivered, consumer.mark_failed):
+            with pytest.raises(ValueError, match="destination"):
+                settle(other)
+        with pytest.raises(ValueError, match="dedicated|destination"):
+            consumer.purge_delivered(retention_sec=0)
+        assert {r.id: r.status for r in owner.records()} == {job: "delivered", other: "pending"}
+
+
+@pytest.mark.parametrize("corruption", ["duplicate", "float_identity", "oversized", "field"])
+def test_ambiguous_durable_cursor_cannot_resume_or_skip(stream, corruption):
+    import json
+    import sqlite3
+
+    path, cursor, append, stage = stream
+    append("first")
+    stage()
+    checkpoint = json.loads(cursor.read_text())
+    if corruption == "float_identity":
+        checkpoint["queue"][0] = float(checkpoint["queue"][0])
+    if corruption == "field":
+        checkpoint["foreign_scope"] = "other"
+    raw = json.dumps(checkpoint, sort_keys=True)
+    if corruption == "duplicate":
+        raw = '{"destination":"different",' + raw[1:]
+    elif corruption == "oversized":
+        raw += " " * 2048
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE outbox_checkpoint SET cursor=?", (raw,))
+    if corruption == "oversized":
+        cursor.unlink()
+    else:
+        cursor.write_text(raw)
+    append("second")
+    with pytest.raises(ValueError, match="checkpoint"):
+        stage()
+    with closing(OutboxStore(str(path))) as queue:
+        assert queue.stats()["pending"] == 1
+    if corruption == "oversized":
+        assert not cursor.exists()
+    else:
+        assert cursor.read_text() == raw
