@@ -54,6 +54,7 @@ from rosclaw.runtime.bus import RuntimeBus
 from rosclaw.runtime.component import RuntimeConsumer
 from rosclaw.runtime.event import RuntimeEvent
 from rosclaw.storage.snapshot_files import _token
+from rosclaw.utils.files import parse_json_object
 
 if TYPE_CHECKING:
     from rosclaw.data.flywheel import DataFlywheel, EventType
@@ -326,6 +327,12 @@ class PracticeRecorder(RuntimeConsumer):
                 return None
             try:
                 envelope = self._record_event(event)
+            except RecordingIdentityError:
+                self._capture_errors += 1
+                if direct:
+                    raise
+                logger.error("Rejected inconsistent Practice event, recording incomplete")
+                return None
             except Exception:
                 # Conversion can fail before a sequence ID exists. Watermarks
                 # alone cannot distinguish that gap from a shorter recording.
@@ -1135,9 +1142,10 @@ class PracticeRecorder(RuntimeConsumer):
                 raw = stream.readline()
                 if not raw.endswith(b"\n"):
                     raise ValueError("missing deferred event")
-                event = PracticeEventEnvelope.model_validate_json(raw, strict=True)
+                event = PracticeEventEnvelope.model_validate(parse_json_object(raw), strict=True)
                 if (
                     event.sequence_id != sequence
+                    or event.timestamp_ns != event.utc_nanoseconds()
                     or event.practice_id != self._session.practice_id
                     or event.session_id != self._session.session_id
                     or event.episode_id != self._session.episode_id

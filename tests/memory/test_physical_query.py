@@ -1132,3 +1132,45 @@ def test_recent_recordings_reject_conflicts_even_at_page_boundary(top_k, damaged
     assert not result["hits"]
     expected = "FACT_INTEGRITY_ERROR" if damaged else "FACT_IDENTITY_CONFLICT"
     assert result["omissions"] == {"recording": expected}
+
+
+def test_recording_streams_with_a_repeated_body_never_enter_memory(tmp_path):
+    import hashlib
+
+    from rosclaw.practice.storage.layout import PracticeLayout
+
+    pytest.importorskip("mcap")
+    from mcap.writer import Writer
+
+    facts = Facts()
+    path = PracticeLayout(tmp_path).mcap_path("recorded")
+    path.parent.mkdir(parents=True)
+    with path.open("wb") as f:
+        writer = Writer(f)
+        writer.start()
+        channel = writer.register_channel("/rosclaw/events", "json", 0)
+        for i, extra in enumerate((b"", b'"body_id":"other-body",'), start=1):
+            content = {
+                "robot_id": "robot-a", "body_id": "limo-a", "practice_id": "recorded",
+                "event_id": f"sample-{i}", "timestamp_ns": i, "event_type": "observation",
+                "stream_id": "rgbd", "clock_id": "capture", "clock_epoch": 1,
+                "source_timestamp_ns": i, "frame_id": "optical",
+            }
+            writer.add_message(channel, i, b"{" + extra + json.dumps(content).encode()[1:], i)
+        writer.finish()
+    facts.recording["robot_id"] = "robot-a"
+    facts.recording["asset"] |= {
+        "path": path.relative_to(tmp_path).as_posix(),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "size_bytes": path.stat().st_size,
+    }
+    facts.recording["content_hash"] = _canonical_sha256(
+        {k: v for k, v in facts.recording.items() if k != "content_hash"}
+    )
+    query = _query(
+        action_id=None, recording_id=facts.recording["id"],
+        allowed_domains=["UNKNOWN"], recording_streams={},
+    )
+    result = _retrieve(query, facts, recordings_root=tmp_path)
+    assert not result["hits"]
+    assert result["expert_status"]["recording"] == "RECORDING_INVALID"

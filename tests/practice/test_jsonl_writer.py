@@ -6,6 +6,9 @@ import json
 import tempfile
 from pathlib import Path
 
+import pytest
+
+from rosclaw.practice.storage.events import iter_recording_events
 from rosclaw.practice.writers.jsonl_writer import JsonlWriter
 
 
@@ -32,20 +35,28 @@ def test_multiple_records():
         assert [json.loads(line)["i"] for line in lines] == [0, 1, 2]
 
 
-def test_bad_record_written_as_string():
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "events.jsonl"
-        writer = JsonlWriter(path)
+@pytest.mark.parametrize("bad", [
+    object(), {"payload": {1: "other", "1": "mine"}}, {"value": object()},
+    {"value": float("nan")}, {"value": float("inf")},
+])
+def test_invalid_records_cannot_corrupt_the_next_offset(tmp_path, bad):
+    path = tmp_path / "events.jsonl"
+    with JsonlWriter(path) as writer:
         writer.write({"ok": True})
-        writer.write(object())  # type: ignore[arg-type]
-        writer.write({"ok": False})
-        writer.close()
-        lines = path.read_text(encoding="utf-8").strip().splitlines()
-        assert len(lines) == 3
-        assert json.loads(lines[0])["ok"] is True
-        assert json.loads(lines[2])["ok"] is False
-        # middle line is the string representation of the object
-        assert "object object" in lines[1]
+        prior = writer.bytes_written
+        for write in (writer.write, writer.write_atomic):
+            with pytest.raises((ValueError, TypeError)):
+                write(bad)
+            assert writer.bytes_written == prior
+        assert writer.write({"ok": False}) == prior
+    assert list(iter_recording_events(path)) == [{"ok": True}, {"ok": False}]
+
+
+def test_quality_diagnostics_can_report_nan_but_cannot_choose_an_identity(tmp_path):
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"task_id":"wrong","task_id":"right","sensor":NaN}\n')
+    with pytest.raises(ValueError, match="line 1"):
+        list(iter_recording_events(path, strict_numbers=False))
 
 
 def test_rotation():

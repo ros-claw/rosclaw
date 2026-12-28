@@ -375,3 +375,132 @@ def test_resealed_recording_requires_consistent_observation_identities(tmp_path,
             assert not target.exists()
     finally:
         queue.close()
+
+
+@pytest.mark.parametrize("change", ["repeated_task", "repeated_measurement", "overflow", "utc"])
+def test_identical_resealed_bytes_cannot_override_event_identity(tmp_path, change):
+    from mcap.writer import Writer
+
+    layout = _record(tmp_path / "src", capture={"frame_id": "imu"})
+    shutil.rmtree(layout.indexes_dir)
+    seal = layout.session_dir(PID) / "recovery.json"
+    receipt = json.loads(seal.read_bytes())
+    source = layout.events_jsonl_path(PID)
+    lines = source.read_bytes().splitlines()
+    if change == "utc":
+        row = json.loads(lines[0])
+        row["timestamp_utc"] = "1970-01-01T00:00:00.000000001Z"
+        lines[0] = json.dumps(row).encode()
+    else:
+        prefix = {
+            "repeated_task": b'"task_id":"other-task",',
+            "repeated_measurement": b'"payload":{"state":0,"state":1},',
+            "overflow": b'"extra":1e1000,',
+        }[change]
+        lines[0] = b"{" + prefix + lines[0][1:]
+    source.write_bytes(b"\n".join(lines) + b"\n")
+    archive = layout.mcap_path(PID)
+    with archive.open("wb") as f:
+        writer = Writer(f)
+        writer.start()
+        channel = writer.register_channel("/rosclaw/events", "json", 0)
+        for sequence, line in enumerate(lines, 1):
+            when = json.loads(line)["timestamp_ns"]
+            writer.add_message(channel, when, line, when, sequence=sequence)
+        writer.finish()
+    for key, path in (("events_mcap", archive), ("events_jsonl", source)):
+        receipt["files"][key].update(sha256=_digest(path), size_bytes=path.stat().st_size)
+    seal.write_bytes(_json_bytes(receipt))
+    digest = _digest(seal)
+    source.unlink()
+    target = tmp_path / "destination"
+    queue = OutboxStore(str(tmp_path / "spool"))
+    try:
+        with pytest.raises(ValueError, match="envelope|timestamp"):
+            stage_practice_recording(
+                layout.data_root, PID, scope_id="lab", outbox=queue, recovery_sha256=digest
+            )
+        assert queue.stats()["total"] == 0
+        assert _command(layout.data_root, target, digest) == 1
+        assert not target.exists()
+    finally:
+        queue.close()
+
+
+@pytest.mark.parametrize("field", ["event_count", "success", "manifest_count", "migration_claim"])
+def test_recovery_compares_exact_types_and_migration_inventory(tmp_path, field):
+    layout = _record(tmp_path / "src")
+    shutil.rmtree(layout.indexes_dir)
+    seal = layout.session_dir(PID) / "recovery.json"
+    receipt = json.loads(seal.read_bytes())
+    if field in {"event_count", "success"}:
+        key = "summary"
+        path = next(layout.sessions_dir.rglob("summary_*.yaml"))
+    else:
+        key = "manifest"
+        path = layout.manifest_path(PID)
+    document = yaml.safe_load(path.read_bytes())
+    if field == "success":
+        assert type(document["success"]) is bool
+        document["success"] = int(document["success"])
+    elif field == "migration_claim":
+        document["legacy_source"] = {
+            "format": "practice.migration.1.3.v1",
+            "stream": {k: receipt["files"]["events_jsonl"][k] for k in ("sha256", "size_bytes")},
+        }
+    else:
+        assert document["event_count"] == 1
+        document["event_count"] = True
+    path.write_bytes(_json_bytes(document))
+    receipt["files"][key].update(sha256=_digest(path), size_bytes=path.stat().st_size)
+    seal.write_bytes(_json_bytes(receipt))
+    queue = OutboxStore(str(tmp_path / "outbox"))
+    try:
+        with pytest.raises(ValueError, match="manifest|summary|migration"):
+            stage_practice_recording(
+                layout.data_root, PID, scope_id="lab", outbox=queue, recovery_sha256=_digest(seal)
+            )
+        assert queue.stats()["total"] == 0
+    finally:
+        queue.close()
+
+
+@pytest.mark.parametrize("table, field, replacement", [
+    ("practice_episodes", "metrics_json", """'{"measure":1,"measure":2}'"""),
+    ("practice_artifacts", "metadata_json", """'{"task":"other","task":"mine"}'"""),
+    ("practice_episodes", "success", "2"),
+])
+def test_live_seal_cannot_ingest_ambiguous_catalog_rows(tmp_path, table, field, replacement):
+    layout = _record(tmp_path / "src")
+    with sqlite3.connect(layout.catalog_db_path) as conn:
+        conn.execute(f"UPDATE {table} SET {field}={replacement}")
+    conn.close()
+    queue = OutboxStore(str(tmp_path / "outbox"))
+    try:
+        with pytest.raises(ValueError, match="Duplicate|success|recording"):
+            stage_practice_recording(layout.data_root, PID, scope_id="lab", outbox=queue)
+        assert queue.stats()["total"] == 0
+    finally:
+        queue.close()
+
+
+@pytest.mark.parametrize("field", ["events_jsonl", "events_mcap", "manifest", "extra"])
+def test_archive_requires_exact_receipt_file_inventory_and_integer_sizes(tmp_path, field):
+    layout = _record(tmp_path / "src")
+    shutil.rmtree(layout.indexes_dir)
+    seal = layout.session_dir(PID) / "recovery.json"
+    receipt = json.loads(seal.read_bytes())
+    if field == "extra":
+        receipt["files"]["other"] = dict(receipt["files"]["manifest"])
+    else:
+        receipt["files"][field]["size_bytes"] = float(receipt["files"][field]["size_bytes"])
+    seal.write_bytes(_json_bytes(receipt))
+    queue = OutboxStore(str(tmp_path / "outbox"))
+    try:
+        with pytest.raises(ValueError, match="recording|inventory"):
+            stage_practice_recording(
+                layout.data_root, PID, scope_id="lab", outbox=queue, recovery_sha256=_digest(seal)
+            )
+        assert queue.stats()["total"] == 0
+    finally:
+        queue.close()

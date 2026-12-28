@@ -168,3 +168,12 @@ def test_cmd_db_reconcile_all_json(tmp_path: Path, capsys) -> None:
     output = json.loads(capsys.readouterr().out)
     assert output["passed"]
     assert {r["practice_id"] for r in output["sessions"]} == {"prac_a", "prac_b"}
+
+
+def test_matching_last_ids_cannot_hide_duplicate_json_fields(tmp_path: Path):
+    directory = _write_session(tmp_path, "prac_mixed", ["good"])
+    path = directory / "raw" / "events.jsonl"
+    path.write_text('{"event_id":"foreign",' + path.read_text()[1:])
+    report = reconcile_practice("prac_mixed", str(tmp_path))
+    assert not report["passed"]
+    assert report["parse_errors"] == 1

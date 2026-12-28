@@ -258,3 +258,33 @@ def test_replay_requires_every_requested_capture_field_to_match_exactly(tmp_path
     mismatch = check_recording(content, _window(match=match), "0" * 64)
     assert mismatch.verdict == "FAIL"
     assert mismatch.reason == reason
+
+
+@pytest.mark.parametrize("fragment", [
+    '"robot_id":"another-body",',
+    '"practice_id":"other-task",',
+    '"timestamp_ns":7,',
+    '"quality":{"evidence_domain":"REAL","evidence_domain":"SHADOW"},',
+    '"measurement":NaN,',
+    '"measurement":1e1000,',
+    '"measurement":{"range":2,"range":3},',
+    r'"frame_id":"\ud800",',
+])
+def test_ambiguous_recording_never_contributes_a_match(tmp_path, fragment):
+    from mcap.writer import Writer
+
+    path = tmp_path / "ambiguous.mcap"
+    payload = (
+        "{" + fragment + '"event_type":"observation","event_id":"event-a",'
+        '"robot_id":"body-a","practice_id":"episode-a","timestamp_ns":1001}'
+    )
+    with path.open("wb") as f:
+        writer = Writer(f)
+        writer.start()
+        channel = writer.register_channel("/rosclaw/events", "json", 0)
+        writer.add_message(channel, 1001, payload.encode(), 1001)
+        writer.finish()
+    matches = []
+    result = check_recording(path.read_bytes(), _window(), "0" * 64, on_match=matches.append)
+    assert (result.verdict, result.reason) == ("FAIL", "RECORDING_INVALID")
+    assert not matches and not result.details

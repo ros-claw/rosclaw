@@ -7,7 +7,6 @@ consistent, and ready for distillation/export. It checks both the catalog
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +17,8 @@ from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import iter_recording_events
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.snapshot_files import _read
+from rosclaw.utils.files import parse_json_object
+from rosclaw.utils.yaml import load_unique_yaml
 
 logger = logging.getLogger("rosclaw.practice.verifier")
 
@@ -124,7 +125,7 @@ class PracticeVerifier:
                 if episode.exists():
                     root = self._layout.data_root
                     raw = _read(root, episode.relative_to(root).as_posix(), limit=1024 * 1024)
-                    documents.append(json.loads(raw))
+                    documents.append(parse_json_object(raw))
                 recording_domain(*documents)
             except (OSError, ValueError, RecursionError) as exc:
                 report.add("error", "evidence_domain", f"cannot verify recording domain: {exc}")
@@ -289,11 +290,11 @@ class PracticeVerifier:
             return
         report.checked.append("episode_artifact_manifests")
 
-        import yaml
-
         for manifest_path in manifests:
             try:
-                manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+                manifest = load_unique_yaml(manifest_path.read_bytes(), plain=True)
+                if not isinstance(manifest, dict) or not isinstance(manifest.get("artifacts", {}), dict):
+                    raise ValueError("invalid artifact manifest")
             except Exception as exc:  # noqa: BLE001
                 report.add("error", "artifact_manifest", f"{manifest_path.name}: unreadable: {exc}")
                 continue

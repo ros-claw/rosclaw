@@ -242,6 +242,10 @@ accepts uncompressed and Zstandard MCAP chunks and bounds file, chunk and
 message sizes. The assumption digest binds caller context to the request. The
 recording property verifies presence and identity within the supplied bytes.
 
+In the Python API, submission snapshots the request. Replacing a queued file
+causes a digest mismatch. Each call to `job.result()` returns an independent
+copy. Modifying that copy cannot change the job's verdict.
+
 The optional [`rosclaw-sandbox-lean` prototype](../packages/rosclaw-sandbox-lean/README.md)
 uses the same command to prove a fixed bound in an abstract numeric model.
 
@@ -251,6 +255,15 @@ Event-only Practice recording writes to the configured data root. The Python
 control-cycle recorder keeps its ring buffer exports in `<data-root>/flywheel`.
 Existing `./rosclaw_data` files are left in place. Direct users of the standalone
 `DataFlywheel` class retain their existing storage settings.
+
+Practice event writers require JSON objects with unique text keys and finite
+measurements. Store binary data separately and use a payload reference.
+`JsonlWriter.write` raises on invalid input and `McapWriter.write` returns
+`False`. A recording with a rejected observation cannot be sealed as complete.
+The MCAP log time and envelope UTC time refer to the same instant.
+`source_timestamp_ns` belongs to the device clock and can differ or be absent.
+The 1.3 migration keeps both original log timestamps with the source inventory.
+An imported recording remains historical evidence.
 
 | Command | Description | Usage |
 |---------|-------------|-------|

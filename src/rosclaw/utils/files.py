@@ -125,14 +125,15 @@ def parse_json_object(raw: bytes | str) -> dict[str, Any]:
     return result
 
 
+def unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate field in JSON record")
+    return fields
+
+
 def parse_json_value(raw: bytes | str) -> Any:
     """Reject duplicate fields and nonstandard JSON numbers at ingestion."""
-
-    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("Duplicate field in JSON record")
-        return fields
 
     def invalid(value: str) -> None:
         raise ValueError(f"Invalid JSON number: {value}")
@@ -146,7 +147,7 @@ def parse_json_value(raw: bytes | str) -> Any:
     result = json.loads(
         raw,
         parse_float=finite,
-        object_pairs_hook=unique,
+        object_pairs_hook=unique_json_fields,
         parse_constant=invalid,
     )
     check_json_fields(result)

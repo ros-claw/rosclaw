@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from rosclaw.utils.files import check_json_fields
+
 logger = logging.getLogger("rosclaw.practice.mcap_writer")
 
 # Keep large frames out of the chunks needed for small telemetry windows.
@@ -139,9 +141,19 @@ class McapWriter:
                 type(record).__name__,
             )
             return False
+        # Store the same log time in both the event and the MCAP header.
+        # This fallback says nothing about the device's source timestamp.
+        timestamp_ns = record.get("timestamp_ns")
+        if timestamp_ns is None:
+            timestamp_ns = time.time_ns()
+        if type(timestamp_ns) is not int or not 0 <= timestamp_ns < 2**64:
+            logger.error("Invalid MCAP log time; dropping record")
+            return False
         try:
-            data = json.dumps(record, ensure_ascii=False, default=str).encode("utf-8")
-        except (TypeError, ValueError) as e:
+            snapshot = {**record, "timestamp_ns": timestamp_ns}
+            check_json_fields(snapshot)
+            data = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, RecursionError) as e:
             logger.error("Failed to serialize MCAP record: %s", e)
             return False
 
@@ -151,9 +163,6 @@ class McapWriter:
                 return False
             channel_id = self._ensure_channel()
             self._sequence += 1
-            timestamp_ns = record.get("timestamp_ns")
-            if timestamp_ns is None:
-                timestamp_ns = time.time_ns()
             # Older MCAP writers have no public flush. Preserve their native
             # chunking. Finishing a chunk does not fsync or seal a recording.
             flush = self._split_chunk if len(data) >= _LARGE_EVENT_BYTES else None

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from time import time_ns
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, FiniteFloat, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.perception import RecordedProposal, VisualEmbedding
@@ -96,7 +96,7 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
     ]
     event_type: str
 
-    timestamp_ns: int = Field(default_factory=time_ns)
+    timestamp_ns: CaptureInteger = Field(default_factory=time_ns)
     timestamp_utc: str = ""
     sequence_id: int | None = None
 
@@ -121,9 +121,12 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
         if "timestamp_utc" not in self.model_fields_set:
             object.__setattr__(self, "timestamp_utc", utc_from_ns(self.timestamp_ns))
         elif "timestamp_ns" not in self.model_fields_set:
-            stamp, fraction = fact_time_key(self.timestamp_utc).split(".")
-            ns = datetime_to_ns(datetime.fromisoformat(stamp)) + int(fraction)
-            object.__setattr__(self, "timestamp_ns", ns)
+            object.__setattr__(self, "timestamp_ns", self.utc_nanoseconds())
+
+    def utc_nanoseconds(self) -> int:
+        """Read the envelope UTC clock without rounding to microseconds."""
+        stamp, fraction = fact_time_key(self.timestamp_utc).split(".")
+        return datetime_to_ns(datetime.fromisoformat(stamp)) + int(fraction)
 
 
 # ---------------------------------------------------------------------------
@@ -131,7 +134,9 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
 # ---------------------------------------------------------------------------
 
 
-class JointStatePayload(BaseModel, strict=True):
+class JointStatePayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
     joint_names: list[str]
     position: list[FiniteFloat | None]
     velocity: list[FiniteFloat | None] | None = None
@@ -140,7 +145,9 @@ class JointStatePayload(BaseModel, strict=True):
     control_mode: list[str] | None = None
 
 
-class AngularVelocityPayload(BaseModel, strict=True):
+class AngularVelocityPayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
     angular_velocity_xyz: list[FiniteFloat] = Field(min_length=3, max_length=3)
 
 
@@ -150,7 +157,9 @@ class IMUPayload(AngularVelocityPayload):
     covariance: dict[str, list[float]] | None = None
 
 
-class FootContactPayload(BaseModel, strict=True):
+class FootContactPayload(BaseModel):
+    model_config = ConfigDict(strict=True)
+
     left_contact: bool | None = None
     right_contact: bool | None = None
     left_confidence: FiniteFloat | None = Field(default=None, ge=0, le=1)

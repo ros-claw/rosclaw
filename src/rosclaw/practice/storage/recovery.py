@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import os
 from collections.abc import Callable
 from pathlib import Path
@@ -36,6 +35,7 @@ from rosclaw.utils.files import parse_json_object
 from rosclaw.utils.yaml import load_unique_yaml
 
 _FORMAT = "practice.recovery.v1"
+MIGRATION_FORMAT = "practice.migration.1.3.v1"
 _MAX_RECEIPT = 1024 * 1024
 
 
@@ -86,7 +86,7 @@ def _snapshot(layout: PracticeLayout, pid: str, *, verify_files: bool) -> bytes:
                 k: row[k]
                 for k in ("sha256", "size_bytes", "schema_name", "created_at", "metadata_json")
             }
-        metadata = json.loads(bound["metadata_json"])
+        metadata = parse_json_object(bound["metadata_json"])
         receipt = _json_bytes(
             {
                 "format": _FORMAT,
@@ -136,6 +136,8 @@ def _verify_events(
     data: dict[str, Any],
     manifest: dict[str, Any],
     emit: Callable[[PracticeEventEnvelope, bytes, int], None] | None = None,
+    *,
+    legacy_clocks: bool = False,
 ) -> list[list[Any]]:
     """Stream the same checks for archive import and optional local reconstruction."""
     from rosclaw.storage.recording_index import build_chunk_index
@@ -152,7 +154,9 @@ def _verify_events(
         nonlocal count, size, identity
         count += 1
         try:
-            event = PracticeEventEnvelope.model_validate_json(raw, strict=True)
+            event = PracticeEventEnvelope.model_validate(parse_json_object(raw), strict=True)
+            if not legacy_clocks and event.utc_nanoseconds() != log_time:
+                raise ValueError("inconsistent event timestamp")
         except ValueError as exc:
             raise ValueError(f"invalid Practice envelope at sequence {count}") from exc
         if (
@@ -232,7 +236,7 @@ def verify_episode(
             )
         )
         or any(
-            episode[k] != manifest[k]
+            _json_bytes(episode[k]) != _json_bytes(manifest[k])
             for k in (
                 "practice_id",
                 "session_id",
@@ -245,7 +249,10 @@ def verify_episode(
                 "duration_ms",
             )
         )
-        or any(episode[k] != status[k] for k in ("outcome", "reward", "failure_labels"))
+        or any(
+            _json_bytes(episode[k]) != _json_bytes(status[k])
+            for k in ("outcome", "reward", "failure_labels")
+        )
     ):
         raise ValueError("episode does not match the sealed manifest")
 
@@ -260,8 +267,14 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
     if data["event_count"] < 1:
         raise ValueError("expected a nonempty sealed recording")
     documents = {}
-    for kind, path in _paths(PracticeLayout(root), pid, sid, eid).items():
-        spec = data["files"][kind]
+    paths = _paths(PracticeLayout(root), pid, sid, eid)
+    files = data["files"]
+    if not isinstance(files, dict) or files.keys() != paths.keys():
+        raise ValueError("invalid recording file inventory")
+    for kind, path in paths.items():
+        spec = files[kind]
+        if type(spec["size_bytes"]) is not int or spec["size_bytes"] < 0:
+            raise ValueError("invalid recording file size")
         fingerprint = spec["sha256"], spec["size_bytes"]
         if kind == "events_mcap":
             continue  # Streamed separately, including the original JSONL digest.
@@ -285,7 +298,7 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
         or manifest["schema_version"] != "practice.manifest.v1"
         or manifest["mcap_recording"] != data["metadata"]["flush_barrier"]["mcap_recording"]
         or any(
-            manifest[k] != data[k]
+            _json_bytes(manifest[k]) != _json_bytes(data[k])
             for k in ("practice_id", "session_id", "robot_id", "body_id", "event_count", "end_time")
         )
     ):
@@ -297,8 +310,9 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
     verify_episode(manifest, episode, eid, data["body_id"])
     if (
         not isinstance(summary, dict)
+        or type(data["success"]) is not bool
         or any(
-            summary[k] != data[k]
+            _json_bytes(summary[k]) != _json_bytes(data[k])
             for k in (
                 "session_id",
                 "episode_id",
@@ -310,10 +324,30 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
                 "metrics",
             )
         )
-        or summary["failure_labels"] != status["failure_labels"]
+        or _json_bytes(summary["failure_labels"]) != _json_bytes(status["failure_labels"])
         or summary["skill_id"] != task["skill_id"]
     ):
         raise ValueError("episode summary does not match the recovery receipt")
+    # The 1.3 writers generated their UTC text and log time separately. Only
+    # accept both original values with the migration inventory bound to every file.
+    legacy = manifest.get("legacy_source")
+    if legacy is not None:
+        digest = hashlib.sha256(_json_bytes(legacy)).hexdigest()
+        if (
+            not isinstance(legacy, dict)
+            or legacy.get("format") != MIGRATION_FORMAT
+            or "evidence_domain" in data["metadata"]
+            or not isinstance(legacy.get("stream"), dict)
+            or any(
+                _json_bytes(legacy["stream"].get(k)) != _json_bytes(files["events_jsonl"][k])
+                for k in ("sha256", "size_bytes")
+            )
+            or any(
+                spec.get("metadata_json") != {"legacy_source_sha256": digest}
+                for spec in files.values()
+            )
+        ):
+            raise ValueError("recording migration identity mismatch")
     return data, manifest
 
 
@@ -332,7 +366,9 @@ def read_recording(
     try:
         data, manifest = _verify_metadata(layout.data_root, receipt, pid)
         if index_chunks or expected is not None:
-            return data, _verify_events(layout, data, manifest)
+            return data, _verify_events(
+                layout, data, manifest, legacy_clocks=manifest.get("legacy_source") is not None
+            )
         # Whole-file staging on Core does not require the optional MCAP reader.
         asset = data["files"]["events_mcap"]
         if _file_fingerprint(layout.data_root, layout.mcap_path(pid)) != (
@@ -438,7 +474,9 @@ def _rebuild(
                 output.write(raw)
                 output.write(b"\n")
 
-            _verify_events(stage, data, manifest, emit)
+            _verify_events(
+                stage, data, manifest, emit, legacy_clocks=manifest.get("legacy_source") is not None
+            )
             output.flush()
             os.fsync(output.fileno())
         if not catalog.flush_until(data["event_count"])["ok"]:

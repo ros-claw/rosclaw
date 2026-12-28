@@ -391,3 +391,64 @@ def test_legacy_coordinator_rejects_event_alias_before_ingest(tmp_path):
     finally:
         coord.stop()
         coord.catalog.close()
+
+
+@pytest.mark.parametrize("bad", [
+    '"task_id":"foreign","task_id":"t"',
+    '"payload":{"distance":2,"distance":3}',
+    '"payload":{"distance":1e999}',
+    r'"payload":{"label":"\udfff"}',
+])
+def test_ambiguous_jsonl_identity_is_rejected_before_distillation(tmp_path, bad):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "events.jsonl.001").write_text('{"event_id":"a",' + bad + '}\n')
+    (raw / "events.jsonl").write_text('{"event_id":"b","task_id":"t"}\n')
+    with pytest.raises(ValueError, match=r"events.jsonl.001 line 1"):
+        read_session(tmp_path)
+
+
+@pytest.mark.parametrize("yaml", [
+    "task_id: foreign\ntask_id: t\n",
+    "task:\n  task_id: foreign\n  task_id: t\n",
+    "<<: {task_id: foreign}\ntask_id: t\n",
+])
+def test_ambiguous_manifest_cannot_set_recording_scope(tmp_path, yaml):
+    layout = PracticeLayout(tmp_path)
+    raw = layout.events_jsonl_path("p")
+    raw.parent.mkdir(parents=True)
+    raw.write_text('{"event_id":"a","task_id":"t"}\n')
+    layout.manifest_path("p").write_text(yaml)
+    with pytest.raises(RecordingIdentityError, match="manifest"):
+        read_session(layout.session_dir("p"))
+    assert layout.read_manifest("p") is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"sensor": {1: "wrong", "1": "reading"}},
+    {"sensor": float("nan")},
+    {"sensor": float("inf")},
+])
+def test_nonportable_payload_rejected_before_assigning_id_or_sequence(capture, bad):
+    bus, rec, layout = capture
+    start(bus)
+    invalid = RuntimeEvent(type="imu", source="test", payload=bad)
+    with pytest.raises(RecordingIdentityError):
+        rec.record_sample(invalid)
+    assert rec.flush_barrier()["target"] == 0
+    assert layout.events_jsonl_path("p").read_bytes() == b""
+
+
+@pytest.mark.parametrize("change", [
+    {"timestamp_ns": True}, {"timestamp_ns": "1000"}, {"timestamp_ns": -1},
+    {"timestamp_utc": "1970-01-01T00:00:00.000001001Z"},
+])
+def test_conflicting_capture_log_times_are_rejected_before_binding(capture, change):
+    bus, rec, layout = capture
+    start(bus)
+    frame = event(sample(timestamp_ns=1000))
+    frame.payload.update(change)
+    with pytest.raises(ValueError):
+        rec.record_sample(frame)
+    assert rec.flush_barrier()["target"] == 0
+    assert layout.events_jsonl_path("p").read_bytes() == b""

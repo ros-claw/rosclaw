@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rosclaw.practice.storage.events import RecordingIdentityError
+from rosclaw.utils.files import parse_json_object, parse_json_value
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -1063,7 +1064,7 @@ class PracticeCatalog:
             if row is None:
                 return None
             count = row["event_count"]
-            metadata = json.loads(row["metadata_json"] or "{}")
+            metadata = parse_json_object(row["metadata_json"] or "{}")
             validate_recording_commit(practice_id, count, metadata)
             # Validate the actual row identities without loading an entire session into RAM.
             matched = self._conn.execute(
@@ -1350,9 +1351,7 @@ class PracticeCatalog:
     def _decode_json_field(self, data: dict[str, Any], json_field: str) -> dict[str, Any]:
         data = dict(data)
         value = data.get(json_field)
-        if self._offline_snapshot and value is not None:
-            from rosclaw.utils.files import parse_json_value
-
+        if self._read_only and value is not None:
             data[json_field] = parse_json_value(value)
         elif isinstance(value, str):
             with contextlib.suppress(json.JSONDecodeError):
@@ -1364,7 +1363,7 @@ class PracticeCatalog:
         data = self._decode_json_field(data, "failure_labels_json")
         data = self._decode_json_field(data, "metrics_json")
         if "success" in data and data["success"] is not None:
-            if self._offline_snapshot and data["success"] not in (0, 1):
+            if self._read_only and (type(data["success"]) is not int or data["success"] not in (0, 1)):
                 raise ValueError("invalid episode success flag")
             data["success"] = bool(data["success"])
         return data

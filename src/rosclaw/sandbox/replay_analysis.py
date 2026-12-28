@@ -21,6 +21,7 @@ from rosclaw import __version__
 from rosclaw.contracts.common import canonical_json
 from rosclaw.practice.schemas import CaptureId, CaptureInteger, PracticeCaptureMetadata
 from rosclaw.sandbox.validation import CheckResult, Verdict
+from rosclaw.utils.files import parse_json_object
 
 PROPERTY = "practice.observations.present"
 APPLICABILITY = "Historical ROSClaw Practice observations in the requested time window."
@@ -394,12 +395,8 @@ def _scan_recording(
                 or not window.start_ns <= item.log_time <= window.end_ns
             ):
                 continue
-            event = json.loads(item.data)
-            if (
-                not isinstance(event, dict)
-                or type(event.get("timestamp_ns")) is not int
-                or event["timestamp_ns"] != item.log_time
-            ):
+            event = parse_json_object(item.data)
+            if type(event.get("timestamp_ns")) is not int or event["timestamp_ns"] != item.log_time:
                 return "FAIL", "RECORDED_TIMESTAMP_MISMATCH", {}
             if (
                 event.get("robot_id") != window.robot_id

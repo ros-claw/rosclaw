@@ -29,6 +29,7 @@ from rosclaw.storage.factory import (
 )
 from rosclaw.storage.migrations import MigrationRunner
 from rosclaw.storage.outbox import OutboxStore
+from rosclaw.utils.files import parse_json_object
 
 _NATIVE_SEEKDB_BACKENDS = {"seekdb_embedded", "seekdb_server"}
 
@@ -939,11 +940,11 @@ def _jsonl_event_stats(events_path: Path) -> dict[str, Any]:
         for _, _, line in recording_lines(events_path):
             count += 1
             try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
+                event = parse_json_object(line)
+            except (ValueError, RecursionError):
                 parse_errors += 1
                 continue
-            event_id = event.get("event_id") if isinstance(event, dict) else None
+            event_id = event.get("event_id")
             if not isinstance(event_id, str) or not event_id:
                 parse_errors += 1
             elif event_id in ids:

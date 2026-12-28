@@ -34,8 +34,6 @@ from rosclaw.storage.snapshot_files import (
 from rosclaw.utils.files import parse_json_object
 from rosclaw.utils.yaml import load_unique_yaml
 
-_FORMAT = "practice.migration.1.3.v1"
-
 
 def _digest(blob: bytes) -> str:
     return hashlib.sha256(blob).hexdigest()
@@ -373,7 +371,7 @@ def _stream(
                         raise ValueError("oversized or incomplete 1.3 event")
                     seq += 1
                     doc = parse_json_object(line)
-                    event = PracticeEventEnvelope.model_validate_json(line, strict=True)
+                    event = PracticeEventEnvelope.model_validate(doc, strict=True)
                     if (
                         event.event_id not in events
                         or doc["schema_version"] != SCHEMA_VERSION
@@ -417,7 +415,7 @@ def _prepare(
         src = _metadata(layout, catalog, pid)
         stream = _stream(layout, catalog, src, copy)
         source = {
-            "format": _FORMAT,
+            "format": recovery.MIGRATION_FORMAT,
             "catalog_sha256": hashlib.file_digest(handle, "sha256").hexdigest(),
             "writer": src["writer"],
             "closed_at": src["closed"],
@@ -463,6 +461,7 @@ def _prepare(
                     },
                 },
                 manifest,
+                legacy_clocks=True,
             )
         return report, None
 

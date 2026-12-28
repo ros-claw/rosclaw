@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any
+
+from rosclaw.utils.files import check_json_fields, parse_json_value, unique_json_fields
 
 if TYPE_CHECKING:
     from rosclaw.practice.config import PracticeSession
@@ -32,24 +34,22 @@ def recording_lines(path: Path) -> Iterator[tuple[Path, int, str]]:
                 yield part, number, line
 
 
-def _reject_nonfinite(value: str) -> NoReturn:
-    raise ValueError(f"non-finite JSON number {value}")
-
-
-_STRICT_DECODER = json.JSONDecoder(parse_constant=_reject_nonfinite)
+# Quality diagnostics must see NaN/Inf to count them, but must never choose
+# between two declarations of the same task, event or measurement.
+_DIAGNOSTIC_DECODER = json.JSONDecoder(object_pairs_hook=unique_json_fields)
 
 
 def iter_recording_events(
     path: Path, *, on_line: Callable[[bytes], object] | None = None, strict_numbers: bool = True
 ) -> Iterator[dict[str, Any]]:
     """Optionally hash the input as it is read, independent of segment boundaries."""
-    decode = _STRICT_DECODER.decode if strict_numbers else json.loads
+    decode = parse_json_value if strict_numbers else _DIAGNOSTIC_DECODER.decode
     for part, number, line in recording_lines(path):
         if on_line is not None:
             on_line(line.encode())
         try:
             event = decode(line)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ValueError(f"{part.name} line {number}: invalid JSON") from exc
         if not isinstance(event, dict):
             raise ValueError(f"{part.name} line {number}: event is not an object")
@@ -75,7 +75,7 @@ RECORDING_FIELDS = (
 
 
 def recording_identity(
-    expected: dict[str, Any], events: list[dict[str, Any]]
+    expected: dict[str, Any], events: Iterable[Mapping[str, Any]]
 ) -> dict[str, str | None]:
     """Merge sparse declarations without letting a later event switch scope."""
     identity = {key: expected.get(key) for key in RECORDING_FIELDS}
@@ -116,6 +116,17 @@ def bind_recorded_event(
 
     if event.schema_version != SCHEMA_VERSION:
         raise RecordingIdentityError("invalid practice event schema")
+    try:
+        check_json_fields(vars(event))
+        if (
+            type(event.timestamp_ns) is not int
+            or not 0 <= event.timestamp_ns < 2**64
+            or not isinstance(event.timestamp_utc, str)
+            or event.timestamp_ns != event.utc_nanoseconds()
+        ):
+            raise ValueError("inconsistent event log time")
+    except (ValueError, RecursionError) as exc:
+        raise RecordingIdentityError("invalid Practice event data or log time") from exc
     resolved = recording_identity(identity, [*declarations, vars(event)])
     check_event_id(event.event_id, seen)
     for key in ("session_id", "episode_id", "task_id", "skill_id", "policy_id"):
@@ -164,11 +175,13 @@ def read_session(directory: str | Path) -> tuple[dict[str, Any], list[dict[str, 
     if path.exists():
         import yaml
 
+        from rosclaw.utils.yaml import load_unique_yaml
+
         raw = path.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
         try:
-            manifest = yaml.safe_load(raw)
-        except yaml.YAMLError as exc:
+            manifest = load_unique_yaml(raw, plain=True)
+        except (yaml.YAMLError, TypeError, RecursionError) as exc:
             raise RecordingIdentityError("malformed recording manifest") from exc
         if not isinstance(manifest, dict):
             raise RecordingIdentityError("invalid recording manifest")

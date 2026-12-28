@@ -134,3 +134,39 @@ def test_write_after_close_is_dropped():
         writer.write({"practice_id": "prac_006", "event_type": "late", "timestamp_ns": 1})
         records = _read_records(path)
         assert len(records) == 0
+
+
+@pytest.mark.parametrize("change", [
+    {"payload": {1: "other", "1": "measurement"}},
+    {"payload": {"sensor": float("inf")}},
+    {"payload": {"sensor": float("nan")}},
+    {"payload": {"measurement": object()}},
+    {"timestamp_ns": True},
+    {"timestamp_ns": -1},
+    {"timestamp_ns": 2**64},
+])
+def test_ambiguous_record_does_not_advance_sequence_or_break_following_write(tmp_path, change):
+    path = tmp_path / "events.mcap"
+    record = {"practice_id": "episode", "event_type": "observation", "timestamp_ns": 37}
+    with McapWriter(path) as writer:
+        assert writer.write(record | change) is False
+        assert writer.write(record)
+    assert [data for _, _, data in _read_records(path)] == [record]
+    from mcap.reader import make_reader
+
+    with path.open("rb") as file:
+        (_, _, message), = make_reader(file).iter_messages()
+    assert message.sequence == 1 and message.log_time == 37
+
+
+def test_default_log_time_is_recorded_once_without_fabricating_capture_time(tmp_path):
+    path = tmp_path / "events.mcap"
+    record = {"practice_id": "episode", "event_type": "observation"}
+    with McapWriter(path) as writer:
+        assert writer.write(record)
+    from mcap.reader import make_reader
+
+    with path.open("rb") as file:
+        (_, _, message), = make_reader(file).iter_messages()
+    assert json.loads(message.data) == record | {"timestamp_ns": message.log_time}
+    assert "timestamp_ns" not in record

@@ -15,6 +15,15 @@ import threading
 from pathlib import Path
 from typing import Any, TextIO
 
+from rosclaw.utils.files import check_json_fields
+
+
+def _encode(record: dict[str, Any]) -> str:
+    if not isinstance(record, dict):
+        raise ValueError("Practice records must be JSON objects")
+    check_json_fields(record)
+    return json.dumps(record, ensure_ascii=False, allow_nan=False)
+
 
 class JsonlWriter:
     """Append-only JSONL writer with optional size-based rotation."""
@@ -44,7 +53,7 @@ class JsonlWriter:
 
     def write(self, record: dict[str, Any]) -> int:
         """Append one JSON line and return its starting byte offset under the write lock."""
-        line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        line = _encode(record) + "\n"
         with self._lock:
             if self._file is None:
                 self._open()
@@ -89,7 +98,7 @@ class JsonlWriter:
 
         Useful for small metadata files where rotation is not needed.
         """
-        line = json.dumps(record, ensure_ascii=False, default=str)
+        line = _encode(record)
         fd, tmp = tempfile.mkstemp(
             dir=self._path.parent,
             prefix=self._path.name + ".tmp",
