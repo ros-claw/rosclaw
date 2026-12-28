@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import Any
 
+from rosclaw.simforge.contact_push_bindings import CORE_CAUSAL_MODULES, proofs_match
 from rosclaw.simforge.contact_push_learning import ContactPushCandidate, ContactPushTaskKnowledge
 from rosclaw.simforge.evaluation import (
     EvaluationBundle,
@@ -30,18 +31,6 @@ from rosclaw.simforge.tasks.contact_push_v3 import (
     ContactPushPolicy,
 )
 
-_CORE_CAUSAL_MODULES = (
-    "body",
-    "provider",
-    "failure_router",
-    "sandbox",
-    "practice",
-    "memory",
-    "know",
-    "how",
-    "auto",
-    "darwin",
-)
 _REPLAY_MODULES = ("sandbox", "practice", "darwin")
 _CAUSAL_GATES = (
     "P3-STRESS-IDENTITY", "P3-DATASET", "P3-IDENTITY", "P3-CAUSAL",
@@ -138,27 +127,29 @@ class ContactPushPromotionRecord:
             raise PermissionError("simulation release candidate differs from the evaluated task")
 
     def require_release_attachments(
-        self, *, validation: dict[str, Any], proof: dict[str, Any], stress: bytes
+        self,
+        *,
+        candidate: ContactPushCandidate,
+        holdout: EvaluationBundle,
+        validation: dict[str, Any],
+        proof: dict[str, Any],
+        stress: bytes,
     ) -> None:
         """Resolve the promotion's evidence commitments before accepting reviewer approval."""
+        self.require_release_candidate(candidate)
+        self.require_complete_release_evidence(holdout)
         try:
             aggregate = EvaluationBundle.from_aggregate(validation)
             bundle = ProofBundle.from_dict(proof)
         except ValueError as exc:
             raise PermissionError("simulation release attachments are malformed") from exc
         if (
-            aggregate.task_id != CONTACT_PUSH_TASK_ID
-            or aggregate.candidate_hash != self.candidate_hash
-            or _bundle_hash(aggregate) != self.validation_bundle_hash
-            or aggregate.evidence_refs
-            != (self.dataset_snapshot_hash, ContactPushTaskKnowledge.default().card_hash)
+            _bundle_hash(aggregate) != self.validation_bundle_hash
             or not StatisticalGateV3().release_aggregate_passes(aggregate, Partition.VALIDATION)
-            or bundle.task_id != CONTACT_PUSH_TASK_ID
-            or bundle.body_snapshot_hash != self.body_snapshot_hash
-            or bundle.candidate_hash != self.candidate_hash
             or bundle.bundle_hash != self.proof_bundle_hash
+            or not proofs_match(bundle, candidate, aggregate, holdout)
             or not _proof_levels_pass(
-                bundle, ModuleEvidenceLevel.DECISION_IMPACT, _CORE_CAUSAL_MODULES
+                bundle, ModuleEvidenceLevel.DECISION_IMPACT, CORE_CAUSAL_MODULES
             )
             or not _proof_levels_pass(bundle, ModuleEvidenceLevel.REPLAY_VERIFIED, _REPLAY_MODULES)
             or "sha256:" + hashlib.sha256(stress).hexdigest() != self.stress_attestation_hash
@@ -203,10 +194,12 @@ class ContactPushPromotionRecord:
             statistical_gate=statistical,
             causal_gate=causal,
             decision=Phase3Decision(str(value["decision"])),
-            schema_version=str(value.get("schema_version", "rosclaw.contact_push_promotion.v1")),
+            schema_version=str(value.get("schema_version", "")),
         )
-        claimed_hash = value.get("promotion_hash")
-        if claimed_hash is not None and claimed_hash != record.promotion_hash:
+        if (
+            record.schema_version != "rosclaw.contact_push_promotion.v1"
+            or _hash_json(value) != _hash_json(record.to_dict())
+        ):
             raise ValueError("ContactPush promotion artifact hash mismatch")
         return record
 
@@ -253,14 +246,22 @@ class ContactPushPhase3Gate:
         )
         proof_identity = (
             proof_bundle is not None
-            and proof_bundle.task_id == "contact_push_v3"
+            and validation is not None
+            and holdout is not None
             and proof_bundle.body_snapshot_hash == body_snapshot_hash
-            and proof_bundle.candidate_hash == candidate.candidate_hash
+            and proofs_match(
+                proof_bundle,
+                candidate,
+                validation,
+                holdout,
+                attempts_saved=memory_attempts_saved,
+                invalid_reduced=know_invalid_candidates_reduced,
+            )
         )
         core_levels = _proof_levels_pass(
             proof_bundle,
             ModuleEvidenceLevel.DECISION_IMPACT,
-            _CORE_CAUSAL_MODULES,
+            CORE_CAUSAL_MODULES,
         )
         replay_levels = _proof_levels_pass(
             proof_bundle,
@@ -310,14 +311,15 @@ class ContactPushPhase3Gate:
             ),
             _check(
                 "P3-MEMORY",
-                memory_attempts_saved is not None and memory_attempts_saved > 0,
+                type(memory_attempts_saved) is int and memory_attempts_saved > 0,
                 memory_attempts_saved is None,
                 "Memory ON saves at least one matched search attempt",
             ),
             _check(
                 "P3-KNOW",
-                know_invalid_candidates_reduced is not None
+                type(know_invalid_candidates_reduced) is int
                 and know_invalid_candidates_reduced > 0
+                and type(know_safety_override_count) is int
                 and know_safety_override_count == 0,
                 know_invalid_candidates_reduced is None or know_safety_override_count is None,
                 "Know removes invalid candidates and admits zero safety overrides",

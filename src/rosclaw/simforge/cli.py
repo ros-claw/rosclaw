@@ -126,7 +126,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _simulation_release(args: argparse.Namespace) -> int:
     from rosclaw.simforge.champion_registry import SimulationChampionRegistry
-    from rosclaw.simforge.contact_push_learning import ContactPushCandidate
+    from rosclaw.simforge.contact_push_stress import stress_candidate
     from rosclaw.simforge.phase3_gate import ContactPushPromotionRecord
     from rosclaw.simforge.release_approval import SimulationReleaseEvidence, read_release_text
     from rosclaw.simforge.tasks.contact_push_v3 import CONTACT_PUSH_BODY_HASH, CONTACT_PUSH_TASK_ID
@@ -155,7 +155,7 @@ def _simulation_release(args: argparse.Namespace) -> int:
                 pc_scope=args.pc_scope,
             )
         elif args.operation in {"prepare-activation", "activate"}:
-            candidate = ContactPushCandidate.from_dict(_read_json(args.candidate))
+            candidate = stress_candidate(_read_json(args.candidate))
             promotion = ContactPushPromotionRecord.from_dict(_read_json(args.promotion))
             from rosclaw.utils.files import read_regular_file
 
@@ -796,7 +796,9 @@ def _read_json(path: Path) -> Any:
             payload = handle.read(_MAX_CONFIG_BYTES + 1)
         if len(payload) > _MAX_CONFIG_BYTES:
             raise ValueError("file grew beyond its size limit")
-        return json.loads(payload.decode("utf-8"))
+        from rosclaw.utils.files import parse_json_value
+
+        return parse_json_value(payload.decode("utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
         raise SystemExit(f"invalid SimForge JSON file: {path}: {exc}") from exc
 

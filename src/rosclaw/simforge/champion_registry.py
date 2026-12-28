@@ -21,6 +21,7 @@ from rosclaw.simforge.contact_push_stress import (
     ContactPushStressAttestation,
     stress_public_key_fingerprint,
 )
+from rosclaw.simforge.evaluation import EvaluationBundle
 from rosclaw.simforge.holdout import SignedHoldoutResult
 from rosclaw.simforge.phase3_gate import ContactPushPromotionRecord, Phase3Decision
 from rosclaw.simforge.release_approval import (
@@ -36,6 +37,7 @@ from rosclaw.simforge.tasks.contact_push_v3 import (
     ContactPushStatus,
     contact_push_environment_hash,
 )
+from rosclaw.utils.files import parse_json_object
 
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -284,10 +286,9 @@ class SimulationChampionRegistry:
     def _check_release_evidence(
         self,
         *,
-        promotion: ContactPushPromotionRecord,
         holdout: SignedHoldoutResult,
         environment_hash: str,
-    ) -> None:
+    ) -> EvaluationBundle:
         assert self._holdout_key is not None
         if (
             not isinstance(holdout, SignedHoldoutResult)
@@ -295,8 +296,7 @@ class SimulationChampionRegistry:
             or not holdout.verify(expected_public_key=self._holdout_key)
         ):
             raise PermissionError("simulation release requires a pinned compatible holdout")
-        evidence = holdout.to_evaluation_bundle(expected_public_key=self._holdout_key)
-        promotion.require_complete_release_evidence(evidence)
+        return holdout.to_evaluation_bundle(expected_public_key=self._holdout_key)
 
     def _validate_release_evidence(
         self,
@@ -307,12 +307,15 @@ class SimulationChampionRegistry:
     ) -> None:
         if evidence is None:
             raise PermissionError("simulation release requires complete evidence attachments")
-        promotion.require_release_candidate(candidate)
-        self._check_release_evidence(
-            promotion=promotion, holdout=evidence.holdout, environment_hash=environment_hash
+        holdout = self._check_release_evidence(
+            holdout=evidence.holdout, environment_hash=environment_hash
         )
         promotion.require_release_attachments(
-            validation=evidence.validation, proof=evidence.proof, stress=evidence.stress
+            candidate=candidate,
+            holdout=holdout,
+            validation=evidence.validation,
+            proof=evidence.proof,
+            stress=evidence.stress,
         )
         assert self._stress_key_path is not None and self._trust is not None
         try:
@@ -444,8 +447,8 @@ class SimulationChampionRegistry:
         )
         if candidate is None:
             return None
-        if tip is None:
-            raise PermissionError("active release is missing its approval")
+        if tip is None or not candidate.dataset_snapshot_hash:
+            raise PermissionError("active release is missing its approval or dataset")
         approval = tip["release_approval"]
         signed = approval["request"]
         return PublishedSimulationRelease(
@@ -492,7 +495,10 @@ class SimulationChampionRegistry:
     @staticmethod
     def _load_candidate(record: dict[str, Any], candidate_hash: str) -> ContactPushCandidate:
         candidate = ContactPushCandidate.from_dict(record["candidate"])
-        if candidate.candidate_hash != candidate_hash:
+        if (
+            candidate.candidate_hash != candidate_hash
+            or _hash_json(record["candidate"]) != candidate_hash
+        ):
             raise RuntimeError("Champion artifact hash mismatch")
         return candidate
 
@@ -512,7 +518,7 @@ class SimulationChampionRegistry:
         ):
             raise RuntimeError("stored simulation release has mismatched evidence")
         path = self._release_evidence_path(promotion.promotion_hash)
-        evidence = SimulationReleaseEvidence.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        evidence = SimulationReleaseEvidence.from_dict(parse_json_object(path.read_bytes()))
         self._validate_release_evidence(candidate, promotion, evidence, environment_hash)
 
     def _release_evidence_path(self, digest: str) -> Path:
@@ -523,9 +529,7 @@ class SimulationChampionRegistry:
     def _store_release_evidence(self, digest: str, evidence: SimulationReleaseEvidence) -> None:
         path = self._release_evidence_path(digest)
         if path.exists():
-            if _hash_json(json.loads(path.read_text(encoding="utf-8"))) != _hash_json(
-                evidence.to_dict()
-            ):
+            if _hash_json(parse_json_object(path.read_bytes())) != _hash_json(evidence.to_dict()):
                 raise RuntimeError("stored simulation release evidence differs")
             return
         path.parent.mkdir(mode=0o700, exist_ok=True)
@@ -773,9 +777,7 @@ class SimulationChampionRegistry:
         root = self.root / "receipts"
         # Older rehearsal stores use a shortened hash in their filenames.
         for path in (*root.glob(f"*_{digest}.json"), *root.glob(f"*_{digest[:24]}.json")):
-            value = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(value, dict):
-                raise RuntimeError("Registry receipt must contain a JSON object")
+            value = parse_json_object(path.read_bytes())
             claimed_hash = value.pop("receipt_hash", None)
             if claimed_hash == receipt_hash:
                 if _hash_json(value) != receipt_hash:
@@ -784,8 +786,8 @@ class SimulationChampionRegistry:
         raise FileNotFoundError(f"Registry receipt not found: {receipt_hash}")
 
     def _read_state(self) -> dict[str, Any]:
-        value = json.loads(self._state_path.read_text(encoding="utf-8"))
-        if not isinstance(value, dict) or value.get("schema_version") != (
+        value = parse_json_object(self._state_path.read_bytes())
+        if value.get("schema_version") != (
             "rosclaw.simulation_champion_registry.v1"
         ):
             raise RuntimeError("invalid Simulation Champion Registry schema")

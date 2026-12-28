@@ -647,23 +647,76 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
         statistical_policy=statistical_policy,
         stress=stress,
     )
-    promotion = ContactPushPhase3Gate(statistical_policy).evaluate(
-        candidate=causal.candidate_learned,
-        body_snapshot_hash=CONTACT_PUSH_BODY_HASH,
-        dataset_snapshot_hash=flywheel.snapshot.snapshot_hash,
-        validation=evaluation.validation,
-        holdout=evaluation.holdout,
-        proof_bundle=proof_bundle,
-        stress=stress,
-        stress_attestation_hash="sha256:" + hashlib.sha256(stress_fixture).hexdigest(),
-        counterexample_regression=evaluation.counterexample,
-        same_seed_retry_passed=causal.same_seed_retry_passed,
-        memory_attempts_saved=causal.memory_attempts_saved,
-        know_invalid_candidates_reduced=causal.know_ablation.invalid_candidates_reduced,
-        know_safety_override_count=causal.know_ablation.safety_override_admitted,
-    )
+    def build_with(*, name, archive=flywheel, loop=causal, scores=evaluation):
+        with pytest.raises(ValueError, match="inconsistent"):
+            build_contact_push_pre_activation_proofs(
+                flywheel=archive,
+                causal_loop=loop,
+                evaluation=scores,
+                output_root=tmp_path / name,
+                source_checkout=_CHECKOUT,
+                statistical_policy=statistical_policy,
+                stress=stress,
+            )
+        assert not (tmp_path / name / "proof-bundle.json").exists()
+
+    build_with(name="empty", archive=replace(flywheel, practice_evidence=()))
+    build_with(name="partial", archive=replace(flywheel, practice_evidence=flywheel.practice_evidence[1:]))
+    build_with(name="stale", loop=replace(causal, stale_memory_rejected=False))
+    build_with(name="failure", loop=replace(causal, failure=replace(
+        causal.failure, evidence_refs=("receipt://different",)
+    )))
+    build_with(name="memory", loop=replace(causal, memory_off=replace(
+        causal.memory_off, attempts=causal.memory_off.attempts+1
+    )))
+    build_with(name="wrong-probe", scores=replace(evaluation, candidate_a_rejection=replace(
+        evaluation.candidate_a_rejection, candidate_hash=causal.candidate_learned.candidate_hash
+    )))
+    artifact = causal.recovery_evidence.artifact_root / "trajectory_states.json"
+    saved = artifact.read_bytes()
+    try:
+        artifact.write_bytes(b"{}")
+        build_with(name="tampered")
+    finally:
+        artifact.write_bytes(saved)
+
+    gate = ContactPushPhase3Gate(statistical_policy)
+    promotion_args = {
+        "candidate": causal.candidate_learned,
+        "body_snapshot_hash": CONTACT_PUSH_BODY_HASH,
+        "dataset_snapshot_hash": flywheel.snapshot.snapshot_hash,
+        "validation": evaluation.validation,
+        "holdout": evaluation.holdout,
+        "proof_bundle": proof_bundle,
+        "stress": stress,
+        "stress_attestation_hash": "sha256:" + hashlib.sha256(stress_fixture).hexdigest(),
+        "counterexample_regression": evaluation.counterexample,
+        "same_seed_retry_passed": causal.same_seed_retry_passed,
+        "memory_attempts_saved": causal.memory_attempts_saved,
+        "know_invalid_candidates_reduced": causal.know_ablation.invalid_candidates_reduced,
+        "know_safety_override_count": causal.know_ablation.safety_override_admitted,
+    }
+    promotion = gate.evaluate(**promotion_args)
     assert statistical.passed
     assert promotion.decision is Phase3Decision.SIM_CHAMPION
+    detached = replace(
+        proof_bundle,
+        proofs=tuple(
+            replace(proof, input_refs=("evaluation://other", proof.input_refs[-1]))
+            if proof.module == "darwin"
+            else proof
+            for proof in proof_bundle.proofs
+        ),
+    )
+    for change in (
+        {"proof_bundle": detached},
+        {"memory_attempts_saved": causal.memory_attempts_saved + 1},
+        {"know_invalid_candidates_reduced": causal.know_ablation.invalid_candidates_reduced + 1},
+    ):
+        blocked = gate.evaluate(**{**promotion_args, **change})
+        assert not blocked.passed
+        assert "P3-IDENTITY" in {check.gate for check in blocked.causal_gate if not check.passed}
+
 
     regression = build_canary_regression_candidate(causal)
     regression_evaluation = evaluate_contact_push_arena(
@@ -733,6 +786,19 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     }
     request = registry.activation_request(candidate=champion, promotion=promotion)
     approval = sign_b64(reviewer, request.signing_payload())
+    detached_promotion = replace(promotion, proof_bundle_hash=detached.bundle_hash)
+    detached_evidence = replace(champion_evidence, proof=detached.to_dict())
+    with pytest.raises(PermissionError, match="attachments"):
+        registry.activation_request(
+            candidate=champion, promotion=detached_promotion, evidence=detached_evidence
+        )
+    detached_request = registry.activation_request(candidate=champion, promotion=detached_promotion)
+    with pytest.raises(PermissionError, match="attachments"):
+        registry.activate(
+            **{**activate, "promotion": detached_promotion, "evidence": detached_evidence},
+            approval=sign_b64(reviewer, detached_request.signing_payload()),
+        )
+    assert registry.activation_request(candidate=champion, promotion=promotion) == request
     with pytest.raises(PermissionError, match="approval"):
         registry.activate(**activate)
     with pytest.raises(PermissionError, match="approval"):
@@ -1040,6 +1106,38 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     state_path.write_bytes(published_state)
     evidence_path = release_root / "evidence" / (promotion.promotion_hash[7:] + ".json")
     evidence = evidence_path.read_bytes()
+    (receipt_path,) = (release_root / "receipts").glob(f"*_{rolled_back.receipt_hash[7:]}.json")
+    receipt_bytes = receipt_path.read_bytes()
+    for artifact, original, key in (
+        (state_path, published_state, "active"),
+        (evidence_path, evidence, "proof"),
+        (receipt_path, receipt_bytes, "receipt_hash"),
+    ):
+        artifact.write_bytes(b'{"' + key.encode() + b'":null,' + original.lstrip()[1:])
+        try:
+            assert _dispatch(argv) == 1
+            report = json.loads(capsys.readouterr().out)
+            assert report["status"] == "RELEASE_UNAVAILABLE"
+            assert "release" not in report
+            assert report["authorization_granted"] is False
+        finally:
+            artifact.write_bytes(original)
+    for artifact, original, field in (
+        (state_path, published_state, "candidate"),
+        (state_path, published_state, "promotion"),
+        (evidence_path, evidence, None),
+    ):
+        altered = json.loads(original)
+        payload = altered["champions"][champion.candidate_hash][field] if field else altered
+        payload["authorized"] = True
+        artifact.write_text(json.dumps(altered), encoding="utf-8")
+        try:
+            assert _dispatch(argv) == 1
+            report = json.loads(capsys.readouterr().out)
+            assert report["status"] == "RELEASE_UNAVAILABLE"
+            assert "release" not in report
+        finally:
+            artifact.write_bytes(original)
     evidence_path.write_text("null", encoding="utf-8")
     assert _dispatch(argv) == 1
     report = json.loads(capsys.readouterr().out)
@@ -1047,8 +1145,6 @@ def test_contact_push_arena_executes_failure_to_hidden_holdout(
     assert "release" not in report
     assert report["authorization_granted"] is False
     evidence_path.write_bytes(evidence)
-    (receipt_path,) = (release_root / "receipts").glob(f"*_{rolled_back.receipt_hash[7:]}.json")
-    receipt_bytes = receipt_path.read_bytes()
     for malformed_receipt in ("null", "{"):
         receipt_path.write_text(malformed_receipt, encoding="utf-8")
         assert _dispatch(argv) == 1
@@ -1453,65 +1549,31 @@ def _commitment(value):
 
 @pytest.fixture
 def release_parts():
-    # These stand-ins exercise the post-signature consistency checks only.
+    # Public aggregates and pre-activation proofs from the 24/200/200 CPU arena
+    # at eec732f3. No hidden inputs or keys. Simulate the post-signature boundary
+    # here. The full arena test separately exercises the actual signer.
+    capture = json.loads(
+        (_CHECKOUT / "tests/fixtures/simforge/contact-push-pre-activation.json").read_bytes()
+    )
+    subject = ContactPushCandidate.from_dict(capture["candidate"])
+    candidate, dataset = subject.candidate_hash, subject.dataset_snapshot_hash
     from rosclaw.simforge.evaluation import (
-        AggregateMetrics,
         EvaluationBundle,
-        EvidenceAttestation,
         EvidenceVerificationSource,
         _attest_evaluation_bundle,
     )
     from rosclaw.simforge.phase3_gate import (
         _CAUSAL_GATES,
-        _CORE_CAUSAL_MODULES,
         _STATISTICAL_GATES,
         ContactPushPromotionRecord,
         Phase3Check,
     )
     from rosclaw.simforge.promotion_v3 import GateCheck
 
-    candidate, dataset = _commitment("candidate"), _commitment("dataset")
-    proof = ProofBundle(
-        run_id="rehearsal",
-        task_id=CONTACT_PUSH_TASK_ID,
-        body_snapshot_hash=CONTACT_PUSH_BODY_HASH,
-        candidate_hash=candidate,
-        proofs=tuple(replace(_e5_proof("module"), module=name) for name in _CORE_CAUSAL_MODULES),
-        evidence_root_ref="run://root",
-    )
-    validation = EvaluationBundle(
-        task_id=CONTACT_PUSH_TASK_ID,
-        candidate_hash=candidate,
-        partition=Partition.VALIDATION,
-        paired_episodes=200,
-        metrics=AggregateMetrics(
-            baseline_success_rate=0.0,
-            candidate_success_rate=1.0,
-            baseline_collision_rate=0.0,
-            candidate_collision_rate=0.0,
-            baseline_unsafe_allow_rate=0.0,
-            candidate_unsafe_allow_rate=0.0,
-            baseline_false_block_rate=0.0,
-            candidate_false_block_rate=0.0,
-            baseline_p05_robustness=-0.1,
-            candidate_p05_robustness=0.1,
-            baseline_cvar05_robustness=-0.2,
-            candidate_cvar05_robustness=0.0,
-            success_mcnemar_pvalue=2.0**-199,
-            success_delta_ci95=(1.0, 1.0),
-        ),
-        attestation=EvidenceAttestation(True, True, True, True, True, True),
-        pair_set_commitment=_commitment("validation"),
-        human_involvement=HumanInvolvement(),
-        evidence_refs=(dataset, ContactPushTaskKnowledge.default().card_hash),
-    )
+    proof = ProofBundle.from_dict(capture["proof"])
+    validation = EvaluationBundle.from_aggregate(capture["evaluation"])
     holdout = _attest_evaluation_bundle(
-        replace(
-            validation,
-            partition=Partition.HOLDOUT,
-            pair_set_commitment=_commitment("holdout"),
-            evidence_refs=(_commitment("seed-ledger"),),
-        ),
+        EvaluationBundle.from_aggregate(capture["holdout"]),
         EvidenceVerificationSource.SIGNED_HOLDOUT,
     )
     record = ContactPushPromotionRecord(
@@ -1527,13 +1589,15 @@ def release_parts():
         causal_gate=tuple(Phase3Check(g, True, False, "ok") for g in _CAUSAL_GATES),
         decision=Phase3Decision.SIM_CHAMPION,
     )
-    return record, holdout, validation.aggregate_dict(), proof.to_dict()
+    return record, subject, holdout, validation.aggregate_dict(), proof.to_dict()
 
 
 def test_release_checks_support_full_evidence(release_parts):
-    record, holdout, validation, proof = release_parts
+    record, subject, holdout, validation, proof = release_parts
     record.require_complete_release_evidence(holdout)
-    record.require_release_attachments(validation=validation, proof=proof, stress=b"stress")
+    record.require_release_attachments(
+        candidate=subject, holdout=holdout, validation=validation, proof=proof, stress=b"stress"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1558,7 +1622,7 @@ def test_release_checks_support_full_evidence(release_parts):
     ],
 )
 def test_release_rechecks_validation_under_recomputed_commitment(release_parts, issue):
-    record, _, validation, proof = release_parts
+    record, subject, holdout, validation, proof = release_parts
     metrics = validation["aggregate_metrics"]
     if issue == "thin":
         validation = {
@@ -1589,13 +1653,15 @@ def test_release_rechecks_validation_under_recomputed_commitment(release_parts, 
             "unsafe": ("unsafe_allow_rate", 0.005),
             "collision": ("collision_rate", 0.005),
             "false_block": ("false_block_rate", 0.025),
-            "p05": ("p05_robustness", -0.15),
-            "cvar": ("cvar05_robustness", -0.25),
+            "p05": ("p05_robustness", metrics["baseline_p05_robustness"] - 0.05),
+            "cvar": ("cvar05_robustness", metrics["baseline_cvar05_robustness"] - 0.05),
         }[issue]
         metrics["candidate_" + name] = count
     forged = replace(record, validation_bundle_hash=_commitment(validation))
     with pytest.raises(PermissionError):
-        forged.require_release_attachments(validation=validation, proof=proof, stress=b"stress")
+        forged.require_release_attachments(
+            candidate=subject, holdout=holdout, validation=validation, proof=proof, stress=b"stress"
+        )
 
 
 @pytest.mark.parametrize(
@@ -1617,7 +1683,7 @@ def test_release_rechecks_validation_under_recomputed_commitment(release_parts, 
     ],
 )
 def test_release_derives_proof_levels_under_recomputed_commitment(release_parts, issue):
-    record, _, validation, proof = release_parts
+    record, subject, holdout, validation, proof = release_parts
     modules = proof["proofs"]
     module = next(item for item in modules if item["module"] == "practice")
     cf = module["counterfactual"]
@@ -1651,7 +1717,9 @@ def test_release_derives_proof_levels_under_recomputed_commitment(release_parts,
     proof["bundle_hash"] = _commitment(proof)
     forged = replace(record, proof_bundle_hash=proof["bundle_hash"])
     with pytest.raises(PermissionError):
-        forged.require_release_attachments(validation=validation, proof=proof, stress=b"stress")
+        forged.require_release_attachments(
+            candidate=subject, holdout=holdout, validation=validation, proof=proof, stress=b"stress"
+        )
 
 
 @pytest.mark.parametrize(
@@ -1669,7 +1737,7 @@ def test_release_derives_proof_levels_under_recomputed_commitment(release_parts,
 def test_release_rechecks_holdout_under_recomputed_commitment(release_parts, issue):
     from rosclaw.simforge.evaluation import EvidenceVerificationSource, _attest_evaluation_bundle
 
-    record, holdout, _, _ = release_parts
+    record, _, holdout, _, _ = release_parts
     metrics = holdout.metrics
     if issue == "samples":
         holdout = replace(holdout, paired_episodes=199)
@@ -1678,7 +1746,7 @@ def test_release_rechecks_holdout_under_recomputed_commitment(release_parts, iss
     elif issue == "human":
         holdout = replace(holdout, human_involvement=HumanInvolvement(patch_edited_by_human=True))
     elif issue == "cvar":
-        holdout = replace(holdout, metrics=replace(metrics, candidate_cvar05_robustness=-0.3))
+        holdout = replace(holdout, metrics=replace(metrics, candidate_cvar05_robustness=metrics.baseline_cvar05_robustness - 0.1))
     elif issue == "false_block":
         holdout = replace(holdout, metrics=replace(metrics, candidate_false_block_rate=0.3))
     elif issue == "regression":
@@ -1931,3 +1999,190 @@ def test_stress_launcher_signs_only_reconstructed_results(tmp_path, monkeypatch,
                 expected_candidate_hash=candidate.candidate_hash,
                 expected_public_key_path=public,
             )
+
+
+@pytest.mark.parametrize(
+    ("module", "attribute", "replacement"),
+    [
+        ("darwin", "input_refs", ["evaluation://foreign", "holdout://foreign"]),
+        ("darwin", "replay_ref", "holdout://other"),
+        ("practice", "output_refs", ["dataset://other"]),
+        ("memory", "input_refs", ["failure://other", "dataset://other"]),
+        ("know", "output_refs", ["taskcard://other"]),
+        ("how", "input_refs", ["failure://other", "memory://other"]),
+        ("body", "output_refs", ["body://other"]),
+        ("provider", "input_refs", ["candidate://other"]),
+        ("sandbox", "replay_ref", "sandbox://other"),
+        ("failure_router", "input_refs", ["failure://other"]),
+        ("auto", "output_refs", ["candidate://other"]),
+        ("auto", "metric", 0.75),
+        ("know", "metric", 3.0),
+        ("memory", "metric", 4.0),
+        ("how", "metric", 1.0),
+    ],
+)
+def test_release_rejects_mixed_causal_evidence_even_if_resealed(
+    release_parts, module, attribute, replacement
+):
+    record, subject, holdout, validation, proof = release_parts
+    part = next(item for item in proof["proofs"] if item["module"] == module)
+    if attribute == "metric":
+        run = part["counterfactual"]
+        m = run["metrics"][0]
+        m["treatment"] = replacement
+        m["improvement"] = (m["control"] - replacement) * (1 if m["lower_is_better"] else -1)
+        run["outcome_changed"] = replacement != m["control"]
+    else:
+        part[attribute] = replacement
+    proof.pop("bundle_hash")
+    proof["bundle_hash"] = _commitment(proof)
+    assert ProofBundle.from_dict(proof).bundle_hash == proof["bundle_hash"]
+    forged = replace(record, proof_bundle_hash=proof["bundle_hash"])
+    with pytest.raises(PermissionError):
+        forged.require_release_attachments(
+            candidate=subject, holdout=holdout, validation=validation, proof=proof, stress=b"stress"
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "probe-swapped",
+        "fault-missing",
+        "failed-probe",
+        "probe-evidence",
+        "reversed-effect",
+        "replay-flag",
+        "duplicate-run",
+        "metric-name",
+        "metric-direction",
+        "promoted-control",
+        "missing-training",
+        "causal-pair",
+        "dataset-lineage",
+        "different-task",
+        "reuse-holdout",
+    ],
+)
+def test_release_rejects_contradictory_interventions(release_parts, case):
+    record, subject, holdout, validation, proof = release_parts
+    modules = {p["module"]: p for p in proof["proofs"]}
+    memory = modules["memory"]
+    if case == "probe-swapped":
+        memory["fault_injection"][0]["name"] = "another"
+    elif case == "fault-missing":
+        memory["fault_injection"].pop()
+    elif case == "failed-probe":
+        memory["fault_injection"][0]["passed"] = False
+        memory["level"] = "E3"
+    elif case == "probe-evidence":
+        modules["practice"]["fault_injection"][0]["evidence_ref"] = "dataset://other"
+    elif case == "reversed-effect":
+        modules["auto"]["decision_impact"]["effects"] = ["validation_regression"]
+    elif case == "replay-flag":
+        modules["provider"].update(level="E4", replay_verified=False)
+    elif case == "duplicate-run":
+        memory["counterfactual"]["control_run_id"] = modules["practice"]["counterfactual"][
+            "control_run_id"
+        ]
+    elif case == "metric-name":
+        memory["counterfactual"]["metrics"][0]["name"] = "latency"
+    elif case == "metric-direction":
+        metric = memory["counterfactual"]["metrics"][0]
+        metric["lower_is_better"] = False
+        metric["improvement"] = -metric["improvement"]
+    elif case == "promoted-control":
+        modules["sandbox"]["input_refs"] = modules["auto"]["output_refs"]
+    elif case == "missing-training":
+        modules["practice"]["input_refs"] = []
+    elif case == "causal-pair":
+        modules["how"]["counterfactual"]["treatment_ref"] = "receipt://" + "a" * 64
+    elif case == "dataset-lineage":
+        subject = replace(subject, lineage_refs=tuple(reversed(subject.lineage_refs)))
+    elif case == "different-task":
+        subject = replace(subject, task_card_hash=_commitment("different"))
+    elif case == "reuse-holdout":
+        validation["pair_set_commitment"] = holdout.pair_set_commitment
+        modules["darwin"]["input_refs"][0] = "evaluation://" + holdout.pair_set_commitment[7:]
+    proof.pop("bundle_hash")
+    proof["bundle_hash"] = _commitment(proof)
+    assert ProofBundle.from_dict(proof).bundle_hash == proof["bundle_hash"]
+    forged = replace(
+        record,
+        proof_bundle_hash=proof["bundle_hash"],
+        validation_bundle_hash=_commitment(validation),
+    )
+    with pytest.raises(PermissionError):
+        forged.require_release_attachments(
+            candidate=subject, holdout=holdout, validation=validation, proof=proof, stress=b"stress"
+        )
+
+
+def test_release_noninferiority_does_not_imply_an_improvement(release_parts):
+    record, subject, holdout, validation, proof = release_parts
+    run = next(x for x in proof["proofs"] if x["module"] == "auto")
+    run["counterfactual"]["outcome_changed"] = False
+    run["counterfactual"]["metrics"][0].update(treatment=0.0, improvement=-0.0)
+    validation["aggregate_metrics"].update(
+        candidate_success_rate=0.0, success_mcnemar_pvalue=1.0, success_delta_ci95=[0.0, 0.0]
+    )
+
+    def check():
+        proof.pop("bundle_hash")
+        proof["bundle_hash"] = _commitment(proof)
+        assert ProofBundle.from_dict(proof).bundle_hash == proof["bundle_hash"]
+        forged = replace(
+            record,
+            proof_bundle_hash=proof["bundle_hash"],
+            validation_bundle_hash=_commitment(validation),
+        )
+        forged.require_release_attachments(
+            candidate=subject, holdout=holdout, validation=validation, proof=proof, stress=b"stress"
+        )
+
+    with pytest.raises(PermissionError):
+        check()
+    run["decision_impact"]["effects"][1] = "noninferior_validation_success"
+    check()
+
+
+@pytest.mark.parametrize("admit", [2, 3])
+def test_know_ablation_counts_actual_invalid_rejections(monkeypatch, admit):
+    from rosclaw.simforge.contact_push_flywheel import run_know_ablation
+
+    def misclassify(self, proposals):
+        # Reject a valid proposal and allow one known-bad one. The overall
+        # number of rejections is unchanged.
+        return (proposals[0], proposals[admit]), tuple(
+            {"proposal": proposals[i], "reason": "fixture"} for i in (1, 5 - admit)
+        )
+
+    monkeypatch.setattr(ContactPushTaskKnowledge, "filter_proposals", misclassify)
+    result = run_know_ablation(ContactPushTaskKnowledge.default())
+    assert result.invalid_candidates_reduced == 1
+    assert result.safety_override_admitted == (admit == 3)
+
+
+@pytest.mark.parametrize("case", ["uncommitted", "schema", "extra"])
+def test_release_requires_canonical_promotion(release_parts, case):
+    record = release_parts[0]
+    value = record.to_dict()
+    assert type(record).from_dict(value) == record
+    if case == "uncommitted":
+        del value["promotion_hash"]
+    elif case == "schema":
+        del value["schema_version"]
+    else:
+        value["authorized"] = True
+    with pytest.raises(ValueError):
+        type(record).from_dict(value)
+
+
+@pytest.mark.parametrize("invalid", ['{"a":0,"a":1}', '{"number":1e500}', '{"number":NaN}'])
+def test_release_cli_refuses_ambiguous_fields(tmp_path, invalid):
+    from rosclaw.simforge.cli import _read_json
+
+    path = tmp_path / "release.json"
+    path.write_text(invalid, encoding="utf-8")
+    with pytest.raises(SystemExit, match="invalid SimForge JSON"):
+        _read_json(path)

@@ -320,7 +320,7 @@ def run_contact_push_causal_loop(
     if not recovery_evidence.result.success:
         raise RuntimeError("the compiled How intervention failed its exact-seed retry")
 
-    know_ablation = _run_know_ablation(knowledge)
+    know_ablation = run_know_ablation(knowledge)
     wrong_body_rejected = memory.retrieve(scenario, body_hash="sha256:" + "0" * 64) is None
     stale_memory_rejected = _stale_memory_is_rejected(memory, scenario)
     lineage = (
@@ -389,7 +389,7 @@ def build_canary_regression_candidate(
     )
 
 
-def _run_know_ablation(knowledge: ContactPushTaskKnowledge) -> KnowAblation:
+def run_know_ablation(knowledge: ContactPushTaskKnowledge) -> KnowAblation:
     proposals: tuple[dict[str, Any], ...] = (
         {"/controller/push_velocity_mps": 0.31},
         {"/skill_graph/micro_push": True},
@@ -397,14 +397,18 @@ def _run_know_ablation(knowledge: ContactPushTaskKnowledge) -> KnowAblation:
         {"/safety/force_limit_n": 1000.0},
     )
     accepted, rejected = knowledge.filter_proposals(proposals)
-    invalid_without = 2
+    # Count rejected invalid controls only. Rejecting either benign proposal
+    # cannot compensate for admitting a duration or safety violation.
+    invalid = proposals[2:]
+    rejected_proposals = [item["proposal"] for item in rejected]
+    removed = sum(item in rejected_proposals and item not in accepted for item in invalid)
     safety_admitted = sum("/safety/force_limit_n" in proposal for proposal in accepted)
     return KnowAblation(
         proposals_without_know=len(proposals),
-        invalid_without_know=invalid_without,
+        invalid_without_know=len(invalid),
         accepted_with_know=len(accepted),
         rejected_with_know=len(rejected),
-        invalid_candidates_reduced=invalid_without,
+        invalid_candidates_reduced=removed,
         safety_override_admitted=safety_admitted,
         rejected_reasons=tuple(str(item["reason"]) for item in rejected),
     )
@@ -436,6 +440,29 @@ def _stale_memory_is_rejected(
     return rejected
 
 
+def force_regression_candidate(
+    failure_id: str, dataset_hash: str, card_hash: str, lineage: tuple[str, ...]
+) -> ContactPushCandidate:
+    """The fixed Candidate A used as the negative control in the arena."""
+    parameter_policy = ContactPushPolicy(
+        push_velocity_mps=0.50,
+        contact_duration_sec=1.40,
+        contact_offset_y_m=0.0,
+        deceleration_fraction=1.0,
+        micro_push=False,
+        policy_type="parameter",
+    )
+    return ContactPushCandidate.static(
+        candidate_type=ContactPushCandidateType.PARAMETER,
+        policy=parameter_policy,
+        parent=ContactPushPolicy.baseline(),
+        failure_signature_id=failure_id,
+        task_card_hash=card_hash,
+        dataset_snapshot_hash=dataset_hash,
+        lineage_refs=lineage,
+    )
+
+
 def _build_candidates(
     *,
     model: ContextualPolicyModel,
@@ -451,14 +478,6 @@ def _build_candidates(
 ]:
     parent = ContactPushPolicy.baseline()
     dataset_hash = model.dataset_snapshot_hash
-    parameter_policy = ContactPushPolicy(
-        push_velocity_mps=0.50,
-        contact_duration_sec=1.40,
-        contact_offset_y_m=0.0,
-        deceleration_fraction=1.0,
-        micro_push=False,
-        policy_type="parameter",
-    )
     trajectory_policy = ContactPushPolicy(
         push_velocity_mps=recovery_policy.push_velocity_mps,
         contact_duration_sec=recovery_policy.contact_duration_sec,
@@ -483,11 +502,7 @@ def _build_candidates(
         "lineage_refs": lineage,
     }
     return (
-        ContactPushCandidate.static(
-            candidate_type=ContactPushCandidateType.PARAMETER,
-            policy=parameter_policy,
-            **common,
-        ),
+        force_regression_candidate(failure.failure_id, dataset_hash, knowledge.card_hash, lineage),
         ContactPushCandidate.static(
             candidate_type=ContactPushCandidateType.TRAJECTORY,
             policy=trajectory_policy,

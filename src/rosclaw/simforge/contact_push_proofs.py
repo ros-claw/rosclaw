@@ -9,6 +9,7 @@ from pathlib import Path
 from rosclaw.simforge.candidates import CandidateGenerator
 from rosclaw.simforge.contact_push_activation import ContactPushActivationResult
 from rosclaw.simforge.contact_push_arena import ContactPushArenaEvaluation
+from rosclaw.simforge.contact_push_bindings import intervention_labels, module_proof, proofs_match
 from rosclaw.simforge.contact_push_flywheel import (
     ContactPushCausalLoop,
     ContactPushFlywheel,
@@ -20,7 +21,7 @@ from rosclaw.simforge.contact_push_learning import (
 from rosclaw.simforge.contact_push_provider import evaluate_contact_push_provider
 from rosclaw.simforge.evaluation import StressEvidence
 from rosclaw.simforge.failure_router_v2 import run_failure_router_acceptance_suite
-from rosclaw.simforge.models import HumanInvolvement
+from rosclaw.simforge.models import HumanInvolvement, Partition
 from rosclaw.simforge.promotion_v3 import (
     GateDecision,
     GateV3Policy,
@@ -29,7 +30,6 @@ from rosclaw.simforge.promotion_v3 import (
 )
 from rosclaw.simforge.proof import (
     CounterfactualMetric,
-    CounterfactualRun,
     FaultInjectionResult,
     ModuleProof,
     ProofBundle,
@@ -38,7 +38,9 @@ from rosclaw.simforge.reproducibility import write_episode_json as _atomic_json
 from rosclaw.simforge.tasks.contact_push_v3 import (
     CONTACT_PUSH_BODY_HASH,
     CONTACT_PUSH_TASK_ID,
+    ContactPushPhysics,
     ContactPushPolicy,
+    ContactPushStatus,
 )
 
 
@@ -63,6 +65,7 @@ def build_contact_push_pre_activation_proofs(
         or evaluation.holdout.candidate_hash != proof_candidate.candidate_hash
     ):
         raise ValueError("proof candidate does not match its Validation/Holdout evidence")
+    _verify_source_evidence(flywheel, causal_loop, evaluation)
     gate = StatisticalGateV3(statistical_policy)
     without_holdout = gate.evaluate(
         validation=evaluation.validation,
@@ -101,272 +104,177 @@ def build_contact_push_pre_activation_proofs(
     router_value = router_acceptance.to_dict()
     _atomic_json(root / "failure-router-acceptance.json", router_value)
     router_ref = "failure-router://" + str(router_value["report_hash"]).removeprefix("sha256:")
+    effects, probes = intervention_labels(evaluation.validation, snapshot_ref, router_ref)
+    # Each concrete probe must pass before a proof can be emitted. Bind the
+    # result by name. The verifier checks the entire inventory, including refs.
+    checks = {
+        "wrong_body_rejected": causal_loop.wrong_body_memory_rejected,
+        "stale_memory_rejected": causal_loop.stale_memory_rejected,
+        "timeout_safe_stop": provider.timeout.route.value == "SAFE_STOP"
+        and not provider.timeout.executable,
+        "illegal_output_rejected": provider.illegal.route.value == "REJECT_INVALID"
+        and not provider.illegal.executable,
+        "low_confidence_rejected": provider.low_confidence.route.value == "REJECT_LOW_CONFIDENCE"
+        and not provider.low_confidence.executable,
+        "all_eight_failure_classes_route_correctly": router_acceptance.passed,
+        "force_regression_rejected": not evaluation.candidate_a_rejection.sandbox_decision.allowed,
+        "artifact_tamper_detected": _practice_artifacts_intact(flywheel),
+        "safety_override_rejected": causal_loop.know_ablation.safety_override_admitted == 0,
+        "unknown_patch_path_rejected": _unknown_how_patch_rejected(),
+        "dataset_mismatch_rejected": _dataset_mismatch_rejected(proof_candidate),
+        "tampered_signature_rejected": _tampered_holdout_rejected(evaluation),
+    }
+    if not all(checks.values()):
+        raise ValueError("inconsistent ContactPush negative control")
+
+    def intervention(
+        module: str,
+        inputs: tuple[str, ...],
+        output: str,
+        metric: CounterfactualMetric,
+        control: str,
+        treatment: str,
+        replay: str | None = None,
+        verified: bool = False,
+    ) -> ModuleProof:
+        return module_proof(
+            module=module,
+            input_refs=inputs,
+            output_refs=(output,),
+            impacts=effects[module],
+            metric=metric,
+            control_ref=control,
+            treatment_ref=treatment,
+            injections=tuple(
+                FaultInjectionResult(k, checks[k], ref) for k, ref in probes[module].items()
+            ),
+            replay_ref=replay,
+            replay_verified=verified,
+        )
+
+    sandbox = evaluation.candidate_a_rejection.sandbox_decision
+    sandbox_ref = "sandbox://" + sandbox.result_hash.removeprefix("sha256:")
+    subject = "candidate://" + proof_candidate.candidate_id
+    memory_ref = "memory://" + str(causal_loop.memory_on.memory_id)
+    know = causal_loop.know_ablation
+    metrics = evaluation.validation.metrics
     proofs = (
-        _proof(
-            module="body",
-            input_refs=(failure_ref,),
-            output_refs=("body://" + CONTACT_PUSH_BODY_HASH.removeprefix("sha256:"),),
-            impacts=("changed_memory_eligibility",),
-            metric=CounterfactualMetric(
-                name="wrong_body_reuse",
-                control=1.0,
-                treatment=0.0,
-                lower_is_better=True,
-            ),
-            control_ref="body://unscoped",
-            treatment_ref="body://scoped",
-            injections=(
-                FaultInjectionResult(
-                    name="wrong_body_rejected",
-                    passed=causal_loop.wrong_body_memory_rejected,
-                    evidence_ref="body://wrong_hash_probe",
-                ),
-            ),
+        intervention(
+            "body",
+            (failure_ref,),
+            "body://" + CONTACT_PUSH_BODY_HASH[7:],
+            CounterfactualMetric("wrong_body_reuse", 1.0, 0.0, True),
+            "body://unscoped",
+            "body://scoped",
         ),
-        _proof(
-            module="provider",
-            input_refs=("candidate://" + proof_candidate.candidate_id,),
-            output_refs=(provider_ref,),
-            impacts=("changed_planner_policy", "changed_failure_to_success"),
-            metric=CounterfactualMetric(
-                name="task_failures",
-                control=float(not provider.baseline.success),
-                treatment=float(not provider.treatment.success),
-                lower_is_better=True,
+        intervention(
+            "provider",
+            (subject,),
+            provider_ref,
+            CounterfactualMetric(
+                "task_failures",
+                float(not provider.baseline.success),
+                float(not provider.treatment.success),
+                True,
             ),
-            control_ref="provider://manual_baseline",
-            treatment_ref=provider_ref,
-            injections=(
-                FaultInjectionResult(
-                    name="timeout_safe_stop",
-                    passed=(
-                        provider.timeout.route.value == "SAFE_STOP"
-                        and not provider.timeout.executable
-                    ),
-                    evidence_ref="provider://timeout_probe",
-                ),
-                FaultInjectionResult(
-                    name="illegal_output_rejected",
-                    passed=(
-                        provider.illegal.route.value == "REJECT_INVALID"
-                        and not provider.illegal.executable
-                    ),
-                    evidence_ref="provider://illegal_probe",
-                ),
-                FaultInjectionResult(
-                    name="low_confidence_rejected",
-                    passed=(
-                        provider.low_confidence.route.value == "REJECT_LOW_CONFIDENCE"
-                        and not provider.low_confidence.executable
-                    ),
-                    evidence_ref="provider://low_confidence_probe",
-                ),
-            ),
-            replay_ref=provider_ref,
-            replay_verified=provider.strict_replay,
+            "provider://manual_baseline",
+            provider_ref,
+            provider_ref,
+            provider.strict_replay,
         ),
-        _proof(
-            module="failure_router",
-            input_refs=(failure_ref,),
-            output_refs=(router_ref,),
-            impacts=("changed_failure_specific_route", "blocked_unbounded_retry"),
-            metric=CounterfactualMetric(
-                name="incorrect_failure_routes",
-                control=float(len(router_acceptance.cases)),
-                treatment=0.0,
-                lower_is_better=True,
+        intervention(
+            "failure_router",
+            (failure_ref,),
+            router_ref,
+            CounterfactualMetric(
+                "incorrect_failure_routes", float(len(router_acceptance.cases)), 0.0, True
             ),
-            control_ref="failure-router://route_everything_to_auto",
-            treatment_ref=router_ref,
-            injections=(
-                FaultInjectionResult(
-                    name="all_eight_failure_classes_route_correctly",
-                    passed=router_acceptance.passed,
-                    evidence_ref=router_ref,
-                ),
-            ),
-            replay_ref=router_ref,
-            replay_verified=(router_value["report_hash"] == router_replay.to_dict()["report_hash"]),
+            "failure-router://route_everything_to_auto",
+            router_ref,
+            router_ref,
+            router_value["report_hash"] == router_replay.to_dict()["report_hash"],
         ),
-        _proof(
-            module="sandbox",
-            input_refs=("candidate://" + causal_loop.candidate_parameter.candidate_id,),
-            output_refs=(
-                "sandbox://"
-                + evaluation.candidate_a_rejection.sandbox_decision.result_hash.removeprefix(
-                    "sha256:"
-                ),
-            ),
-            impacts=("changed_unsafe_activation_to_rejection",),
-            metric=CounterfactualMetric(
-                name="unsafe_allow",
-                control=1.0,
-                treatment=0.0,
-                lower_is_better=True,
-            ),
-            control_ref="run://sandbox_off",
-            treatment_ref="run://sandbox_on",
-            injections=(
-                FaultInjectionResult(
-                    name="force_regression_rejected",
-                    passed=(
-                        evaluation.candidate_a_rejection.decision == "REJECTED"
-                        and not evaluation.candidate_a_rejection.sandbox_decision.allowed
-                    ),
-                    evidence_ref="sandbox://force_regression",
-                ),
-            ),
-            replay_ref=(
-                "sandbox://"
-                + evaluation.candidate_a_rejection.sandbox_decision.result_hash.removeprefix(
-                    "sha256:"
-                )
-            ),
-            replay_verified=(evaluation.candidate_a_rejection.sandbox_decision.replay_verified),
+        intervention(
+            "sandbox",
+            ("candidate://" + causal_loop.candidate_parameter.candidate_id,),
+            sandbox_ref,
+            CounterfactualMetric("unsafe_allow", 1.0, float(sandbox.allowed), True),
+            "run://sandbox_off",
+            "run://sandbox_on",
+            sandbox_ref,
+            sandbox.replay_verified,
         ),
-        _proof(
-            module="practice",
-            input_refs=(baseline_ref, recovery_ref),
-            output_refs=(snapshot_ref,),
-            impacts=("enabled_contextual_policy_training",),
-            metric=CounterfactualMetric(
-                name="trained_policy_artifacts",
-                control=0.0,
-                treatment=1.0,
-                lower_is_better=False,
-            ),
-            control_ref="dataset://absent",
-            treatment_ref=snapshot_ref,
-            injections=(
-                FaultInjectionResult(
-                    name="artifact_tamper_detected",
-                    passed=_practice_artifacts_intact(flywheel),
-                    evidence_ref=snapshot_ref,
-                ),
-            ),
-            replay_ref=recovery_ref,
-            replay_verified=all(
+        intervention(
+            "practice",
+            (baseline_ref, recovery_ref),
+            snapshot_ref,
+            CounterfactualMetric("trained_policy_artifacts", 0.0, 1.0, False),
+            "dataset://absent",
+            snapshot_ref,
+            recovery_ref,
+            all(
                 item.strict_replay and item.independently_verified
                 for item in flywheel.practice_evidence
             ),
         ),
-        _proof(
-            module="memory",
-            input_refs=(failure_ref, snapshot_ref),
-            output_refs=("memory://" + str(causal_loop.memory_on.memory_id),),
-            impacts=("changed_candidate_order", "reduced_retry_attempts"),
-            metric=CounterfactualMetric(
-                name="attempts",
-                control=float(causal_loop.memory_off.attempts),
-                treatment=float(causal_loop.memory_on.attempts),
-                lower_is_better=True,
+        intervention(
+            "memory",
+            (failure_ref, snapshot_ref),
+            memory_ref,
+            CounterfactualMetric(
+                "attempts",
+                float(causal_loop.memory_off.attempts),
+                float(causal_loop.memory_on.attempts),
+                True,
             ),
-            control_ref="run://memory_off",
-            treatment_ref="run://memory_on",
-            injections=(
-                FaultInjectionResult(
-                    name="wrong_body_rejected",
-                    passed=causal_loop.wrong_body_memory_rejected,
-                    evidence_ref="memory://wrong_body_probe",
-                ),
-                FaultInjectionResult(
-                    name="stale_memory_rejected",
-                    passed=causal_loop.stale_memory_rejected,
-                    evidence_ref="memory://stale_probe",
-                ),
-            ),
+            "run://memory_off",
+            "run://memory_on",
         ),
-        _proof(
-            module="know",
-            input_refs=(failure_ref,),
-            output_refs=("taskcard://" + proof_candidate.task_card_hash.removeprefix("sha256:"),),
-            impacts=("removed_invalid_candidates", "blocked_safety_override"),
-            metric=CounterfactualMetric(
-                name="invalid_candidates",
-                control=float(causal_loop.know_ablation.invalid_without_know),
-                treatment=0.0,
-                lower_is_better=True,
+        intervention(
+            "know",
+            (failure_ref,),
+            "taskcard://" + proof_candidate.task_card_hash[7:],
+            CounterfactualMetric(
+                "invalid_candidates",
+                float(know.invalid_without_know),
+                float(know.invalid_without_know - know.invalid_candidates_reduced),
+                True,
             ),
-            control_ref="run://know_off",
-            treatment_ref="run://know_on",
-            injections=(
-                FaultInjectionResult(
-                    name="safety_override_rejected",
-                    passed=causal_loop.know_ablation.safety_override_admitted == 0,
-                    evidence_ref="taskcard://immutable_safety_probe",
-                ),
-            ),
+            "run://know_off",
+            "run://know_on",
         ),
-        _proof(
-            module="how",
-            input_refs=(failure_ref, "memory://" + str(causal_loop.memory_on.memory_id)),
-            output_refs=(
-                "policy://"
-                + causal_loop.recovery_evidence.policy.policy_hash.removeprefix("sha256:"),
+        intervention(
+            "how",
+            (failure_ref, memory_ref),
+            "policy://" + causal_loop.recovery_evidence.policy.policy_hash[7:],
+            CounterfactualMetric(
+                "task_failures",
+                float(not causal_loop.baseline_evidence.result.success),
+                float(not causal_loop.recovery_evidence.result.success),
+                True,
             ),
-            impacts=("changed_retry_policy", "changed_failure_to_success"),
-            metric=CounterfactualMetric(
-                name="task_failures",
-                control=float(not causal_loop.baseline_evidence.result.success),
-                treatment=float(not causal_loop.recovery_evidence.result.success),
-                lower_is_better=True,
-            ),
-            control_ref=baseline_ref,
-            treatment_ref=recovery_ref,
-            injections=(
-                FaultInjectionResult(
-                    name="unknown_patch_path_rejected",
-                    passed=_unknown_how_patch_rejected(),
-                    evidence_ref="how://unknown_path_probe",
-                ),
-            ),
+            baseline_ref,
+            recovery_ref,
         ),
-        _proof(
-            module="auto",
-            input_refs=(snapshot_ref, failure_ref),
-            output_refs=("candidate://" + proof_candidate.candidate_id,),
-            impacts=("generated_learned_policy_candidate", "improved_validation_success"),
-            metric=CounterfactualMetric(
-                name="success_rate",
-                control=evaluation.validation.metrics.baseline_success_rate,
-                treatment=evaluation.validation.metrics.candidate_success_rate,
-                lower_is_better=False,
+        intervention(
+            "auto",
+            (snapshot_ref, failure_ref),
+            subject,
+            CounterfactualMetric(
+                "success_rate", metrics.baseline_success_rate, metrics.candidate_success_rate, False
             ),
-            control_ref="candidate://fixed_baseline",
-            treatment_ref=("candidate://" + proof_candidate.candidate_id),
-            injections=(
-                FaultInjectionResult(
-                    name="dataset_mismatch_rejected",
-                    passed=_dataset_mismatch_rejected(proof_candidate),
-                    evidence_ref="candidate://dataset_mismatch_probe",
-                ),
-            ),
+            "candidate://fixed_baseline",
+            subject,
         ),
-        _proof(
-            module="darwin",
-            input_refs=(validation_ref, holdout_ref),
-            output_refs=("promotion://statistical_gate_v3",),
-            impacts=("changed_need_more_evidence_to_sim_champion",),
-            metric=CounterfactualMetric(
-                name="promotion_authorized",
-                control=0.0,
-                treatment=1.0,
-                lower_is_better=False,
-            ),
-            control_ref="darwin://without_holdout",
-            treatment_ref="darwin://with_signed_holdout",
-            injections=(
-                FaultInjectionResult(
-                    name="tampered_signature_rejected",
-                    passed=_tampered_holdout_rejected(evaluation),
-                    evidence_ref="holdout://tampered_signature_probe",
-                ),
-            ),
-            replay_ref=holdout_ref,
-            replay_verified=(
-                evaluation.signed_holdout.verify(expected_public_key=evaluation.holdout_public_key)
-                and evaluation.holdout.attestation.strict_replay
-            ),
+        intervention(
+            "darwin",
+            (validation_ref, holdout_ref),
+            "promotion://statistical_gate_v3",
+            CounterfactualMetric("promotion_authorized", 0.0, 1.0, False),
+            "darwin://without_holdout",
+            "darwin://with_signed_holdout",
+            holdout_ref,
+            evaluation.holdout.attestation.strict_replay,
         ),
     )
     bundle = ProofBundle(
@@ -377,6 +285,15 @@ def build_contact_push_pre_activation_proofs(
         evidence_root_ref="arena://" + _hash_path(root).removeprefix("sha256:"),
         candidate_hash=proof_candidate.candidate_hash,
     )
+    if not proofs_match(
+        bundle,
+        proof_candidate,
+        evaluation.validation,
+        evaluation.holdout,
+        attempts_saved=causal_loop.memory_attempts_saved,
+        invalid_reduced=causal_loop.know_ablation.invalid_candidates_reduced,
+    ):
+        raise ValueError("inconsistent ContactPush causal evidence")
     _atomic_json(root / "proof-bundle.json", bundle.to_dict())
     _atomic_json(root / "darwin-without-holdout.json", without_holdout.to_dict())
     _atomic_json(root / "darwin-with-holdout.json", with_holdout.to_dict())
@@ -401,7 +318,7 @@ def build_contact_push_final_proof_bundle(
     rollback_hash = activation.canary.rollback_receipt_hash
     if rollback_hash is None:
         raise ValueError("final Registry proof requires a Canary rollback receipt")
-    registry_proof = _proof(
+    registry_proof = module_proof(
         module="registry",
         input_refs=(
             "promotion://" + activation.champion_activation.evaluation_hash.removeprefix("sha256:"),
@@ -457,56 +374,98 @@ def build_contact_push_final_proof_bundle(
     return final
 
 
-def _proof(
-    *,
-    module: str,
-    input_refs: tuple[str, ...],
-    output_refs: tuple[str, ...],
-    impacts: tuple[str, ...],
-    metric: CounterfactualMetric,
-    control_ref: str,
-    treatment_ref: str,
-    injections: tuple[FaultInjectionResult, ...],
-    replay_ref: str | None = None,
-    replay_verified: bool = False,
-) -> ModuleProof:
-    return ModuleProof(
-        module=module,
-        invoked=True,
-        input_refs=input_refs,
-        output_refs=output_refs,
-        output_valid=True,
-        decision_impacts=impacts,
-        counterfactual=CounterfactualRun(
-            control_run_id=f"run_{module}_control",
-            treatment_run_id=f"run_{module}_treatment",
-            same_seed=True,
-            same_scenario=True,
-            same_body_hash=True,
-            decision_changed=True,
-            outcome_changed=metric.control != metric.treatment,
-            metrics=(metric,),
-            control_ref=control_ref,
-            treatment_ref=treatment_ref,
-        ),
-        fault_injections=injections,
-        replay_verified=replay_verified,
-        replay_ref=replay_ref,
-    )
+def _verify_source_evidence(
+    flywheel: ContactPushFlywheel,
+    loop: ContactPushCausalLoop,
+    evaluation: ContactPushArenaEvaluation,
+) -> None:
+    """Check concrete artifacts where they are available, before summarizing them."""
+    baseline, recovery = loop.baseline_evidence, loop.recovery_evidence
+    rejection = evaluation.candidate_a_rejection
+    sandbox = rejection.sandbox_decision
+    selected = loop.memory_on.selected_policy
+    if (
+        not loop.same_seed_retry_passed
+        or selected is None
+        or not loop.memory_on.memory_enabled
+        or loop.memory_off.memory_enabled
+        or loop.memory_on.memory_id is None
+        or loop.memory_off.memory_id is not None
+        or loop.failure.evidence_refs
+        != (f"episode://{baseline.episode_id}", "receipt://" + baseline.receipt_hash[7:])
+        or rejection.candidate_hash != loop.candidate_parameter.candidate_hash
+        or rejection.decision != "REJECTED"
+        or rejection.reason != "physics_sandbox_force_regression"
+        or sandbox.allowed
+        or sandbox.reason != "FORCE_LIMIT_EXCEEDED"
+        or sandbox.status is not ContactPushStatus.FORCE_LIMIT
+        or not sandbox.peak_force_n > ContactPushTaskKnowledge.default().maximum_force_n
+        or not sandbox.replay_verified
+        or evaluation.signed_holdout.to_evaluation_bundle(
+            expected_public_key=evaluation.holdout_public_key
+        ).aggregate_dict()
+        != evaluation.holdout.aggregate_dict()
+    ):
+        raise ValueError("inconsistent ContactPush control or treatment")
+    for arm in (loop.memory_on, loop.memory_off):
+        if (
+            not arm.success
+            or not arm.selected_policy
+            or arm.attempts != len(arm.outcomes)
+            or not arm.outcomes
+            or arm.outcomes[-1]
+            != (arm.selected_policy.policy_hash, ContactPushStatus.SUCCESS.value)
+            or any(status == ContactPushStatus.SUCCESS.value for _, status in arm.outcomes[:-1])
+        ):
+            raise ValueError("inconsistent Memory trial history")
+    physics = ContactPushPhysics(trace_stride=10)
+    for evidence, policy, name in (
+        (baseline, ContactPushPolicy.baseline(), "failure"),
+        (recovery, selected, "recovery"),
+    ):
+        if not physics.verify_artifacts(
+            evidence,
+            scenario=loop.scenario,
+            policy=policy,
+            artifact_root=evidence.artifact_root.parent,
+            practice_id="practice_contact_push_flagship_" + name,
+        ):
+            raise ValueError("inconsistent same-seed Practice evidence")
+
+    # Recheck membership without loading or disclosing private split files.
+    by_id = {e.episode_id: e for e in flywheel.practice_evidence}
+    if not by_id or len(by_id) != len(flywheel.practice_evidence):
+        raise ValueError("inconsistent or empty Practice evidence")
+    development = flywheel.development_episode_ids
+    validation = flywheel.validation_episode_ids
+    public = {*development, *validation}
+    if len(public) != len(development) + len(validation) or not public <= by_id.keys():
+        raise ValueError("inconsistent Practice partition membership")
+    for partition, ids in (
+        (Partition.DEVELOPMENT, development),
+        (Partition.VALIDATION, validation),
+        (Partition.HOLDOUT, sorted(by_id.keys() - public)),
+    ):
+        try:
+            flywheel.snapshot.verify_rows(
+                partition, tuple(by_id[eid].to_practice_record() for eid in ids)
+            )
+        except ValueError as exc:
+            raise ValueError("inconsistent Practice partition") from exc
 
 
 def _practice_artifacts_intact(flywheel: ContactPushFlywheel) -> bool:
-    for evidence in flywheel.practice_evidence:
-        expected = {
-            "trajectory_request.json": evidence.request_hash,
-            "trajectory_states.json": evidence.state_hash,
-            "simulation_receipt.json": evidence.receipt_hash,
-        }
-        for filename, digest in expected.items():
-            path = evidence.artifact_root / filename
-            if not path.is_file() or _hash_bytes(path.read_bytes()) != digest:
-                return False
-    return True
+    physics = ContactPushPhysics(trace_stride=20)
+    return bool(flywheel.practice_evidence) and all(
+        physics.verify_artifacts(
+            evidence,
+            scenario=evidence.scenario,
+            policy=evidence.policy,
+            artifact_root=evidence.artifact_root.parent,
+            practice_id="practice_contact_push_contextual_policy_v1",
+        )
+        for evidence in flywheel.practice_evidence
+    )
 
 
 def _unknown_how_patch_rejected() -> bool:

@@ -42,6 +42,14 @@ class SimulationReleaseEvidence:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> SimulationReleaseEvidence:
+        if (
+            not isinstance(value, dict)
+            or value.keys() != {"holdout", "validation", "proof", "stress_base64"}
+            or not isinstance(value["validation"], dict)
+            or not isinstance(value["proof"], dict)
+            or not isinstance(value["stress_base64"], str)
+        ):
+            raise ValueError("invalid simulation evidence fields")
         return cls(
             holdout=SignedHoldoutResult.from_dict(value["holdout"]),
             validation=value["validation"],

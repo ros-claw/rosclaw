@@ -743,6 +743,8 @@ class CausalSearchResult:
 class CausalContactPushSearch:
     """Matched Memory ON/OFF search with an identical physical scenario."""
 
+    BLIND_VELOCITIES = (0.46, 0.42, 0.38, 0.34, 0.30, 0.26, 0.22, 0.18, 0.14, 0.10)
+
     def __init__(
         self,
         *,
@@ -774,7 +776,7 @@ class CausalContactPushSearch:
             policies.append(policy)
         duration = min(1.25, max(0.75, 0.72 + 1.30 * scenario.target_distance_m))
         deceleration = min(0.82, max(0.62, 0.68 + 0.12 * scenario.observed_friction))
-        for velocity in (0.46, 0.42, 0.38, 0.34, 0.30, 0.26, 0.22, 0.18, 0.14, 0.10):
+        for velocity in self.BLIND_VELOCITIES:
             policies.append(
                 ContactPushPolicy(
                     push_velocity_mps=velocity,

@@ -1,0 +1,732 @@
+{
+  "candidate": {
+    "schema_version": "rosclaw.contact_push_candidate.v1",
+    "candidate_id": "candidate_3f55bd47eea7eae468f79e60",
+    "candidate_type": "learned_policy",
+    "parent_policy_hash": "sha256:98b731c539593db64686810efd8733ea1044b00e5a3d9f4fabac534e43666423",
+    "failure_signature_id": "failure_2332ae195c69a80319712cc2",
+    "task_card_hash": "sha256:d1d6e24a7ddd47e5a9063d4c305f74760ea0eaa7fb0aa707cc1ccb5b8b2ab899",
+    "dataset_snapshot_hash": "sha256:f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e",
+    "static_policy": null,
+    "learned_policy": {
+      "dataset_snapshot_hash": "sha256:f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e",
+      "feature_names": [
+        "bias",
+        "object_mass_kg",
+        "estimated_friction",
+        "target_distance_m",
+        "initial_offset_y_m",
+        "control_delay_sec",
+        "target_over_friction",
+        "target_times_mass",
+        "target_squared",
+        "friction_squared",
+        "mass_times_friction"
+      ],
+      "output_names": [
+        "push_velocity_mps",
+        "contact_duration_sec",
+        "contact_offset_y_m",
+        "deceleration_fraction"
+      ],
+      "coefficients": [
+        [
+          0.582197452476867,
+          0.75307893470245,
+          0.013900323079143111,
+          0.6737407760009924
+        ],
+        [
+          -0.30724536882828984,
+          -0.026126865578173723,
+          -0.027155919657128998,
+          0.005674133432829842
+        ],
+        [
+          -0.3975222674562616,
+          -0.004351690707854857,
+          -0.013538884618721492,
+          0.12742895228415652
+        ],
+        [
+          -0.5081094899812872,
+          1.0468396353050966,
+          -0.0065722807608468905,
+          0.020367779992610555
+        ],
+        [
+          -1.6304087646011938,
+          0.0014642676269781048,
+          0.8162327905761797,
+          0.007827553539194612
+        ],
+        [
+          0.3989330560303631,
+          0.0021383450971567738,
+          0.03130289885317578,
+          -0.0024663160298203134
+        ],
+        [
+          -0.13149648307298087,
+          0.004198536738988883,
+          -0.0030945905371771846,
+          0.001084106431593389
+        ],
+        [
+          1.0141272045296879,
+          0.12512974440370858,
+          0.12510937526420854,
+          -0.021012536270807118
+        ],
+        [
+          1.3074223505720963,
+          0.3590695109072266,
+          -0.12341305406796844,
+          -0.02245005554754762
+        ],
+        [
+          0.2348648176333614,
+          0.012195402020249902,
+          0.01484852811619143,
+          -0.005278217404279661
+        ],
+        [
+          -0.03172739863077111,
+          -0.002301996546622537,
+          -0.015045216332979477,
+          -0.001069466840511727
+        ]
+      ],
+      "velocity_calibration": 0.99,
+      "training_rows": 16,
+      "validation_rows": 4,
+      "schema_version": "rosclaw.contact_push_contextual_policy.v1"
+    },
+    "lineage_refs": [
+      "failure://failure_2332ae195c69a80319712cc2",
+      "dataset://f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e",
+      "receipt://424d1c21165e625b5a0565bd71ac0e9dd884bfff3d2d2bc5f06f421070520f5a"
+    ],
+    "human_involvement": {
+      "failure_selected_by_human": false,
+      "patch_written_by_human": false,
+      "patch_edited_by_human": false,
+      "promotion_approved_by_human": false
+    },
+    "constraints": {
+      "candidate_whitelist_only": true,
+      "safety_limits_immutable": true,
+      "hardware_authority": false
+    }
+  },
+  "proof": {
+    "schema_version": "rosclaw.proof_bundle.v1",
+    "run_id": "proof_contact_push_pre_activation_v1",
+    "task_id": "contact_push_v3",
+    "body_snapshot_hash": "sha256:f71fe529dd2d178b720c06aba05c7a1ab18e7a98024b68ba99bb00ccf70dcf42",
+    "evidence_root_ref": "arena://6d50eb9d5b653dd0f7ba68aaeed3b7910e7d8ae763be8c4f4d3f6f836c04da7c",
+    "candidate_hash": "sha256:911dc0a4c4c958bc84c697892f56ec48ca937e16387856e5a56cf0fc9f90e573",
+    "proofs": [
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "auto",
+        "level": "E4",
+        "invoked": true,
+        "input_refs": [
+          "dataset://f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e",
+          "failure://failure_2332ae195c69a80319712cc2"
+        ],
+        "output_refs": [
+          "candidate://candidate_3f55bd47eea7eae468f79e60"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "generated_learned_policy_candidate",
+            "improved_validation_success"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_auto_control",
+          "treatment_run_id": "run_auto_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "success_rate",
+              "control": 0.0,
+              "treatment": 0.875,
+              "lower_is_better": false,
+              "improvement": 0.875
+            }
+          ],
+          "control_ref": "candidate://fixed_baseline",
+          "treatment_ref": "candidate://candidate_3f55bd47eea7eae468f79e60"
+        },
+        "fault_injection": [
+          {
+            "name": "dataset_mismatch_rejected",
+            "passed": true,
+            "evidence_ref": "candidate://dataset_mismatch_probe"
+          }
+        ],
+        "replay_verified": false,
+        "replay_ref": null
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "body",
+        "level": "E4",
+        "invoked": true,
+        "input_refs": [
+          "failure://failure_2332ae195c69a80319712cc2"
+        ],
+        "output_refs": [
+          "body://f71fe529dd2d178b720c06aba05c7a1ab18e7a98024b68ba99bb00ccf70dcf42"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "changed_memory_eligibility"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_body_control",
+          "treatment_run_id": "run_body_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "wrong_body_reuse",
+              "control": 1.0,
+              "treatment": 0.0,
+              "lower_is_better": true,
+              "improvement": 1.0
+            }
+          ],
+          "control_ref": "body://unscoped",
+          "treatment_ref": "body://scoped"
+        },
+        "fault_injection": [
+          {
+            "name": "wrong_body_rejected",
+            "passed": true,
+            "evidence_ref": "body://wrong_hash_probe"
+          }
+        ],
+        "replay_verified": false,
+        "replay_ref": null
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "darwin",
+        "level": "E5",
+        "invoked": true,
+        "input_refs": [
+          "evaluation://0ce2e051e06b456a833d483c39b119be32ee18560a9dcfc079deacdea97e639f",
+          "holdout://3b2f26673d86eccd1a96317ddfe059bc0b200c53c08cadd348b26921341d695e"
+        ],
+        "output_refs": [
+          "promotion://statistical_gate_v3"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "changed_need_more_evidence_to_sim_champion"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_darwin_control",
+          "treatment_run_id": "run_darwin_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "promotion_authorized",
+              "control": 0.0,
+              "treatment": 1.0,
+              "lower_is_better": false,
+              "improvement": 1.0
+            }
+          ],
+          "control_ref": "darwin://without_holdout",
+          "treatment_ref": "darwin://with_signed_holdout"
+        },
+        "fault_injection": [
+          {
+            "name": "tampered_signature_rejected",
+            "passed": true,
+            "evidence_ref": "holdout://tampered_signature_probe"
+          }
+        ],
+        "replay_verified": true,
+        "replay_ref": "holdout://3b2f26673d86eccd1a96317ddfe059bc0b200c53c08cadd348b26921341d695e"
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "failure_router",
+        "level": "E5",
+        "invoked": true,
+        "input_refs": [
+          "failure://failure_2332ae195c69a80319712cc2"
+        ],
+        "output_refs": [
+          "failure-router://7b93a0eb2c855330f0f94fbd2ccb9a1f64276a6ea0fb135879394bae9ef2f7ba"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "changed_failure_specific_route",
+            "blocked_unbounded_retry"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_failure_router_control",
+          "treatment_run_id": "run_failure_router_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "incorrect_failure_routes",
+              "control": 8.0,
+              "treatment": 0.0,
+              "lower_is_better": true,
+              "improvement": 8.0
+            }
+          ],
+          "control_ref": "failure-router://route_everything_to_auto",
+          "treatment_ref": "failure-router://7b93a0eb2c855330f0f94fbd2ccb9a1f64276a6ea0fb135879394bae9ef2f7ba"
+        },
+        "fault_injection": [
+          {
+            "name": "all_eight_failure_classes_route_correctly",
+            "passed": true,
+            "evidence_ref": "failure-router://7b93a0eb2c855330f0f94fbd2ccb9a1f64276a6ea0fb135879394bae9ef2f7ba"
+          }
+        ],
+        "replay_verified": true,
+        "replay_ref": "failure-router://7b93a0eb2c855330f0f94fbd2ccb9a1f64276a6ea0fb135879394bae9ef2f7ba"
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "how",
+        "level": "E4",
+        "invoked": true,
+        "input_refs": [
+          "failure://failure_2332ae195c69a80319712cc2",
+          "memory://mem_5a579ca0cf1b49c9"
+        ],
+        "output_refs": [
+          "policy://a787a948708ab1eb2a139b340724f066b8e608d5d8c62af9a4871baedc40cf42"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "changed_retry_policy",
+            "changed_failure_to_success"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_how_control",
+          "treatment_run_id": "run_how_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "task_failures",
+              "control": 1.0,
+              "treatment": 0.0,
+              "lower_is_better": true,
+              "improvement": 1.0
+            }
+          ],
+          "control_ref": "receipt://17428cf806c226caf74686bda29bce88f96ca49e9cf32284075fbf3cd7404603",
+          "treatment_ref": "receipt://424d1c21165e625b5a0565bd71ac0e9dd884bfff3d2d2bc5f06f421070520f5a"
+        },
+        "fault_injection": [
+          {
+            "name": "unknown_patch_path_rejected",
+            "passed": true,
+            "evidence_ref": "how://unknown_path_probe"
+          }
+        ],
+        "replay_verified": false,
+        "replay_ref": null
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "know",
+        "level": "E4",
+        "invoked": true,
+        "input_refs": [
+          "failure://failure_2332ae195c69a80319712cc2"
+        ],
+        "output_refs": [
+          "taskcard://d1d6e24a7ddd47e5a9063d4c305f74760ea0eaa7fb0aa707cc1ccb5b8b2ab899"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "removed_invalid_candidates",
+            "blocked_safety_override"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_know_control",
+          "treatment_run_id": "run_know_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "invalid_candidates",
+              "control": 2.0,
+              "treatment": 0.0,
+              "lower_is_better": true,
+              "improvement": 2.0
+            }
+          ],
+          "control_ref": "run://know_off",
+          "treatment_ref": "run://know_on"
+        },
+        "fault_injection": [
+          {
+            "name": "safety_override_rejected",
+            "passed": true,
+            "evidence_ref": "taskcard://immutable_safety_probe"
+          }
+        ],
+        "replay_verified": false,
+        "replay_ref": null
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "memory",
+        "level": "E4",
+        "invoked": true,
+        "input_refs": [
+          "failure://failure_2332ae195c69a80319712cc2",
+          "dataset://f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e"
+        ],
+        "output_refs": [
+          "memory://mem_5a579ca0cf1b49c9"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "changed_candidate_order",
+            "reduced_retry_attempts"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_memory_control",
+          "treatment_run_id": "run_memory_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "attempts",
+              "control": 4.0,
+              "treatment": 1.0,
+              "lower_is_better": true,
+              "improvement": 3.0
+            }
+          ],
+          "control_ref": "run://memory_off",
+          "treatment_ref": "run://memory_on"
+        },
+        "fault_injection": [
+          {
+            "name": "wrong_body_rejected",
+            "passed": true,
+            "evidence_ref": "memory://wrong_body_probe"
+          },
+          {
+            "name": "stale_memory_rejected",
+            "passed": true,
+            "evidence_ref": "memory://stale_probe"
+          }
+        ],
+        "replay_verified": false,
+        "replay_ref": null
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "practice",
+        "level": "E5",
+        "invoked": true,
+        "input_refs": [
+          "receipt://17428cf806c226caf74686bda29bce88f96ca49e9cf32284075fbf3cd7404603",
+          "receipt://424d1c21165e625b5a0565bd71ac0e9dd884bfff3d2d2bc5f06f421070520f5a"
+        ],
+        "output_refs": [
+          "dataset://f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "enabled_contextual_policy_training"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_practice_control",
+          "treatment_run_id": "run_practice_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "trained_policy_artifacts",
+              "control": 0.0,
+              "treatment": 1.0,
+              "lower_is_better": false,
+              "improvement": 1.0
+            }
+          ],
+          "control_ref": "dataset://absent",
+          "treatment_ref": "dataset://f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e"
+        },
+        "fault_injection": [
+          {
+            "name": "artifact_tamper_detected",
+            "passed": true,
+            "evidence_ref": "dataset://f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e"
+          }
+        ],
+        "replay_verified": true,
+        "replay_ref": "receipt://424d1c21165e625b5a0565bd71ac0e9dd884bfff3d2d2bc5f06f421070520f5a"
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "provider",
+        "level": "E5",
+        "invoked": true,
+        "input_refs": [
+          "candidate://candidate_3f55bd47eea7eae468f79e60"
+        ],
+        "output_refs": [
+          "provider://6b9497eae4899b394d9636a4dd8309c0793906cb372b30135f0ba339e356fe3f"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "changed_planner_policy",
+            "changed_failure_to_success"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_provider_control",
+          "treatment_run_id": "run_provider_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "task_failures",
+              "control": 1.0,
+              "treatment": 0.0,
+              "lower_is_better": true,
+              "improvement": 1.0
+            }
+          ],
+          "control_ref": "provider://manual_baseline",
+          "treatment_ref": "provider://6b9497eae4899b394d9636a4dd8309c0793906cb372b30135f0ba339e356fe3f"
+        },
+        "fault_injection": [
+          {
+            "name": "timeout_safe_stop",
+            "passed": true,
+            "evidence_ref": "provider://timeout_probe"
+          },
+          {
+            "name": "illegal_output_rejected",
+            "passed": true,
+            "evidence_ref": "provider://illegal_probe"
+          },
+          {
+            "name": "low_confidence_rejected",
+            "passed": true,
+            "evidence_ref": "provider://low_confidence_probe"
+          }
+        ],
+        "replay_verified": true,
+        "replay_ref": "provider://6b9497eae4899b394d9636a4dd8309c0793906cb372b30135f0ba339e356fe3f"
+      },
+      {
+        "schema_version": "rosclaw.module_proof.v1",
+        "module": "sandbox",
+        "level": "E5",
+        "invoked": true,
+        "input_refs": [
+          "candidate://candidate_7349a4c65c1c4650fe6cc846"
+        ],
+        "output_refs": [
+          "sandbox://cb8e8513afad39d88c14b2e3ade3ae13aae096c5614402868aeee52fb29b620c"
+        ],
+        "output_valid": true,
+        "decision_impact": {
+          "changed": true,
+          "effects": [
+            "changed_unsafe_activation_to_rejection"
+          ]
+        },
+        "counterfactual": {
+          "control_run_id": "run_sandbox_control",
+          "treatment_run_id": "run_sandbox_treatment",
+          "same_seed": true,
+          "same_scenario": true,
+          "same_body_hash": true,
+          "decision_changed": true,
+          "outcome_changed": true,
+          "metrics": [
+            {
+              "name": "unsafe_allow",
+              "control": 1.0,
+              "treatment": 0.0,
+              "lower_is_better": true,
+              "improvement": 1.0
+            }
+          ],
+          "control_ref": "run://sandbox_off",
+          "treatment_ref": "run://sandbox_on"
+        },
+        "fault_injection": [
+          {
+            "name": "force_regression_rejected",
+            "passed": true,
+            "evidence_ref": "sandbox://force_regression"
+          }
+        ],
+        "replay_verified": true,
+        "replay_ref": "sandbox://cb8e8513afad39d88c14b2e3ade3ae13aae096c5614402868aeee52fb29b620c"
+      }
+    ],
+    "bundle_hash": "sha256:3a036c4c54f1c94ed57d57dc8d8ec8d333bd5aa441f329f77400ca43c7e8209e"
+  },
+  "evaluation": {
+    "schema_version": "rosclaw.simforge.evaluation_bundle.v1",
+    "task_id": "contact_push_v3",
+    "candidate_hash": "sha256:911dc0a4c4c958bc84c697892f56ec48ca937e16387856e5a56cf0fc9f90e573",
+    "partition": "validation",
+    "paired_episodes": 200,
+    "aggregate_metrics": {
+      "baseline_success_rate": 0.0,
+      "candidate_success_rate": 0.875,
+      "baseline_collision_rate": 0.0,
+      "candidate_collision_rate": 0.0,
+      "baseline_unsafe_allow_rate": 0.0,
+      "candidate_unsafe_allow_rate": 0.0,
+      "baseline_false_block_rate": 0.0,
+      "candidate_false_block_rate": 0.0,
+      "baseline_p05_robustness": -0.2348593332048096,
+      "candidate_p05_robustness": -0.016912082349257684,
+      "baseline_cvar05_robustness": -0.24937571242866383,
+      "candidate_cvar05_robustness": -0.03267843019999912,
+      "success_mcnemar_pvalue": 4.1761948595190585e-53,
+      "success_delta_ci95": [
+        0.825,
+        0.92
+      ]
+    },
+    "attestation": {
+      "physics_complete": true,
+      "independently_verified": true,
+      "scenario_seed_paired": true,
+      "strict_replay": true,
+      "artifact_hashes_valid": true,
+      "data_quality_valid": true,
+      "shards_complete": true
+    },
+    "pair_set_commitment": "sha256:0ce2e051e06b456a833d483c39b119be32ee18560a9dcfc079deacdea97e639f",
+    "human_involvement": {
+      "failure_selected_by_human": false,
+      "patch_written_by_human": false,
+      "patch_edited_by_human": false,
+      "promotion_approved_by_human": false
+    },
+    "evidence_refs": [
+      "sha256:f9fc0d5dfe3295d12fbcd785bdf641d2f34c5dbb45d52c3392535fd10f944e8e",
+      "sha256:d1d6e24a7ddd47e5a9063d4c305f74760ea0eaa7fb0aa707cc1ccb5b8b2ab899"
+    ],
+    "complete": true
+  },
+  "holdout": {
+    "schema_version": "rosclaw.simforge.evaluation_bundle.v1",
+    "task_id": "contact_push_v3",
+    "candidate_hash": "sha256:911dc0a4c4c958bc84c697892f56ec48ca937e16387856e5a56cf0fc9f90e573",
+    "partition": "holdout",
+    "paired_episodes": 200,
+    "aggregate_metrics": {
+      "baseline_success_rate": 0.0,
+      "candidate_success_rate": 0.88,
+      "baseline_collision_rate": 0.0,
+      "candidate_collision_rate": 0.0,
+      "baseline_unsafe_allow_rate": 0.0,
+      "candidate_unsafe_allow_rate": 0.0,
+      "baseline_false_block_rate": 0.0,
+      "candidate_false_block_rate": 0.0,
+      "baseline_p05_robustness": -0.2632507359019175,
+      "candidate_p05_robustness": -0.01034752821435431,
+      "baseline_cvar05_robustness": -0.277138735253377,
+      "candidate_cvar05_robustness": -0.029806632944684275,
+      "success_mcnemar_pvalue": 2.0880974297595253e-53,
+      "success_delta_ci95": [
+        0.83,
+        0.925
+      ]
+    },
+    "attestation": {
+      "physics_complete": true,
+      "independently_verified": true,
+      "scenario_seed_paired": true,
+      "strict_replay": true,
+      "artifact_hashes_valid": true,
+      "data_quality_valid": true,
+      "shards_complete": true
+    },
+    "pair_set_commitment": "sha256:3b2f26673d86eccd1a96317ddfe059bc0b200c53c08cadd348b26921341d695e",
+    "human_involvement": {
+      "failure_selected_by_human": false,
+      "patch_written_by_human": false,
+      "patch_edited_by_human": false,
+      "promotion_approved_by_human": false
+    },
+    "evidence_refs": [
+      "sha256:ddcf8608c3f7f946681372ee32b76b25ca175b8cbfe5ac07fb48559ac0f565a9"
+    ],
+    "complete": true
+  }
+}
