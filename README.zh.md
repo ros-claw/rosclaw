@@ -601,6 +601,11 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 请检查 `skipped` 并保留原库，其他表和逐次发生的时间仍需查阅原始记录。
 `sqlite://`、旧测试开关和 `--backend sqlite` 均不能重新启用旧后端。
 
+如需[迁移 1.3 领域数据](INSTALL.md#migrate-a-frozen-rosclaw-13-database)，请冻结源库后使用
+`db legacy-export`，单独保存清单摘要，再以 `db legacy-verify` 离线复核。
+用 `db legacy-restore` 恢复到已初始化的空 SeekDB。迁移保留历史引用，原始录制文件需另行复制。
+旧记录没有可核实证据时，系统不会据此增加有效贡献计数。
+
 动作恢复账本、有界待投递队列和 Practice 录制目录仍使用本地 SQLite 事务，
 以便断库时继续工作。`rosclaw practice list` 只读查看本地录制，
 `rosclaw practice query episodes` 查询已经写入 SeekDB 的记录。

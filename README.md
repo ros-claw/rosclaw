@@ -802,6 +802,11 @@ earlier import. The report counts previously forgotten sources under
 and individual event times. SQLite URLs, fixture flags and
 `--backend sqlite` cannot reactivate the retired backend.
 
+For a [full 1.3 domain migration](INSTALL.md#migrate-a-frozen-rosclaw-13-database),
+use `db legacy-export`, `db legacy-verify` and `db legacy-restore` with a frozen
+source and an empty provisioned SeekDB. Keep the export digest separately.
+The bundle preserves historical references. Transfer raw recordings separately.
+
 Local SQLite transactions remain for action recovery, bounded delivery
 queues and Practice recording catalogs. These must work during a server
 outage. Use `rosclaw practice list` to inspect existing local recordings and

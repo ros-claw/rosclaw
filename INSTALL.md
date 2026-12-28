@@ -586,6 +586,8 @@ The offline importer also needs SELECT and UPDATE on
 `physical_restore_guard` to serialize imports and restores. These grants
 do not apply to callers that only read the two physical fact views.
 
+Version 5 domain backups carry knowledge usage proof digests. An older record
+without a matching proof remains historical even when it says `useful`.
 Version 3 domain backups include the source digests. Version 2 backups
 remain readable but cannot reconstruct links deleted before the upgrade.
 Restoring a backup predating a deletion also predates its exclusion.
@@ -595,42 +597,58 @@ matching pre-upgrade backup offline and reconcile intervening changes.
 
 ### Migrate a frozen ROSClaw 1.3 database
 
-Keep the original workspace and engine offline and make a separate recovery
-copy. Use a checkout of the target version for the
-[logical migration script](scripts/seekdb/migrate_1_3_to_1_4.sh). Provision
-a fresh database with `rosclaw db provision` as its schema owner. Switch
-to a restore identity with SELECT on the domain tables, the two fact tables
-and `schema_migrations`, INSERT on the domain tables and SELECT and UPDATE on
-`physical_restore_guard`. Disconnect other writers. Supply the destination
-DSN in `ROSCLAW_MIGRATION_TO` through your secret manager.
-
-For an old SQLite copy, keep all its journals together and use the read-only
-archive reader. The output directory must be new or empty, private and owned
-by the migration user.
+Keep the original workspace and its journals offline. Make a recovery copy.
+Use the installed 1.5 CLI with a private parent directory on a local disk.
+Each export needs a new bundle path. Choose **one** source.
 
 ```bash
-export ROSCLAW_MIGRATION_FROM=sqlite:/offline/knowledge.sqlite
-bash scripts/seekdb/migrate_1_3_to_1_4.sh --workdir ./import-01
-python -m json.tool ./import-01/parity_verdict.json
+mkdir -m 700 ./upgrade
+rosclaw db legacy-export --source-sqlite /offline/knowledge.sqlite --bundle ./upgrade/domain
 ```
 
-For a ROSClaw 1.3 SQL source, set `ROSCLAW_MIGRATION_FROM` to the read-only
-DSN instead. Add `--legacy-sql` for the 37 original tables and verified
-001, 037 and 039 history. Use a base database with access to every table.
-Run an engine version compatible with the source files. Never move a live
-engine directory into another engine version.
+For a ROSClaw 1.3 SQL copy, start a compatible SeekDB engine in isolation.
+Set `ROSCLAW_LEGACY_SEEKDB_URL` through your secret manager to a read-only
+account on the copy. It needs access to all 37 domain tables and the migration
+ledger. The exporter verifies migrations 001, 037 and 039, including checksums,
+and requires the original 16 columns in `regime_history`. It rejects mixed
+schemas. Never run provisioning on the source.
 
-Check the generated verdict, the independently logged manifest digest and
-the source counts before switching applications. Inspect `excluded` in the
-manifest for archive-only tables. Old approvals, chat sessions, daemon
-keys and queued actions stay outside the restored domain. Keep a separate
-copy of referenced external artifacts. The v2 migration dump requires a
-fresh export from the source. It checks complete rows, including benchmark
-scores, and refuses to overwrite different data on retry. Sealed 1.5 facts
-require the backup path below. Legacy collection migrations use an offline
-copy and a fresh collection database. They rebuild vectors from metadata
-and lack transactional rollback. Discard incomplete **test targets** and
-retry in a fresh namespace.
+```bash
+rosclaw db legacy-export --source-seekdb-1-3 --bundle ./upgrade/domain
+```
+
+Record the returned `manifest_sha256`, per-table `rows` and `excluded` in a
+separate trusted log. Supply the saved digest as `$digest` below. Verification
+runs offline. Check all source counts and keep separate copies of the actual
+recordings and artifacts. The export preserves their references only.
+Old approvals, chat sessions, daemon keys and queued actions stay outside
+the restored domain. Absent policy IDs, scope and usage proofs remain unknown.
+
+```bash
+rosclaw db legacy-verify --bundle ./upgrade/domain --manifest-sha256 "$digest"
+```
+
+Set `ROSCLAW_SEEKDB_URL` to a fresh target database. Provision it with
+`rosclaw db provision` as its schema owner. Disconnect other writers. Switch
+the target URL to a restore identity with SELECT on the domain tables, the two
+fact tables and `schema_migrations`, INSERT on the domain tables and SELECT
+and UPDATE on `physical_restore_guard`.
+
+```bash
+rosclaw db legacy-restore --bundle ./upgrade/domain --manifest-sha256 "$digest"
+```
+
+Restore compares each table and checksum inside the transaction. If the
+commit reply is lost, retry the identical bundle and digest. An exact match
+succeeds without new rows. A different destination is rejected. Reconcile
+deletions and actual asset availability before enabling search. Retain
+the frozen source for rollback. For sealed 1.5 facts use physical backup below.
+
+The [checkout migration script](scripts/seekdb/migrate_1_3_to_1_4.sh)
+also supports offline collection migrations with a fresh collection database.
+It uses `ROSCLAW_MIGRATION_FROM` and `ROSCLAW_MIGRATION_TO`. Collection
+migrations rebuild vectors from metadata and lack transactional rollback.
+Discard incomplete test targets and retry in a fresh namespace.
 
 ### Back up and recover physical facts
 

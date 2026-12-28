@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import re
+import sqlite3
+import sys
 import time
 from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager, nullcontext
@@ -241,6 +244,8 @@ class StoreMigrator:
             names = set(store.list_tables())
             if names.intersection(FACT_TABLES):
                 raise ValueError("sealed facts require a physical backup")
+            if names.isdisjoint(DOMAIN_COLUMNS):
+                raise ValueError("no recognized legacy domain tables")
             return (
                 "legacy",
                 sorted(names & DOMAIN_COLUMNS.keys()),
@@ -345,7 +350,9 @@ class StoreMigrator:
 
     def restore(self, dump_dir: str | Path, *, manifest_sha256: str) -> dict[str, int]:
         root = Path(dump_dir).expanduser().absolute()
-        manifest = _verify(root, manifest_sha256)
+        return self._restore_verified(root, _verify(root, manifest_sha256))
+
+    def _restore_verified(self, root: Path, manifest: dict) -> dict[str, int]:
         store = self._store
         if self._native != (manifest["kind"] == "collections"):
             raise ValueError("migration source and destination use different storage formats")
@@ -391,3 +398,75 @@ class StoreMigrator:
                             self._store.insert(table, row)
         if not self._parity(manifest, conn)["ok"]:
             raise ValueError("destination contains different domain data")
+
+
+def add_legacy_parsers(subparsers: Any) -> None:
+    for command, help_text in (
+        ("legacy-export", "Export a read-only 1.3 domain snapshot without recording assets"),
+        ("legacy-verify", "Verify a legacy domain snapshot offline"),
+        ("legacy-restore", "Restore legacy domain rows into a provisioned empty SeekDB"),
+    ):
+        parser = subparsers.add_parser(command, help=help_text)
+        parser.set_defaults(func=_legacy_command)
+        parser.add_argument("--bundle", type=Path, required=True)
+        if command == "legacy-export":
+            source = parser.add_mutually_exclusive_group(required=True)
+            source.add_argument("--source-sqlite", type=Path, help="Frozen legacy memory database")
+            source.add_argument(
+                "--source-seekdb-1-3", action="store_true", help="Read ROSCLAW_LEGACY_SEEKDB_URL"
+            )
+        else:
+            parser.add_argument("--manifest-sha256", required=True, help="Separately saved export digest")
+
+
+def _legacy_sql(name: str) -> SeekDBSQLStore:
+    if not os.getenv(name):
+        raise ValueError(f"Set {name} to a provisioned SeekDB database")
+    return SeekDBSQLStore(os.environ[name])
+
+
+def _legacy_command(args: argparse.Namespace) -> int:
+    from pymysql.err import MySQLError
+
+    from rosclaw.storage.factory import storage_error
+
+    root = args.bundle.expanduser().absolute()
+    try:
+        if args.db_command == "legacy-export":
+            source: LegacyArchive | SeekDBSQLStore
+            if args.source_sqlite:
+                db = args.source_sqlite.expanduser().absolute()
+                if db.resolve(strict=True) != db or not db.is_file():
+                    raise ValueError("expected a frozen regular SQLite file without symlinks")
+                source = LegacyArchive(str(db))
+            else:
+                source = _legacy_sql("ROSCLAW_LEGACY_SEEKDB_URL")
+            try:
+                source.connect()
+                manifest = StoreMigrator(source).dump(root, legacy_sql=args.source_seekdb_1_3)
+            finally:
+                source.disconnect()
+        else:
+            manifest = _verify(root, args.manifest_sha256)
+            if manifest["kind"] not in {"legacy", "sql-1.3"} or not manifest["tables"]:
+                raise ValueError("expected a legacy domain snapshot")
+            if args.db_command == "legacy-restore":
+                target = _legacy_sql("ROSCLAW_SEEKDB_URL")
+                try:
+                    target.connect()
+                    StoreMigrator(target)._restore_verified(root, manifest)
+                finally:
+                    target.disconnect()
+        print(json.dumps({
+            "format": manifest["format"],
+            "kind": manifest["kind"],
+            "rows": {name: spec["rows"] for name, spec in manifest["tables"].items()},
+            "excluded": manifest["excluded"],
+            "manifest_sha256": manifest_digest(manifest),
+            "assets_included": False,
+        }, sort_keys=True))
+        return 0
+    except (sqlite3.Error, MySQLError, OSError, RuntimeError, TypeError, OverflowError, ValueError) as exc:
+        detail = str(exc) if type(exc) is ValueError else storage_error(exc)
+        print(f"{args.db_command} failed: {detail}", file=sys.stderr)
+        return 1

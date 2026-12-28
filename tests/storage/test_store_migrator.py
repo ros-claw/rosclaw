@@ -469,3 +469,79 @@ def test_legacy_usage_restore_cannot_infer_or_hide_a_contribution(pair, tmp_path
     assert not target.parity(manifest, dst)["ok"]
     with pytest.raises(ValueError, match="different"):
         target.restore(dump, manifest_sha256=manifest_digest(manifest))
+
+
+def test_cli_legacy_bundle_reports_exclusions_and_requires_external_digest(
+    tmp_path, monkeypatch, capsys
+):
+    import sqlite3
+    from contextlib import closing
+
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
+
+    source = tmp_path / "old.db"
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("CREATE TABLE benchmarks (id TEXT PRIMARY KEY, metadata TEXT, score REAL)")
+        db.execute("INSERT INTO benchmarks VALUES ('b', '[1,  2]', 0.2)")
+        db.execute("CREATE TABLE agent_events (id TEXT PRIMARY KEY)")
+    monkeypatch.delenv("ROSCLAW_SEEKDB_URL", raising=False)
+    monkeypatch.delenv("ROSCLAW_LEGACY_SEEKDB_URL", raising=False)
+    monkeypatch.setattr(SeekDBSQLStore, "connect", lambda *_: pytest.fail("opened SQL"))
+    source_bytes = source.read_bytes()
+    bundle = tmp_path / "bundle"
+    dest = ["--bundle", str(bundle)]
+    export = ["db", "legacy-export", *dest, "--source-sqlite", str(source)]
+    assert _dispatch(export) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["kind"] == "legacy"
+    assert report["rows"] == {"benchmarks": 1}
+    assert report["excluded"] == ["agent_events"]
+    assert report["assets_included"] is False
+    assert report["manifest_sha256"] == manifest_digest(json.loads((bundle / MANIFEST).read_bytes()))
+    assert _dispatch(export) == 1
+    capsys.readouterr()
+    digest = ["--manifest-sha256", report["manifest_sha256"]]
+    check = ["db", "legacy-verify", *dest]
+    restore = ["db", "legacy-restore", *dest]
+    for cmd in (check, restore):
+        with pytest.raises(SystemExit) as error:
+            _dispatch(cmd)
+        assert error.value.code == 2
+        assert "--manifest-sha256" in capsys.readouterr().err
+    assert _dispatch([*check, *digest]) == 0
+    assert json.loads(capsys.readouterr().out) == report
+    assert _dispatch([*check, "--manifest-sha256", "0" * 64]) == 1
+    assert "digest mismatch" in capsys.readouterr().err
+    assert _dispatch([*restore, *digest]) == 1
+    assert "ROSCLAW_SEEKDB_URL" in capsys.readouterr().err
+    monkeypatch.setenv("ROSCLAW_SEEKDB_URL", "seekdb://u:secret@localhost/current")
+    assert _dispatch(["db", "legacy-export", *dest, "--source-seekdb-1-3"]) == 1
+    assert "ROSCLAW_LEGACY_SEEKDB_URL" in capsys.readouterr().err
+    (bundle / "benchmarks.jsonl").write_bytes(b"dirty\n")
+    for cmd in (check, restore):
+        assert _dispatch([*cmd, *digest]) == 1
+        assert "secret" not in capsys.readouterr().err
+    assert source.read_bytes() == source_bytes
+
+
+def test_legacy_cli_rejects_wrong_bundle_and_unrecognized_sqlite(pair, tmp_path, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    from rosclaw.entrypoint import _dispatch
+
+    bundle = tmp_path / "domain"
+    digest = manifest_digest(StoreMigrator(pair[0]).dump(bundle))
+    for op in ("legacy-verify", "legacy-restore"):
+        assert _dispatch(["db", op, "--bundle", str(bundle), "--manifest-sha256", digest]) == 1
+        assert "legacy domain" in capsys.readouterr().err
+    old = tmp_path / "other.sqlite"
+    with closing(sqlite3.connect(old)) as db, db:
+        db.execute("CREATE TABLE unrelated (id TEXT PRIMARY KEY)")
+    export = ["db", "legacy-export", "--source-sqlite", str(old), "--bundle", str(tmp_path / "out")]
+    assert _dispatch(export) == 1
+    assert not (tmp_path / "out").exists()
+    old.unlink()
+    assert _dispatch(export) == 1
+    assert not old.exists()

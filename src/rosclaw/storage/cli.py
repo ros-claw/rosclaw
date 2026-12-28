@@ -1543,6 +1543,7 @@ def add_db_subparser(subparsers: Any) -> Any:
     """Add ``rosclaw db`` subcommands."""
     db_parser = subparsers.add_parser("db", help="Storage backend diagnostics")
     db_subparsers = db_parser.add_subparsers(dest="db_command")
+    from rosclaw.storage.migrate import add_legacy_parsers
     from rosclaw.storage.physical_backup import add_physical_backup_parsers
     from rosclaw.storage.practice_recording_facts import add_practice_recordings_parser
     from rosclaw.storage.receipt_facts import add_receipt_facts_parser
@@ -1550,6 +1551,7 @@ def add_db_subparser(subparsers: Any) -> Any:
     add_receipt_facts_parser(db_subparsers)
     add_practice_recordings_parser(db_subparsers)
     add_physical_backup_parsers(db_subparsers)
+    add_legacy_parsers(db_subparsers)
 
     queue = db_subparsers.add_parser("fact-outbox", help="Inspect or requeue quarantined facts")
     queue.add_argument("--outbox", required=True, type=Path, help="Existing private fact queue")
