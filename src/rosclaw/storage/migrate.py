@@ -7,7 +7,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -16,6 +16,7 @@ from rosclaw.memory.seekdb_client import (
     DOMAIN_COLUMNS,
     FACT_TABLES,
     V4_DOMAIN_ADDITIONS,
+    V5_DOMAIN_ADDITIONS,
     InMemoryStructuredStore,
     SeekDBSQLStore,
 )
@@ -33,7 +34,8 @@ from rosclaw.storage.snapshot_files import (
 MANIFEST = "manifest.json"
 _V2 = "rosclaw.store.dump.v2"
 _V3 = "rosclaw.store.dump.v3"
-_FORMAT = "rosclaw.store.dump.v4"
+_V4 = "rosclaw.store.dump.v4"
+_FORMAT = "rosclaw.store.dump.v5"
 _ROW_LIMIT = 16 * 1024 * 1024
 _HASH = re.compile("[0-9a-f]{64}")
 _PREVIOUS_DOMAIN = DOMAIN_COLUMNS.keys() - {"forgotten_experience_sources"}
@@ -57,6 +59,8 @@ def _columns(table: str, native: bool, version: str = _FORMAT) -> list[str]:
     columns = set(DOMAIN_COLUMNS[table])
     if version in (_V2, _V3):
         columns -= V4_DOMAIN_ADDITIONS.get(table, set())
+    if version in (_V2, _V3, _V4):
+        columns -= V5_DOMAIN_ADDITIONS.get(table, set())
     return sorted(columns)
 
 
@@ -64,7 +68,7 @@ def _check_manifest(manifest: dict) -> None:
     if (
         not isinstance(manifest, dict)
         or manifest.keys() != {"format", "created_at_ns", "kind", "tables", "excluded"}
-        or manifest["format"] not in (_FORMAT, _V2, _V3)
+        or manifest["format"] not in (_FORMAT, _V2, _V3, _V4)
         or type(manifest["created_at_ns"]) is not int
         or not isinstance(manifest["excluded"], list)
         or not all(isinstance(k, str) for k in manifest["excluded"])
@@ -105,6 +109,9 @@ def _inventory(
     previous = ""
     checksum = hashlib.sha256()
     columns = _columns(table, native, version)
+    # Preserve the exact archive layout. The target may have gained columns
+    # since then, but even one non-null value must defeat legacy parity.
+    added = set(DOMAIN_COLUMNS[table]) - set(columns) if compare_current and not native else set()
     changed = False
     for row in rows:
         key = row.get("id")
@@ -113,8 +120,8 @@ def _inventory(
         previous = key
         # Compare only legacy fields when restoring an older dump, and
         # reject a destination that has acquired any provenance since then.
-        if compare_current and not native and version in (_V2, _V3) and table in V4_DOMAIN_ADDITIONS:
-            if any(row[field] is not None for field in V4_DOMAIN_ADDITIONS[table]):
+        if added:
+            if any(row[field] is not None for field in added):
                 changed = True
             row = {key: row[key] for key in columns}
         if not native and sorted(row) != columns:
@@ -133,7 +140,7 @@ def _inventory(
     }
 
 
-def _read_rows(root: Path, table: str, spec: dict) -> Iterator[dict]:
+def _read_rows(root: Path, table: str, spec: dict) -> Generator[dict, None, None]:
     checksum = hashlib.sha256()
     previous = ""
     with _file_at(root, root / f"{table}.jsonl") as data:
@@ -191,7 +198,7 @@ class StoreMigrator:
         else:
             yield None
 
-    def _rows(self, table: str, connection: Any, *, legacy_sql: bool = False) -> Iterator[dict]:
+    def _rows(self, table: str, connection: Any, *, legacy_sql: bool = False) -> Generator[dict, None, None]:
         store = self._store
         if isinstance(store, SeekDBSQLStore):
             yield from store.snapshot_rows(connection, table, legacy_sql=legacy_sql)

@@ -599,6 +599,7 @@ ROSCLAW_STRUCTURED_SCHEMAS: dict[str, Any] = {
             "task_id": "TEXT",
             "skill_id": "TEXT",
             "verdict": "TEXT",
+            "evidence_sha256": "TEXT",
             "confidence": "REAL",
             "created_at": "REAL",
         },
@@ -777,6 +778,7 @@ V4_DOMAIN_ADDITIONS = {
     "selective_intervention_ledger": {"evidence_domain", "source_ref", "decision_hash", "conflict"},
     "regime_history": {"policy_id"},
 }
+V5_DOMAIN_ADDITIONS = {"knowledge_usage_events": {"evidence_sha256"}}
 _FACT_PAYLOAD = {"daemon_receipt_facts": "receipt", "practice_recording_facts": "asset"}
 FACT_TABLES = tuple(_FACT_PAYLOAD)
 # The three columns added by 037/039 must survive an offline copy. Keep
@@ -1568,6 +1570,7 @@ class SeekDBSQLStore(StructuredStore):
         with connection.cursor() as cursor:
             cursor.execute("SELECT id FROM forgotten_experience_sources LIMIT 0")
             cursor.execute("SELECT policy_id FROM regime_history LIMIT 0")
+            cursor.execute("SELECT evidence_sha256 FROM knowledge_usage_events LIMIT 0")
             cursor.execute(
                 "SELECT evidence_domain, source_ref, decision_hash, conflict "
                 "FROM selective_intervention_ledger LIMIT 0"
@@ -2055,7 +2058,9 @@ class SeekDBSQLStore(StructuredStore):
         from pymysql.cursors import SSDictCursor
 
         columns = set(DOMAIN_COLUMNS[table])
-        missing = V4_DOMAIN_ADDITIONS.get(table, set()) if legacy_sql else set()
+        missing: set[str] = set()
+        if legacy_sql:
+            missing = V4_DOMAIN_ADDITIONS.get(table, set()) | V5_DOMAIN_ADDITIONS.get(table, set())
         with connection.cursor(SSDictCursor) as cursor:
             cursor.execute(f"SELECT * FROM {cls._quoted(table)} ORDER BY BINARY id")
             if {d[0] for d in cursor.description} != columns - missing:

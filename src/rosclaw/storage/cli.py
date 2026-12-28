@@ -450,16 +450,14 @@ def _pyseekdb_compat_checks(
         classify_sdk_version,
     )
 
-    matrix = {
-        "validated": sorted(VALIDATED_SDK_VERSIONS),
-        "candidate": sorted(CANDIDATE_SDK_VERSIONS),
-        "known_incompatible": {
-            "1.4.0": "metadata-filtered search legs broken on embedded engine "
-            "(code=1064 __pk_increment, malformed FULL JOIN, code=1059 "
-            "identifier-too-long; unfiltered calls unaffected); "
-            "upstream: oceanbase/pyseekdb#251; "
-            "fixed in 1.4.0.post1 — upgrade or use pyseekdb==1.3.0",
-        },
+    validated = sorted(VALIDATED_SDK_VERSIONS)
+    candidate = sorted(CANDIDATE_SDK_VERSIONS)
+    incompatible = {
+        "1.4.0": "metadata-filtered search legs broken on embedded engine "
+        "(code=1064 __pk_increment, malformed FULL JOIN, code=1059 "
+        "identifier-too-long; unfiltered calls unaffected); "
+        "upstream: oceanbase/pyseekdb#251; "
+        "fixed in 1.4.0.post1 — upgrade or use pyseekdb==1.3.0",
     }
     try:
         from importlib.metadata import PackageNotFoundError, version
@@ -471,47 +469,45 @@ def _pyseekdb_compat_checks(
     except Exception:  # noqa: BLE001
         installed = None
 
+    classification = classify_sdk_version(installed)
     if installed is None:
         checks.append(("pyseekdb compat", "pyseekdb not installed", False))
         issues.append("pyseekdb is not installed; native SeekDB backend unavailable.")
         status = "missing"
-    elif installed in matrix["validated"]:
+    elif classification == "validated":
         checks.append(("pyseekdb compat", f"{installed} (validated)", True))
         status = "validated"
-    elif installed in matrix["candidate"]:
+    elif classification == "candidate":
         checks.append(
             ("pyseekdb compat", f"{installed} (candidate — engine-1.4 matrix pending)", True)
         )
         status = "candidate"
-    elif installed in matrix["known_incompatible"]:
-        checks.append(
-            ("pyseekdb compat",
-             f"{installed} INCOMPATIBLE: {matrix['known_incompatible'][installed]}",
-             False)
-        )
+    elif classification == "known_bad":
+        guidance = incompatible.get(installed, "unsupported embedded SDK")
+        checks.append(("pyseekdb compat", f"{installed} INCOMPATIBLE: {guidance}", False))
         issues.append(
             f"pyseekdb {installed} is known-incompatible with the embedded engine: "
-            f"{matrix['known_incompatible'][installed]}. Downgrade with "
+            f"{guidance}. Downgrade with "
             "`pip install pyseekdb==1.3.0`."
         )
         status = "incompatible"
     else:
         checks.append(
-            ("pyseekdb compat", f"{installed} (untested — validated is 1.3.0)", True)
+            ("pyseekdb compat", f"{installed} (untested — validated: {', '.join(validated)})", True)
         )
         issues.append(
             f"pyseekdb {installed} is outside the validated matrix (validated: "
-            f"{', '.join(matrix['validated'])}; known-incompatible: "
-            f"{', '.join(matrix['known_incompatible'])}). Proceed with caution."
+            f"{', '.join(validated)}; known-incompatible: "
+            f"{', '.join(incompatible)}). Proceed with caution."
         )
         status = "untested"
     result["seekdb"]["pyseekdb_compat"] = {
         "installed": installed,
         "status": status,
-        "classification": classify_sdk_version(installed),
-        "validated": matrix["validated"],
-        "candidate": matrix["candidate"],
-        "known_incompatible": matrix["known_incompatible"],
+        "classification": classification,
+        "validated": validated,
+        "candidate": candidate,
+        "known_incompatible": incompatible,
     }
 
 
@@ -1365,7 +1361,7 @@ def cmd_data_usage(args: argparse.Namespace) -> int:
         from rosclaw.knowledge.usage_ledger import KnowledgeUsageLedger
 
         report = KnowledgeUsageLedger(client).aggregate(
-            getattr(args, "unit", None) or None
+            getattr(args, "unit", None) or None, strict=True
         )
     except Exception as exc:  # noqa: BLE001
         print(f"[rosclaw data usage] aggregate failed: {storage_error(exc)}", file=sys.stderr)

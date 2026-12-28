@@ -100,3 +100,10 @@ def test_startup_no_warning_for_validated(caplog):
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert warnings == []
     native._warned_pyseekdb_version = True
+
+
+def test_untested_summary_reports_the_same_matrix_as_the_structured_check():
+    checks, _, compat = _run("unexpected")
+    assert compat["validated"]
+    for version in compat["validated"]:
+        assert version in checks[0][1]

@@ -2796,6 +2796,73 @@ def test_knowledge_usage_filters_retain_opaque_identities(store):
     store.connect()
     actual = {key: len(store.query(TABLE, {key: value})) for key, value in base.items()}
     assert actual == dict.fromkeys(base, 1)
+    for i, unit in enumerate(("unit", "Unit"), 3):
+        assert ledger.record(
+            "presented",
+            usage_id=f"usage_{i:032x}",
+            trace_id="a" * 64,
+            task_id="task",
+            reference_pack_id="pack",
+            knowledge_unit_id=unit,
+        )
     assert set(ledger.aggregate("Unit")) == {"Unit"}
     assert set(ledger.aggregate("unit")) == {"unit"}
     assert not ledger.aggregate("UNIT")
+
+
+def test_knowledge_usage_proof_survives_upgrade_and_restore(store, tmp_path):
+    from types import SimpleNamespace
+
+    from rosclaw.knowledge.facade import KnowledgeFacade
+    from rosclaw.knowledge.usage_ledger import TABLE, KnowledgeUsageLedger
+    from rosclaw.knowledge.usage_tracker import KnowledgeUsageTracker
+    from rosclaw.storage.cli import _migration_status
+    from rosclaw.storage.migrate import StoreMigrator, manifest_digest
+    from tests.knowledge.conftest import FakeKnow, make_reference_pack
+
+    pack = make_reference_pack()
+    pack.items[0].knowledge_unit_ids = ["unit", "Unit"]
+    facade = KnowledgeFacade(SimpleNamespace(know=FakeKnow(pack), how=None))
+    ledger = KnowledgeUsageLedger(store)
+    tracker = KnowledgeUsageTracker(
+        None, facade, usage_ledger=ledger, verifier=lambda *a: "b" * 64 if a[-1] == "Unit" else None
+    )
+    tracker.subscribe()
+
+    def settle(task):
+        _, ref = facade.tracked_reference_pack(
+            query="q", context={}, scope="site", attempt=task, role="reader"
+        )
+        assert ref is not None
+        assert tracker.adopt(ref, episode=task, units=["unit", "Unit"])
+        assert tracker.settle(ref, episode=task, receipt=f"r-{task}", success=True)
+
+    try:
+        settle("old")
+        with store._row_write() as conn, conn.cursor() as cursor:
+            cursor.execute("ALTER TABLE knowledge_usage_events DROP COLUMN evidence_sha256")
+        assert _migration_status(store, "mysql")["pending"] is None
+        store.disconnect()
+        store.connect()
+        assert _migration_status(store, "mysql")["pending"] == 0
+        assert not ledger.aggregate("Unit")["Unit"]["verified_success_count"]
+        settle("new")
+    finally:
+        tracker.unsubscribe()
+
+    backup = tmp_path / "dump"
+    migrator = StoreMigrator(store)
+    manifest = migrator.dump(backup)
+    with store._row_write() as conn, conn.cursor() as cursor:
+        cursor.execute("DELETE FROM knowledge_usage_events")
+    for _ in range(2):
+        assert migrator.restore(backup, manifest_sha256=manifest_digest(manifest))[TABLE] == 16
+    store.disconnect()
+    store.connect()
+    totals = ledger.aggregate(strict=True)
+    assert totals["unit"]["unknown_count"] == 2
+    assert totals["unit"]["verified_success_count"] == 0
+    assert totals["Unit"]["outcome_success_count"] == 2
+    assert totals["Unit"]["verified_success_count"] == 1
+    rows = store.query(TABLE, {"knowledge_unit_id": "Unit", "verdict": "useful"})
+    assert {r["task_id"]: r["evidence_sha256"] for r in rows} == {"new": "b" * 64, "old": None}

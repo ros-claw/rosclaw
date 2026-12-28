@@ -346,12 +346,12 @@ def test_collection_migration_reads_bounded_pages_and_verifies_real_ids(tmp_path
         StoreMigrator(src).dump(tmp_path / "mismatch")
 
 
-def test_domain_v4_requires_suppressions_but_v2_remains_readable(pair, tmp_path):
+def test_domain_v5_requires_suppressions_but_v2_remains_readable(pair, tmp_path):
     src, dst = pair
     src.insert("experience_graph", {"id": "first", "robot_id": "old"})
     dump = tmp_path / "backup"
     manifest = StoreMigrator(src).dump(dump)
-    assert manifest["format"] == "rosclaw.store.dump.v4"
+    assert manifest["format"] == "rosclaw.store.dump.v5"
     table = "forgotten_experience_sources"
     del manifest["tables"][table]
     (dump / f"{table}.jsonl").unlink()
@@ -366,6 +366,7 @@ def test_domain_v4_requires_suppressions_but_v2_remains_readable(pair, tmp_path)
     for name in ("evidence_domain", "source_ref", "decision_hash", "conflict"):
         manifest["tables"]["selective_intervention_ledger"]["columns"].remove(name)
     manifest["tables"]["regime_history"]["columns"].remove("policy_id")
+    manifest["tables"]["knowledge_usage_events"]["columns"].remove("evidence_sha256")
     manifest["format"] = "rosclaw.store.dump.v2"
     assert restore()["experience_graph"] == 1
     assert not dst.count(table)
@@ -399,6 +400,7 @@ def test_attribution_free_dump_cannot_gain_or_conceal_a_domain(pair, tmp_path, v
         del manifest["tables"]["forgotten_experience_sources"]
         (dump / "forgotten_experience_sources.jsonl").unlink()
     manifest["tables"]["regime_history"]["columns"].remove("policy_id")
+    manifest["tables"]["knowledge_usage_events"]["columns"].remove("evidence_sha256")
     manifest["format"] = f"rosclaw.store.dump.v{version}"
     (dump / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
     restored = StoreMigrator(dst)
@@ -412,3 +414,58 @@ def test_attribution_free_dump_cannot_gain_or_conceal_a_domain(pair, tmp_path, v
     assert not report["ok"] and not report["tables"][LEDGER_TABLE]["ok"]
     with pytest.raises(ValueError, match="different"):
         restored.restore(dump, manifest_sha256=manifest_digest(manifest))
+
+
+@pytest.mark.parametrize("version", [2, 3, 4])
+def test_legacy_usage_restore_cannot_infer_or_hide_a_contribution(pair, tmp_path, version):
+    from hashlib import sha256
+
+    from rosclaw.knowledge.usage_ledger import TABLE, KnowledgeUsageLedger
+
+    src, dst = pair
+    ledger = KnowledgeUsageLedger(src)
+    fields = {
+        "usage_id": "usage_" + "a" * 32,
+        "reference_pack_id": "pack",
+        "knowledge_unit_id": "unit",
+        "trace_id": "1" * 64,
+        "task_id": "task",
+    }
+    ledger.record("presented", **fields)
+    fields["episode_id"] = "ep"
+    ledger.record("used", **fields)
+    fields["receipt_id"] = "outcome"
+    ledger.record("outcome_success", **fields)
+    ledger.record("useful", **fields)
+    dump = tmp_path / "dump"
+    manifest = StoreMigrator(src).dump(dump)
+    spec = manifest["tables"][TABLE]
+    path = dump / f"{TABLE}.jsonl"
+    rows = [json.loads(s) for s in path.read_text().splitlines()]
+    for row in rows:
+        assert row.pop("evidence_sha256") is None
+    spec["columns"].remove("evidence_sha256")
+    raw = b"".join(
+        json.dumps(row, sort_keys=True, separators=(",", ":")).encode() + b"\n" for row in rows
+    )
+    path.write_bytes(raw)
+    spec["checksum"] = sha256(raw).hexdigest()
+    if version == 2:
+        del manifest["tables"]["forgotten_experience_sources"]
+        (dump / "forgotten_experience_sources.jsonl").unlink()
+    if version < 4:
+        for name in ("evidence_domain", "source_ref", "decision_hash", "conflict"):
+            manifest["tables"]["selective_intervention_ledger"]["columns"].remove(name)
+        manifest["tables"]["regime_history"]["columns"].remove("policy_id")
+    manifest["format"] = f"rosclaw.store.dump.v{version}"
+    (dump / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+    target = StoreMigrator(dst)
+    assert target.restore(dump, manifest_sha256=manifest_digest(manifest))[TABLE] == 4
+    summary = KnowledgeUsageLedger(dst).aggregate()["unit"]
+    assert summary["outcome_success_count"] == 1 and not summary["verified_success_count"]
+    assert target.restore(dump, manifest_sha256=manifest_digest(manifest))[TABLE] == 4
+    (useful,) = dst.query(TABLE, {"verdict": "useful"})
+    dst.insert(TABLE, {**useful, "evidence_sha256": "a" * 64})
+    assert not target.parity(manifest, dst)["ok"]
+    with pytest.raises(ValueError, match="different"):
+        target.restore(dump, manifest_sha256=manifest_digest(manifest))

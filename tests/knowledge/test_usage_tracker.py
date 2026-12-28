@@ -830,3 +830,84 @@ def test_many_required_packs_do_not_turn_valid_advice_into_a_hidden_write(
     assert response.advice_id == "advice_1"
     assert s.ledger.aggregate()["unit_1"]["advised_count"] == 1
     assert s.facade.active_references()["reference_pack_ids"] == ["pack_1"]
+
+
+@pytest.mark.parametrize("send", [False, True])
+def test_audit_can_recover_contribution_after_host_exit(reference_pack, send):
+    proofs = {"unit_1": "1" * 64, "unit_2": "2" * 64}
+    s = setup_usage(reference_pack, verifier=lambda *args: proofs[args[-1]], send_feedback=send)
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=proofs)
+    assert finish(s, ref, "ep")
+    s.tracker.unsubscribe()
+    rows = s.store.query("knowledge_usage_events", {"usage_id": ref.key})
+    assert len(rows) == 8
+    assert {
+        row["knowledge_unit_id"]: row.get("evidence_sha256")
+        for row in rows
+        if row["verdict"] == "useful"
+    } == proofs
+    assert not any(row.get("evidence_sha256") for row in rows if row["verdict"] != "useful")
+    assert len(s.know.feedback) == 2 * int(send)
+
+
+@pytest.mark.parametrize(
+    ("stage", "field", "value"),
+    [
+        ("presented", "task_id", "elsewhere"),
+        ("presented", "trace_id", "0" * 64),
+        ("presented", "reference_pack_id", "pack_2"),
+        ("used", "episode_id", "other-ep"),
+        ("used", "knowledge_unit_id", "unit_2"),
+        ("outcome_success", "verdict", "outcome_failure"),
+        ("useful", "receipt_id", "wrong"),
+        ("useful", "receipt_id", "ep"),
+        ("useful", "advice_id", "other-advice"),
+        ("useful", "evidence_sha256", "invalid"),
+        ("useful", "evidence_sha256", "2" * 64),
+        ("useful", "usage_id", "usage_" + "f" * 32),
+    ],
+)
+def test_utility_requires_full_matching_chain(reference_pack, stage, field, value):
+    s = setup_usage(reference_pack, verifier=lambda *_: "1" * 64)
+    for task in ("tampered", "neighbor"):
+        ref = take(s, task)
+        assert s.tracker.adopt(ref, episode="ep", units=["unit_1"])
+        assert finish(s, ref, "ep")
+    table = "knowledge_usage_events"
+    (row,) = s.store.query(
+        table, {"verdict": stage, "task_id": "tampered", "knowledge_unit_id": "unit_1"}
+    )
+    s.store.insert(table, {**row, field: value})
+    report = s.ledger.aggregate()
+    assert report["unit_1"]["verified_success_count"] == 1
+    assert report["unit_1"]["useful_count"] == 1
+    assert report["unit_2"]["verified_success_count"] == 0
+    assert s.ledger.aggregate("unit_1")["unit_1"] == report["unit_1"]
+
+@pytest.mark.parametrize("swap", ["unit", "conclusion", "receipt", "proof"])
+def test_valid_looking_contribution_cannot_move_between_units(reference_pack, swap):
+    proofs = {"unit_1": "1" * 64, "unit_2": "2" * 64}
+    s = setup_usage(reference_pack, verifier=lambda *args: proofs[args[-1]])
+    ref = take(s)
+    assert s.tracker.adopt(ref, episode="ep", units=proofs)
+    assert finish(s, ref)
+    table = "knowledge_usage_events"
+    rows = s.store.query(table, {"verdict": "useful"})
+    assert len(rows) == 2
+    for i, original in enumerate(rows):
+        row = original.copy()
+        other = rows[1 - i]
+        if swap == "unit":
+            row["knowledge_unit_id"] = other["knowledge_unit_id"]
+        elif swap == "conclusion":
+            row["verdict"] = "misleading"
+        elif swap == "receipt":
+            row["receipt_id"] = "old"
+        else:
+            row["evidence_sha256"] = other["evidence_sha256"]
+        s.store.insert(table, row)
+    report = s.ledger.aggregate(strict=True)
+    for counts in report.values():
+        assert counts["outcome_success_count"] == counts["used_count"] == 1
+        assert counts["verified_failure_count"] == counts["verified_success_count"] == 0

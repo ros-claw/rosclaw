@@ -95,6 +95,37 @@ different request or changed advice needs a new presentation. The tracker
 keeps a private digest of the request and response, excluding the generation
 time, cache flag and age. Unscoped reads never create attribution.
 
+## What the usage report counts
+
+For each usage ID and exact unit ID, the report reconstructs presentation,
+optional advice, adoption, outcome and contribution. It counts repeated
+observations of the same transition once. The task, pack and scope trace
+must agree. Adoption supplies the episode, and the outcome supplies a
+distinct receipt. A conflicting observation prevents credit for that stage
+and its dependents. An outcome can remain valid even when a contribution
+cannot be verified.
+
+A trusted verifier supplies a digest for each unit it can substantiate.
+The ledger writes that digest to `evidence_sha256` on the contribution row,
+even with feedback disabled. Its event ID includes a checksum over the
+digest and attribution fields to detect accidental substitutions. The host
+retains the original evidence and controls writes. The checksum establishes
+neither the identity of the verifier nor the truth of the evidence.
+
+Run `rosclaw data usage --unit UNIT --json` for the selected store.
+The report fails on a read error or a result over 500,000 rows. Restrict
+the query to one unit when the entire store would exceed that limit.
+No match returns an empty object. Internally, observation-only callers can
+use `aggregate(strict=True)` to surface storage failures.
+
+Provision the target schema before upgrading writers. The new nullable
+column is included in domain dump v5. Restore accepts v2 through v4 with
+the field absent. Older outcomes can still count when all the bindings
+are present. Historical claims without evidence receive no verified credit.
+Restoring an older dump over newly added provenance fails the parity check.
+For rollback, keep the original backup paired with its prior reader.
+An older binary cannot read a v5 dump.
+
 ## Ledger failures
 
 The tracker commits all units of one presentation, recommendation or

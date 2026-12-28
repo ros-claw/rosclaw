@@ -20,19 +20,11 @@ from .contracts import (
     ReferencePackV2,
 )
 from .feedback_adapter import FeedbackRejectedError, build_usage_feedback
+from .usage_ledger import usage_identifier
 
 
 def _digest(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, allow_nan=False).encode()).hexdigest()
-
-
-def _valid(value: str) -> bool:
-    return (
-        isinstance(value, str)
-        and 0 < len(value) <= 240
-        and value.strip() == value
-        and value != "unknown_unit"
-    )
 
 
 def pack_snapshot(pack: ReferencePackV2) -> str:
@@ -84,7 +76,7 @@ def _dependencies(
     versions: dict[str, str] = {}
     for pack in (primary, *required):
         key = pack.reference_pack_id
-        if not _valid(key) or pack.stale or pack.truncated or not pack.items:
+        if not usage_identifier(key) or pack.stale or pack.truncated or not pack.items:
             return ()
         version = pack_snapshot(pack)
         if versions.setdefault(key, version) != version:
@@ -188,7 +180,11 @@ class KnowledgeUsageTracker:
         return None
 
     def _record(
-        self, use: _Usage, events: list[tuple[str, str]], receipt: str | None = None
+        self,
+        use: _Usage,
+        events: list[tuple[str, str]],
+        receipt: str | None = None,
+        proofs: dict[str, str] | None = None,
     ) -> bool:
         """Fail only this attribution if a configured ledger cannot confirm it."""
         if self._ledger is not None:
@@ -198,6 +194,7 @@ class KnowledgeUsageTracker:
                     usage_id=use.ref.key,
                     reference_pack_id=use.pack,
                     advice=use.advice,
+                    proofs=proofs,
                     trace_id=_digest(use.ref.scope, use.ref.role, use.ref.snapshot),
                     task_id=use.ref.attempt,
                     episode_id=use.episode or None,
@@ -225,10 +222,10 @@ class KnowledgeUsageTracker:
     ) -> UsageRef | None:
         units = frozenset(u for item in pack.items for u in item.knowledge_unit_ids)
         if (
-            not _valid(pack.reference_pack_id)
+            not usage_identifier(pack.reference_pack_id)
             or not units
             or len(units) > 512
-            or not all(map(_valid, units))
+            or not all(map(usage_identifier, units))
         ):
             self.stats["invalid_pack"] += 1
             return None
@@ -240,7 +237,7 @@ class KnowledgeUsageTracker:
         with self._lock:
             if self._facade.usage_tracker is not self or self._pid != os.getpid():
                 return None
-            eligible = bool(dependencies) and all(map(_valid, (scope, attempt, role)))
+            eligible = bool(dependencies) and all(map(usage_identifier, (scope, attempt, role)))
             if not eligible:
                 ref = UsageRef(ref.key, "", "", "", ref.snapshot)
             self._sequence += 1
@@ -372,7 +369,7 @@ class KnowledgeUsageTracker:
             return self._record(use, [(unit, "advised") for unit in sorted(units)])
 
     def adopt(self, ref: UsageRef, *, episode: str, units: Iterable[str]) -> bool:
-        if not _valid(episode) or isinstance(units, str):
+        if not usage_identifier(episode) or isinstance(units, str):
             return False
         with self._lock:
             use = self._get(ref)
@@ -394,8 +391,8 @@ class KnowledgeUsageTracker:
     def settle(self, ref: UsageRef, *, episode: str, receipt: str, success: bool) -> bool:
         """Trusted host supplies the audited episode-to-receipt mapping, once."""
         if (
-            not _valid(episode)
-            or not _valid(receipt)
+            not usage_identifier(episode)
+            or not usage_identifier(receipt)
             or receipt == episode
             or type(success) is not bool
         ):
@@ -455,7 +452,7 @@ class KnowledgeUsageTracker:
                         origin="verifier" if proof else "agent",
                         reason=f"evidence_sha256={proof}" if proof else "contribution unverified",
                     )
-            if not self._record(use, events, receipt):
+            if not self._record(use, events, receipt, proofs):
                 return False
             if use.pending is None:
                 del self._open[ref.key]
