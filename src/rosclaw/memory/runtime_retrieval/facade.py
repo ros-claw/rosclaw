@@ -334,15 +334,21 @@ class MemoryRetrievalFacade:
         self,
         query: MemoryQuery,
         *,
-        purpose: RetrievalPurpose = RetrievalPurpose.HUMAN_SEARCH,
+        purpose: RetrievalPurpose | str = RetrievalPurpose.HUMAN_SEARCH,
     ) -> RetrievalResponse:
         policy = policy_for(purpose)
-        if query.limit <= 0:
+        purpose = policy.purpose
+        request = query.snapshot()
+        if request is None or request.limit <= 0:
             return RetrievalResponse(
                 retrieval_mode=MODE_ABSTAIN, logical_collection=self._logical_name,
                 physical_collection=None, embedding_profile_id=None, purpose=purpose,
                 fallback=False, fallback_reason=None, reranker_required=policy.reranker_required,
+                attempts=[] if request is not None else [
+                    RetrievalAttempt(mode=MODE_ABSTAIN, ok=False, reason="invalid_query_scope"),
+                ],
             )
+        query = request
         if policy.requires_failure_evidence(query.outcome):
             # SQL must check linked evidence during hydration and before returning results.
             query = replace(query, safety_filter=True)

@@ -66,6 +66,17 @@ _SCOPE_FIELDS = (
 )
 
 
+def _identifier(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value.isprintable() and value.strip() == value
+
+
+def _finite(value: object) -> bool:
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 @dataclass(frozen=True)
 class InterventionScope:
     """Constraints in addition to the ordinary robot and body filters.
@@ -82,9 +93,16 @@ class InterventionScope:
     policy_id: str | None = None
     thermal_history: bool = False
 
+    def valid(self) -> bool:
+        return isinstance(self.thermal_history, bool) and all(
+            value is None or _identifier(value)
+            for value in (self.task_id, self.skill_id, self.joint_name, self.gesture_name,
+                          self.failure_type, self.policy_id)
+        )
+
     def accepts(self, item: MemoryItem) -> bool:
         return (
-            item.policy_id == self.policy_id
+            self.valid() and item.policy_id == self.policy_id
             and item.task_id in (None, self.task_id) and item.skill_id in (None, self.skill_id)
             and (not self.joint_name or item.joint_name == self.joint_name)
             and (not self.failure_type or item.failure_type == self.failure_type)
@@ -113,9 +131,34 @@ class MemoryQuery:
     require_term_match: bool = False
     intervention_scope: InterventionScope | None = None
 
+    def valid_scope(self) -> bool:
+        """Only None omits an identity. An unusable selector must not widen a search."""
+        window, scope = self.time_range, self.intervention_scope
+        return (
+            all((v := getattr(self, key)) is None or _identifier(v) for key in _SCOPE_FIELDS)
+            and isinstance(self.memory_types, (list, tuple)) and all(map(_identifier, self.memory_types))
+            and (scope is None or (isinstance(scope, InterventionScope) and scope.valid()))
+            and (window is None or (
+                isinstance(window, (tuple, list)) and len(window) == 2
+                and all(map(_finite, window)) and window[0] <= window[1]
+            ))
+            and _finite(self.minimum_confidence) and 0 <= self.minimum_confidence <= 1
+            and isinstance(self.safety_filter, bool) and isinstance(self.require_term_match, bool)
+            and type(self.limit) is int
+        )
+
+    def snapshot(self) -> MemoryQuery | None:
+        """Pin the request before resolving providers or consulting any backend."""
+        query = replace(self)
+        if isinstance(query.memory_types, (list, tuple)):
+            query.memory_types = list(query.memory_types)
+        if isinstance(query.time_range, list):
+            query.time_range = tuple(query.time_range)
+        return query if query.valid_scope() else None
+
     def accepts(self, item: MemoryItem) -> bool:
         """Apply the same validity and scope checks to source and index hits."""
-        if item.status != "active":
+        if not self.valid_scope() or item.status != "active":
             return False
         if item.expires_at is not None and not float(item.expires_at) > time.time():
             return False
@@ -133,14 +176,16 @@ class MemoryQuery:
         if self.safety_filter and not SafetyRetrievalPolicy().evaluate_item(item, self).allowed:
             return False
         return item.confidence >= self.minimum_confidence and all(
-            not (value := getattr(self, key)) or getattr(item, key) == value for key in _SCOPE_FIELDS
+            (value := getattr(self, key)) is None or getattr(item, key) == value for key in _SCOPE_FIELDS
         )
 
     def filters(self) -> dict[str, Any]:
+        if not self.valid_scope():
+            raise ValueError("invalid memory query scope")
         return {
             key: value
             for key in _SCOPE_FIELDS
-            if (value := getattr(self, key))
+            if (value := getattr(self, key)) is not None
         }
 
 
@@ -579,8 +624,10 @@ class MemoryRetriever:
         return self._results(query)
 
     def _results(self, query: MemoryQuery, target: str | None = None) -> list[RetrievalResult]:
-        if query.limit <= 0:
+        request = query.snapshot()
+        if request is None or request.limit <= 0:
             return []
+        query = request
         snapshot = self._repo.candidate_snapshot(query)
         candidates = snapshot.items
         if not candidates:

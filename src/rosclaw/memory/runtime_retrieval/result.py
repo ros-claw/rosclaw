@@ -63,7 +63,8 @@ class PurposePolicy:
         return self.cross_body != CROSS_BODY_FORBID
 
 
-def policy_for(purpose: RetrievalPurpose) -> PurposePolicy:
+def policy_for(purpose: RetrievalPurpose | str) -> PurposePolicy:
+    purpose = RetrievalPurpose(purpose)
     if purpose is RetrievalPurpose.HOW_INTERVENTION:
         return PurposePolicy(purpose, CROSS_BODY_FORBID, reranker_required=True)
     if purpose is RetrievalPurpose.KNOW_REASONING:

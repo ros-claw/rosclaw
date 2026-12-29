@@ -3143,3 +3143,27 @@ def test_fact_consumer_dies_after_sql_commit(store, tmp_path, monkeypatch, recor
     record_property("after", str(len(after)))
     record_property("staged_sha256", fact_digest(fact))
     record_property("sql_sha256", fact_digest(after[0]))
+
+
+def test_memory_query_scope_is_explicit_before_sql_window(store):
+    from rosclaw.memory.retrieval import MemoryQuery
+    from rosclaw.memory.runtime_retrieval import MODE_ABSTAIN, build_retrieval_facade
+
+    for key, site, stamp in [("target", "Lab", 1), ("foreign", "lab", 3), ("unbound", None, 2)]:
+        store.insert("memory_items", {
+            "id": key, "memory_type": "failure", "robot_id": "rig", "status": "active",
+            "site_id": site, "event_time": stamp, "title": "joint", "document": "joint history",
+        })
+    query = MemoryQuery(text="joint", robot_id="rig", site_id="Lab")
+    facade = build_retrieval_facade(source_store=store)
+    assert [row["id"] for row in store.memory_candidates(query, limit=1)] == ["target"]
+    assert [c.memory_id for c in facade.retrieve(query).candidates] == ["target"]
+    for invalid in ("", " ", "Lab ", False):
+        query.site_id = invalid
+        with pytest.raises(ValueError, match="scope"):
+            store.memory_candidates(query, limit=1)
+        report = facade.retrieve(query)
+        assert report.retrieval_mode == MODE_ABSTAIN
+        assert not report.candidates and not report.allows_history_lookup
+    query.site_id = "lab"
+    assert [c.memory_id for c in facade.retrieve(query).candidates] == ["foreign"]

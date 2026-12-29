@@ -48,6 +48,8 @@ REQUIRED = {
         "tests.integration.seekdb.test_experiment_fork",
         "test_experiment_conflict_cannot_merge_authority",
     ),
+    (SQL, "test_memory_query_scope_is_explicit_before_sql_window"),
+    (SQL, "test_intervention_policy_is_exact_before_sql_window"),
     (SQL, "test_advice_citations_and_attempts_survive_reconnect"),
     (SQL, "test_domain_13_requires_all_historical_tables_and_version_checksums"),
     (SQL, "test_knowledge_usage_filters_retain_opaque_identities"),
