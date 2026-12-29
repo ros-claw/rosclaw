@@ -501,6 +501,7 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
         "inline",
         "deferred",
         "late_ack",
+        "shutdown_before_ack",
         "lost_ack",
         "lost_status",
         "lost_decision_frame",
@@ -512,6 +513,7 @@ def test_operator_broker_supervises_origin_owned_action_lease(tmp_path: Path) ->
 async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_closes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmation_path: str
 ) -> None:
+    shutting_down = confirmation_path == "shutdown_before_ack"
     runtime = _runtime()
     started = threading.Event()
     release = threading.Event()
@@ -574,6 +576,18 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                 identity,
                 principal_id="operator-1",
             )
+            if shutting_down:
+                assert await asyncio.to_thread(started.wait, 3)
+                await facade.aclose()
+                assert closes == [prepared.action.session_id]
+                status = client.get_action_status
+
+                def finalizing(key, **kwargs):
+                    ticket = status(key, **kwargs)
+                    release.set()
+                    return ticket
+
+                monkeypatch.setattr(client, "get_action_status", finalizing)
             if confirmation_path == "lost_decision_frame":
                 raise DaemonRequestError("TRUNCATED_FRAME", "lost approval response")
             if confirmation_path == "late_ack":
@@ -591,7 +605,7 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
         )
         closes = []
         terminal_reply = confirmation_path.startswith("terminal")
-        if terminal_reply:
+        if terminal_reply or shutting_down:
             call = client.call
 
             def record_close(method, params=None, **options):
@@ -603,7 +617,8 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                 return result
 
             monkeypatch.setattr(client, "call", record_close)
-            release.set()
+            if terminal_reply:
+                release.set()
         original = facade._build_action
 
         def with_short_lease(**kwargs):
@@ -661,10 +676,17 @@ async def test_stdio_owner_renews_confirmed_action_without_model_polls_and_close
                         "accepted": True,
                         "action_intent_hash": prepared.approval_request["action_intent_hash"],
                     },
-                    wait_timeout_sec=2 if terminal_reply else 0.01,
+                    wait_timeout_sec=0 if shutting_down else (2 if terminal_reply else 0.01),
                     permit_ttl_sec=5.0 if confirmation_path == "late_ack" else 60.0,
                 )
             assert await asyncio.to_thread(started.wait, 3.0)
+            if shutting_down:
+                assert ticket["receipt"]["final_state"] == "ORPHANED"
+                assert ticket["operator_confirmation"]["session_closed"] is True
+                assert dispatches == [prepared.action.action_id]
+                assert closes == [prepared.action.session_id]
+                assert not client._action_leases and not facade._action_supervisors
+                return
             if terminal_reply:
                 await facade.aclose()
                 confirmation = ticket["operator_confirmation"]

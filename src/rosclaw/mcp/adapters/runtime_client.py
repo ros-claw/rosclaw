@@ -59,6 +59,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("rosclaw.mcp.adapters.runtime_client")
 
+# Only for a late admission ACK on a session closed during host shutdown.
+_SHUTDOWN_RECEIPT_GRACE_SEC = 1.0
+
 
 @dataclass(frozen=True)
 class PreparedOperatorAction:
@@ -944,6 +947,7 @@ class RuntimeClient:
                         ticket=None if self._closing else ticket,
                         original_ref=ticket.get("action_ref"),
                         wait_timeout_sec=wait_timeout_sec,
+                        owner=session_owner if ticket.get("action_created_by_request") else None,
                     )
                 except Exception as exc:  # noqa: BLE001 - never repeat an admitted request
                     raise MCPError(
@@ -1171,16 +1175,18 @@ class RuntimeClient:
             if not self._closing:
                 self._action_supervisors.pop(action.action_id, None)
 
-    async def _observe_terminal(self, action_id: str, ref: str, deadline: float) -> None:
+    async def _observe_terminal(
+        self, action_id: str, ref: str, deadline: float, *, during_shutdown: bool = False
+    ) -> dict[str, Any]:
         """Read only the original action. Never renew or repeat cancellation."""
         loop = asyncio.get_running_loop()
-        while not self._closing and loop.time() < deadline:
+        while (during_shutdown or not self._closing) and loop.time() < deadline:
             status = await asyncio.to_thread(
                 read_response,
                 lambda: self._daemon_client.get_action_status(action_id, expected_action_ref=ref),
             )
             if status["state"] in {"CANCELLED", "FINISHED"}:
-                return
+                return status
             await asyncio.sleep(min(0.1, max(0.0, deadline - loop.time())))
         raise DaemonRequestError("ACTION_WAIT_TIMEOUT", "No terminal action receipt")
 
@@ -1591,6 +1597,7 @@ class RuntimeClient:
                 original_ref=original_ref,
                 adopt_lease=not (supervised or already_submitted),
                 wait_timeout_sec=0.0 if already_submitted else wait_timeout_sec,
+                owner=supervisor if not already_submitted else None,
             )
         except asyncio.CancelledError:
             if creation_id is not None and owns_session and supervisor is None:
@@ -1679,6 +1686,7 @@ class RuntimeClient:
         ticket: dict[str, Any] | None = None,
         adopt_lease: bool = False,
         original_ref: str | None = None,
+        owner: _ActionSession | None = None,
     ) -> dict[str, Any]:
         """Read the admitted ticket. Retry a lost read once, never the decision."""
         client = self._daemon_client
@@ -1720,6 +1728,32 @@ class RuntimeClient:
                 raise ValueError("Missing admission ticket")
             checked(ticket)
             original_ref = ticket.get("action_ref")
+            if (
+                self._closing
+                and owner is not None
+                and owner.cleanup is not None
+                and original_ref is not None
+                and ticket.get("state") in {"QUEUED", "RUNNING"}
+            ):
+                # Session closure requests a stop. Only the worker can commit the
+                # receipt. Reconcile by reference without acquiring a lease, even
+                # when the pre-shutdown ACK asked for an immediate response.
+                deadline = asyncio.get_running_loop().time() + _SHUTDOWN_RECEIPT_GRACE_SEC
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        if await asyncio.shield(owner.cleanup) is not None:
+                            return ticket
+                        terminal = await self._observe_terminal(
+                            action.action_id, original_ref, deadline, during_shutdown=True
+                        )
+                        return checked(terminal)
+                except (OSError, DaemonUnavailableError):
+                    # Includes timeout. No extra RPC outside the grace period.
+                    return ticket
+                except DaemonClientError as exc:
+                    if exc.code == "ACTION_WAIT_TIMEOUT":
+                        return ticket
+                    raise ValueError("Cannot verify the original shutdown ticket") from exc
             if wait_timeout_sec <= 0:
                 return ticket
             adopt_lease = False

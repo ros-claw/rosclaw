@@ -26,15 +26,25 @@ from rosclaw.kernel import (
 from rosclaw.mcp.adapters.runtime_client import RuntimeClient
 
 
+class _StopRequest(threading.Event):
+    """Separate the driver's stop signal from publication of a worker result."""
+
+    def __init__(self):
+        super().__init__()
+        self.can_finish = threading.Event()
+        self.can_finish.set()
+
+
 @pytest.fixture
 def shadow_boundary(tmp_path, monkeypatch):
     monkeypatch.delenv("ROSCLAW_AGENT_SESSION", raising=False)
-    released = threading.Event()
+    released = _StopRequest()
     dispatched = []
 
     def execute(action):
         dispatched.append(action.action_id)
         released.wait(timeout=150)
+        assert released.can_finish.wait(timeout=8)
         return ActionExecutionResult(
             final_state=ActionState.COMPLETED,
             evidence_level=EvidenceLevel.TASK_VERIFIED,
@@ -80,6 +90,7 @@ def shadow_boundary(tmp_path, monkeypatch):
         yield facade, client, released, dispatched
     finally:
         released.set()
+        released.can_finish.set()
         daemon.stop()
 
 
@@ -566,8 +577,11 @@ async def test_reconciliation_rejects_different_request_with_same_id(shadow_boun
     assert dispatched == [action.action_id]
 
 
+@pytest.mark.parametrize(
+    "worker", ["immediate", "after_first_read", "blocked", "slow_probe", "lost_probe"]
+)
 async def test_host_exit_retires_owned_action_while_its_ack_is_delayed(
-    shadow_boundary, monkeypatch
+    shadow_boundary, monkeypatch, worker
 ):
     facade, client, released, dispatched = shadow_boundary
     admitted = threading.Event()
@@ -575,6 +589,29 @@ async def test_host_exit_retires_owned_action_while_its_ack_is_delayed(
     submit = client.request_action
     close = client.close_owned_session
     closes = []
+    reads = []
+    probe = threading.Event()
+    unblock = threading.Event()
+    status = client.get_action_status
+    if worker != "immediate":
+        released.can_finish.clear()
+    if worker in ("blocked", "slow_probe"):
+        monkeypatch.setattr("rosclaw.mcp.adapters.runtime_client._SHUTDOWN_RECEIPT_GRACE_SEC", 0.1)
+
+    def observe_status(key, **kwargs):
+        if worker == "lost_probe" and reads and not unblock.is_set():
+            probe.set()
+            raise ConnectionResetError("shutdown status socket disappeared")
+        if worker == "slow_probe" and reads and not probe.is_set():
+            probe.set()
+            assert unblock.wait(6)
+        ticket = status(key, **kwargs)
+        if released.is_set():
+            reads.append((ticket["state"], ticket["action_ref"]))
+            # A stop request may precede the worker's terminal commit.
+            if worker == "after_first_read":
+                released.can_finish.set()
+        return ticket
 
     def delayed(action):
         ticket = submit(action)
@@ -586,19 +623,42 @@ async def test_host_exit_retires_owned_action_while_its_ack_is_delayed(
         closes.append(session_id)
         return close(session_id, **kwargs)
 
+    monkeypatch.setattr(client, "get_action_status", observe_status)
     monkeypatch.setattr(client, "request_action", delayed)
     monkeypatch.setattr(client, "close_owned_session", observe)
     tool = asyncio.create_task(_submit(facade, action_id="late-ack", wait_timeout_sec=0))
     try:
         assert await asyncio.to_thread(admitted.wait, 2)
+        async with asyncio.timeout(2):
+            while not dispatched:
+                await asyncio.sleep(0.01)
         closing = asyncio.create_task(facade.aclose())
         stopped = await asyncio.to_thread(released.wait, 1)
     finally:
         reply.set()
-    ticket, _ = await asyncio.gather(tool, closing)
+    try:
+        async with asyncio.timeout(4):
+            ticket, _ = await asyncio.gather(tool, closing)
+    finally:
+        unblock.set()
+        released.can_finish.set()
     assert stopped, "the action kept running until the submitter received its ACK"
     assert ticket["action_id"] == "late-ack"
-    assert ticket["receipt"]["final_state"] == "ORPHANED"
+    assert {ref for _, ref in reads} == {ticket["action_ref"]}
+    if worker in ("blocked", "slow_probe", "lost_probe"):
+        assert ticket["state"] == "RUNNING" and ticket["receipt"] is None
+        assert not ticket["usable_for_real_execution"]
+        if worker in ("slow_probe", "lost_probe"):
+            assert probe.is_set()
+        terminal = await asyncio.to_thread(
+            client.wait_for_action, ticket["action_id"], timeout_sec=2,
+            expected_action_ref=ticket["action_ref"],
+        )
+        assert terminal["receipt"]["final_state"] == "ORPHANED"
+    else:
+        assert ticket["receipt"]["final_state"] == "ORPHANED"
+        if worker == "after_first_read":
+            assert reads[0][0] == "RUNNING" and reads[-1][0] == "FINISHED"
     assert closes == dispatched == ["late-ack"]
     assert not client._action_leases and not facade._action_supervisors
 
