@@ -234,11 +234,12 @@ async def main():
     action = json.loads((root / "daemon-action.json").read_text())
     socket = root / "home/run/rosclawd.sock"
     inode = socket.stat().st_ino
-    # Check the CLI's kernel-authenticated peer separately. MCP omits local
-    # process credentials but must preserve every capability and trust field.
+    # Check private local metadata on the CLI side. The unconfigured publisher
+    # has no feed scope. All public capability and trust fields must still agree.
     assert inventory.pop("daemon_peer") == {
         "pid": int(sys.argv[2]), "uid": os.geteuid(), "gid": os.getegid()
     }
+    assert inventory.pop("receipt_feed_scope") is None
     assert inventory["robot_id"] == "clean_install"
     assert inventory["body"]["configured"] is False
     assert inventory["observation"]["state"] == "unavailable"
@@ -264,7 +265,10 @@ async def main():
             catalog = json.dumps([t.model_dump(mode="json") for t in tools], sort_keys=True)
             result = await session.call_tool("list_body_capabilities", {})
             envelope = json.loads(result.content[0].text)
-            assert envelope["ok"] is True and "daemon_peer" not in envelope["data"]
+            assert envelope["ok"] is True
+            assert {"daemon_peer", "authenticated_peer", "receipt_feed_scope"}.isdisjoint(
+                envelope["data"]
+            )
             assert envelope["data"] == inventory, envelope
             result = await session.call_tool(
                 "get_execution_receipt", {"run_reference": action["action_id"]}
