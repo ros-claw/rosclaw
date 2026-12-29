@@ -55,20 +55,22 @@ class MemoryConsolidator:
         by_hash: dict[tuple[str | None, ...], list[MemoryItem]] = {}
         for item in items:
             # 1. TTL expiry (pinned memories are exempt).
-            if item.expires_at and item.expires_at <= now and not item.pinned:
+            if item.expires_at is not None and item.expires_at <= now and not item.pinned:
                 self._repo.mark_status(item.memory_id, MemoryStatus.EXPIRED.value)
                 item.status = MemoryStatus.EXPIRED.value
                 result.expired += 1
                 continue
             if item.pinned:
                 result.pinned_kept += 1
-            by_hash.setdefault(item.dedup_key(), []).append(item)
+            # Without a recorded time we cannot identify a successor or compute age.
+            if item.event_time is not None:
+                by_hash.setdefault(item.dedup_key(), []).append(item)
 
         # 2. Supersession within exact content-hash groups.
         for group in by_hash.values():
             if len(group) < 2:
                 continue
-            group.sort(key=lambda item: item.event_time, reverse=True)
+            group.sort(key=lambda item: item.event_time or 0.0, reverse=True)
             for stale in group[1:]:
                 self._repo.mark_status(stale.memory_id, MemoryStatus.SUPERSEDED.value)
                 stale.status = MemoryStatus.SUPERSEDED.value
@@ -78,7 +80,7 @@ class MemoryConsolidator:
         # 3. Confidence decay for non-pinned, non-safety memories.
         if self._half_life_s > 0:
             for item in items:
-                if item.pinned or item.status != MemoryStatus.ACTIVE.value:
+                if item.pinned or item.event_time is None or item.status != MemoryStatus.ACTIVE.value:
                     continue
                 if item.metadata.get("safety") or "safety" in item.tags:
                     continue

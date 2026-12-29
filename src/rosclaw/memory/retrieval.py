@@ -164,7 +164,14 @@ class MemoryQuery:
             return False
         if self.memory_types and item.memory_type not in self.memory_types:
             return False
-        if self.time_range and not self.time_range[0] <= item.event_time <= self.time_range[1]:
+        if self.time_range and (
+            item.event_time is None or not self.time_range[0] <= item.event_time <= self.time_range[1]
+        ):
+            return False
+        if item.confidence is None:
+            if self.minimum_confidence > 0:
+                return False
+        elif not self.minimum_confidence <= item.confidence <= 1:
             return False
         if self.intervention_scope is not None and (
             not self.intervention_scope.accepts(item)
@@ -175,7 +182,7 @@ class MemoryQuery:
             return False
         if self.safety_filter and not SafetyRetrievalPolicy().evaluate_item(item, self).allowed:
             return False
-        return item.confidence >= self.minimum_confidence and all(
+        return all(
             (value := getattr(self, key)) is None or getattr(item, key) == value for key in _SCOPE_FIELDS
         )
 
@@ -252,13 +259,14 @@ def score_parts(
         metadata = 0.5  # neutral when no context given
     parts["metadata"] = metadata
 
-    age_s = max(now - item.event_time, 0.0)
-    parts["recency"] = (
-        0.5 ** (age_s / half_life_s) if half_life_s > 0 else 1.0
-    )
+    if item.event_time is None:
+        parts["recency"] = 0.0
+    else:
+        age_s = max(now - item.event_time, 0.0)
+        parts["recency"] = 0.5 ** (age_s / half_life_s) if half_life_s > 0 else 1.0
 
     parts["evidence"] = min(1.0, len(item.evidence_refs) / 3.0)
-    parts["confidence"] = min(1.0, (item.confidence + item.importance) / 2.0)
+    parts["confidence"] = min(1.0, ((item.confidence or 0.0) + item.importance) / 2.0)
     return parts
 
 
@@ -722,7 +730,9 @@ class MemoryRetriever:
             "exact_terms": {key: values.copy() for key, values in terms.exact.items()},
             "matched_filters": filters.copy(),
             "evidence_count": len(item.evidence_refs),
-            "age_days": round((time.time() - item.event_time) / 86400.0, 1),
+            "age_days": (
+                None if item.event_time is None else round((time.time() - item.event_time) / 86400.0, 1)
+            ),
             "safety_notice": "safety" in item.tags or bool(item.metadata.get("safety")),
         }
 

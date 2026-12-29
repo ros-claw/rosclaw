@@ -3167,3 +3167,45 @@ def test_memory_query_scope_is_explicit_before_sql_window(store):
         assert not report.candidates and not report.allows_history_lookup
     query.site_id = "lab"
     assert [c.memory_id for c in facade.retrieve(query).candidates] == ["foreign"]
+
+
+def test_time_and_confidence_require_observations_before_sql_window(store):
+    import time
+
+    from rosclaw.memory.retrieval import MemoryQuery
+    from rosclaw.memory.runtime_retrieval import build_retrieval_facade
+
+    for key, stamp, confidence in [
+        ("dated", 0, 0.5), ("no_time", None, 0.8), ("no_confidence", 1, None),
+        ("too_low", 2, 0.1), ("absent", None, None), ("out_of_bounds", 3, 1.1),
+    ]:
+        store.insert("memory_items", {
+            "id": key, "memory_type": "failure", "robot_id": "rig", "status": "active",
+            "event_time": stamp, "confidence": confidence, "title": "joint", "document": "joint",
+        })
+    query = MemoryQuery(text="joint", robot_id="rig", time_range=(0, time.time() + 300),
+                        minimum_confidence=0.5)
+    assert [row["id"] for row in store.memory_candidates(query, limit=1)] == ["dated"]
+    facade = build_retrieval_facade(source_store=store)
+    assert [c.memory_id for c in facade.retrieve(query).candidates] == ["dated"]
+    query.time_range = None
+    assert {c.memory_id for c in facade.retrieve(query).candidates} == {"dated", "no_time"}
+    query.minimum_confidence = 0
+    assert {c.memory_id for c in facade.retrieve(query).candidates} == {
+        "dated", "no_time", "no_confidence", "too_low", "absent",
+    }
+
+
+def test_sparse_memory_inserts_do_not_supply_or_erase_confidence(store):
+    from rosclaw.memory.retrieval import MemoryQuery
+
+    base = {"id": "observation", "robot_id": "r", "status": "active", "memory_type": "body"}
+    query = MemoryQuery(robot_id="r", minimum_confidence=0.01)
+    store.insert("memory_items", base)
+    assert not store.memory_candidates(query)
+    store.insert("memory_items", {**base, "confidence": 0.5})
+    store.insert("memory_items", {**base, "title": "renamed"})
+    [updated] = store.memory_candidates(query)
+    assert updated["confidence"] == 0.5 and updated["title"] == "renamed"
+    store.insert("memory_items", {**base, "confidence": None})
+    assert not store.memory_candidates(query)

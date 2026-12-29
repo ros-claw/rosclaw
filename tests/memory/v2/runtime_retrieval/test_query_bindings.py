@@ -152,3 +152,54 @@ def test_retrieval_policy_normalizes_wire_names_before_comparison():
         assert policy_for(purpose.value) == policy_for(purpose)
     with pytest.raises(ValueError):
         policy_for("typo")
+
+
+def test_absent_observation_time_and_confidence_cannot_be_imputed_on_read():
+    import time
+
+    from rosclaw.memory.models import MemoryEvidence
+
+    row = _failure_row("unmeasured", "rh56_right_01")
+    for field in ("event_time", "confidence"):
+        del row[field]
+    unknown = MemoryItem.from_record(row)
+    for mem in (unknown, MemoryItem.from_record(unknown.to_record())):
+        assert mem.event_time is None and mem.confidence is None
+        assert MemoryQuery().accepts(mem)
+        assert not MemoryQuery(time_range=(0, time.time() + 100)).accepts(mem)
+        assert not MemoryQuery(minimum_confidence=0.1).accepts(mem)
+    assert MemoryEvidence.from_record({"memory_id": "no-measurement"}).confidence is None
+    zero = MemoryItem.from_record({**row, "event_time": 0, "confidence": 0})
+    assert MemoryQuery(time_range=(0, 0)).accepts(zero)
+    source = InMemoryStructuredStore()
+    source.connect()
+    source.insert("memory_items", row)
+    retriever = MemoryRetriever(MemoryRepository(source))
+    [item] = retriever.retrieve(MemoryQuery())
+    assert item.explanation["age_days"] is None
+    assert item.temporal_score == 0
+    assert retriever.retrieve(MemoryQuery(minimum_confidence=0.1)) == []
+
+
+@pytest.mark.parametrize("field", ["event_time", "confidence", "expires_at"])
+@pytest.mark.parametrize("value", [True, float("inf"), float("-inf"), float("nan")])
+def test_invalid_observation_number_cannot_grant_a_validity_window(field, value):
+    row = {**_failure_row("bad", "rh56_right_01"), field: value}
+    with pytest.raises(ValueError):
+        MemoryItem.from_record(row)
+
+
+def test_consolidation_cannot_pick_an_undated_successor_over_a_dated_record():
+    from rosclaw.memory.consolidate import MemoryConsolidator
+
+    source = InMemoryStructuredStore()
+    source.connect()
+    base = _failure_row("dated", "rh56_right_01")
+    for key, stamp in [("dated", 0), ("undated", None)]:
+        source.insert("memory_items", {**base, "id": key, "event_time": stamp})
+    repo = MemoryRepository(source)
+    result = MemoryConsolidator(repo).consolidate()
+    assert not result.duplicates_marked
+    assert repo.get("dated").status == repo.get("undated").status == "active"
+    assert repo.get("undated").event_time is None
+    assert repo.get("dated").event_time == 0

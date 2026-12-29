@@ -1748,11 +1748,15 @@ class SeekDBSQLStore(StructuredStore):
     def _insert_row(self, table: str, record: dict, *, replace: bool) -> tuple[str, bool]:
         serialized = {key: self._serialize(value) for key, value in record.items()}
         serialized.setdefault("id", str(uuid.uuid4()))
+        # Older tables default to perfect confidence. Bind NULL on sparse
+        # inserts, while leaving an existing measurement alone on updates.
+        if table in {"memory_items", "memory_evidence"}:
+            serialized.setdefault("confidence", None)
         self._validate_table_and_columns(table, list(serialized))
         columns = list(serialized)
         updates = ", ".join(
             f"{self._quoted(col)} = VALUES({self._quoted(col)})"
-            for col in columns if replace and col != "id"
+            for col in columns if replace and col != "id" and col in record
         ) or "`id` = `id`"
         with self._row_write() as conn, conn.cursor() as cursor:
             cursor.execute(
@@ -1881,11 +1885,11 @@ class SeekDBSQLStore(StructuredStore):
             return []
         where, params = self._where("memory_items", {"status": "active", **query.filters()})
         now = time.time()
-        where += " AND (expires_at IS NULL OR expires_at > %s) AND COALESCE(confidence, 1) >= %s"
+        where += " AND (expires_at IS NULL OR expires_at > %s) AND COALESCE(confidence, 0) BETWEEN %s AND 1"
         params.extend([now, query.minimum_confidence])
         if query.time_range:
-            where += " AND COALESCE(event_time, %s) BETWEEN %s AND %s"
-            params.extend([now, *query.time_range])
+            where += " AND event_time BETWEEN %s AND %s"
+            params.extend(query.time_range)
         if query.memory_types:
             where += " AND BINARY memory_type IN (" + ",".join(["%s"] * len(query.memory_types)) + ")"
             params.extend(query.memory_types)

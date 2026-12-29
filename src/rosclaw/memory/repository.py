@@ -280,7 +280,8 @@ class MemoryRepository:
         target.evidence_refs = sorted(set(target.evidence_refs) | set(item.evidence_refs))
         target.artifact_refs = sorted(set(target.artifact_refs) | set(item.artifact_refs))
         target.tags = sorted(set(target.tags) | set(item.tags))
-        target.confidence = max(target.confidence, item.confidence)
+        if item.confidence is not None and (target.confidence is None or item.confidence > target.confidence):
+            target.confidence = item.confidence
         target.importance = max(target.importance, item.importance)
         target.updated_at = time.time()
         self._client.insert(ITEMS_TABLE, target.to_record())

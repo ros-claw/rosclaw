@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -104,6 +105,21 @@ def _content_hash(*parts: str) -> str:
     return digest.hexdigest()
 
 
+def _observed_number(value: Any) -> float | None:
+    """Legacy rows can lack measurements. Never invent one at read time."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("invalid observation number")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid observation number") from exc
+    if not math.isfinite(number):
+        raise ValueError("non-finite observation number")
+    return number
+
+
 def _float_or_default(value: Any, default: float) -> float:
     """Convert a stored number while preserving legitimate zero values."""
     return default if value is None else float(value)
@@ -142,7 +158,7 @@ class MemoryItem:
 
     outcome: str | None = None
     reward: float | None = None
-    confidence: float = 1.0
+    confidence: float | None = 1.0
     importance: float = 0.5
     novelty: float = 0.5
     quality_score: float = 0.5
@@ -157,7 +173,7 @@ class MemoryItem:
     embedding_profile_id: str | None = None
     content_hash: str = ""
 
-    event_time: float = field(default_factory=time.time)
+    event_time: float | None = field(default_factory=time.time)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     expires_at: float | None = None
@@ -297,7 +313,7 @@ class MemoryItem:
             summary=record.get("summary", ""),
             outcome=record.get("outcome"),
             reward=record.get("reward"),
-            confidence=_float_or_default(record.get("confidence"), 1.0),
+            confidence=_observed_number(record.get("confidence")),
             importance=_float_or_default(record.get("importance"), 0.5),
             novelty=_float_or_default(record.get("novelty"), 0.5),
             quality_score=_float_or_default(record.get("quality_score"), 0.5),
@@ -309,10 +325,10 @@ class MemoryItem:
             embedding_version=record.get("embedding_version"),
             embedding_profile_id=record.get("embedding_profile_id"),
             content_hash=record.get("content_hash", ""),
-            event_time=_float_or_default(record.get("event_time"), time.time()),
+            event_time=_observed_number(record.get("event_time")),
             created_at=_float_or_default(record.get("created_at"), time.time()),
             updated_at=_float_or_default(record.get("updated_at"), time.time()),
-            expires_at=record.get("expires_at"),
+            expires_at=_observed_number(record.get("expires_at")),
             schema_version=record.get("schema_version", SCHEMA_VERSION),
             status=record.get("status", MemoryStatus.ACTIVE.value),
             pinned=bool(record.get("pinned")),
@@ -343,7 +359,7 @@ class MemoryEvidence:
     artifact_uri: str | None = None
     byte_offset: int | None = None
     sha256: str | None = None
-    confidence: float = 1.0
+    confidence: float | None = 1.0
     created_at: float = field(default_factory=time.time)
 
     def to_record(self) -> dict[str, Any]:
@@ -369,6 +385,6 @@ class MemoryEvidence:
             artifact_uri=record.get("artifact_uri"),
             byte_offset=record.get("byte_offset"),
             sha256=record.get("sha256"),
-            confidence=_float_or_default(record.get("confidence"), 1.0),
+            confidence=_observed_number(record.get("confidence")),
             created_at=_float_or_default(record.get("created_at"), time.time()),
         )
