@@ -14,6 +14,7 @@ STATUS_JSON="${WORKSPACE}/status.json"
 SECURITY_JSON="${WORKSPACE}/security.json"
 STDOUT_LOG="${WORKSPACE}/rosclawd.stdout"
 STDERR_LOG="${WORKSPACE}/rosclawd.stderr"
+PRIVILEGE=()
 SUPERVISOR_PID=""
 DAEMON_PID=""
 
@@ -39,7 +40,7 @@ run_as() {
   uid="$(id -u "${user}")"
   (
     cd /
-    sudo -n "${SETPRIV}" --reuid "${uid}" --regid "${CLIENT_GID}" --clear-groups \
+    "${PRIVILEGE[@]}" "${SETPRIV}" --reuid "${uid}" --regid "${CLIENT_GID}" --clear-groups \
       env -u PYTHONPATH \
       PYTHONNOUSERSITE=1 \
       ROSCLAW_DAEMON_SOCKET="${SOCKET}" \
@@ -57,7 +58,7 @@ start_daemon() {
   : >>"${STDERR_LOG}"
   (
     cd /
-    sudo -n "${SETPRIV}" --reuid "${DAEMON_UID}" --regid "${CLIENT_GID}" --clear-groups \
+    "${PRIVILEGE[@]}" "${SETPRIV}" --reuid "${DAEMON_UID}" --regid "${CLIENT_GID}" --clear-groups \
       env -u PYTHONPATH \
       PYTHONNOUSERSITE=1 \
       ROSCLAW_HOME="${HOME_DIR}" \
@@ -97,45 +98,48 @@ stop_daemon() {
   if [[ -z "${DAEMON_PID}" ]]; then
     return
   fi
-  sudo -n kill -TERM "${DAEMON_PID}"
+  "${PRIVILEGE[@]}" kill -TERM "${DAEMON_PID}"
   for _ in $(seq 1 400); do
-    if ! sudo -n kill -0 "${DAEMON_PID}" 2>/dev/null; then
+    if ! "${PRIVILEGE[@]}" kill -0 "${DAEMON_PID}" 2>/dev/null; then
       break
     fi
     sleep 0.05
   done
-  if sudo -n kill -0 "${DAEMON_PID}" 2>/dev/null; then
-    sudo -n kill -KILL "${DAEMON_PID}" 2>/dev/null || true
+  if "${PRIVILEGE[@]}" kill -0 "${DAEMON_PID}" 2>/dev/null; then
+    "${PRIVILEGE[@]}" kill -KILL "${DAEMON_PID}" 2>/dev/null || true
     fail "rosclawd did not stop after SIGTERM"
   fi
   wait "${SUPERVISOR_PID}" || fail "rosclawd supervisor reported a failed shutdown"
-  sudo -n test ! -e "${SOCKET}" || fail "rosclawd left its socket behind"
+  "${PRIVILEGE[@]}" test ! -e "${SOCKET}" || fail "rosclawd left its socket behind"
   SUPERVISOR_PID=""
   DAEMON_PID=""
 }
 
 cleanup() {
   if [[ -n "${DAEMON_PID}" ]]; then
-    sudo -n kill -TERM "${DAEMON_PID}" 2>/dev/null || true
+    "${PRIVILEGE[@]}" kill -TERM "${DAEMON_PID}" 2>/dev/null || true
     for _ in $(seq 1 100); do
-      if ! sudo -n kill -0 "${DAEMON_PID}" 2>/dev/null; then
+      if ! "${PRIVILEGE[@]}" kill -0 "${DAEMON_PID}" 2>/dev/null; then
         break
       fi
       sleep 0.05
     done
-    sudo -n kill -KILL "${DAEMON_PID}" 2>/dev/null || true
+    "${PRIVILEGE[@]}" kill -KILL "${DAEMON_PID}" 2>/dev/null || true
   fi
   if [[ -n "${SUPERVISOR_PID}" ]]; then
     wait "${SUPERVISOR_PID}" 2>/dev/null || true
   fi
-  sudo -n rm -rf "${WORKSPACE}" || true
+  "${PRIVILEGE[@]}" rm -rf "${WORKSPACE}" || true
 }
 trap cleanup EXIT
 
 [[ "$(uname -s)" == "Linux" ]] || fail "cross-UID acceptance requires Linux SO_PEERCRED"
-command -v sudo >/dev/null || fail "sudo is required"
+if (( EUID != 0 )); then
+  command -v sudo >/dev/null || fail "sudo is required for a non-root supervisor"
+  sudo -n true || fail "passwordless sudo is required"
+  PRIVILEGE=(sudo -n)
+fi
 SETPRIV="$(command -v setpriv)" || fail "setpriv is required"
-sudo -n true || fail "passwordless sudo is required"
 PYTHON="$(command -v "${PYTHON}")"
 [[ -x "${PYTHON}" ]] || fail "Python is not executable: ${PYTHON}"
 require_principal passwd "${DAEMON_USER}"
@@ -175,8 +179,8 @@ run_agent test ! -w "$(dirname "${IMPORT_PATH}")" || \
 
 mkdir -p "${WORKSPACE}"
 chmod 0755 "${WORKSPACE}"
-sudo -n install -d -o "${DAEMON_USER}" -g "${CLIENT_GROUP}" -m 0700 "${HOME_DIR}"
-sudo -n install -d -o "${DAEMON_USER}" -g "${CLIENT_GROUP}" -m 0750 "${RUN_DIR}"
+"${PRIVILEGE[@]}" install -d -o "${DAEMON_USER}" -g "${CLIENT_GROUP}" -m 0700 "${HOME_DIR}"
+"${PRIVILEGE[@]}" install -d -o "${DAEMON_USER}" -g "${CLIENT_GROUP}" -m 0750 "${RUN_DIR}"
 touch "${STDOUT_LOG}" "${STDERR_LOG}"
 chmod 0600 "${STDOUT_LOG}" "${STDERR_LOG}"
 
@@ -276,13 +280,16 @@ assert client.get_runtime_status()["hardware_actions_executed"] == 0
 PY
 
 LEDGER_DIR="${HOME_DIR}/state/daemon"
-run_agent test ! -r "${LEDGER_DIR}/ledger.sqlite3"
-run_agent test ! -w "${LEDGER_DIR}/ledger.sqlite3"
-run_agent test ! -r "${LEDGER_DIR}/ledger.sqlite3.anchor"
-run_agent test ! -r "${LEDGER_DIR}/ledger.key"
+for name in ledger.sqlite3 ledger.sqlite3.anchor ledger.key; do
+  file="${LEDGER_DIR}/${name}"
+  "${PRIVILEGE[@]}" test -s "${file}" || fail "missing or empty daemon file: ${name}"
+  [[ "$("${PRIVILEGE[@]}" stat -c %u "${file}")" == "${DAEMON_UID}" ]] || fail "wrong owner: ${name}"
+  run_agent test ! -r "${file}"
+  run_agent test ! -w "${file}"
+done
 run_agent test ! -w "${RUN_DIR}"
-read -r socket_mode socket_uid socket_gid < <(sudo -n stat -c '%a %u %g' "${SOCKET}")
-read -r run_mode run_uid run_gid < <(sudo -n stat -c '%a %u %g' "${RUN_DIR}")
+read -r socket_mode socket_uid socket_gid < <("${PRIVILEGE[@]}" stat -c '%a %u %g' "${SOCKET}")
+read -r run_mode run_uid run_gid < <("${PRIVILEGE[@]}" stat -c '%a %u %g' "${RUN_DIR}")
 [[ "${socket_mode}:${socket_uid}:${socket_gid}" == "660:${DAEMON_UID}:${CLIENT_GID}" ]]
 [[ "${run_mode}:${run_uid}:${run_gid}" == "750:${DAEMON_UID}:${CLIENT_GID}" ]]
 
