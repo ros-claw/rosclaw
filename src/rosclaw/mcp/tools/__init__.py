@@ -278,6 +278,8 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     """Physical history only. No document or free-text search. If a document is absent,
     report it as unknown. Supply query as an object with body_id and allowed_domains.
     For actions choose one execution domain and either action_id or episode_search.
+    To read a specific indexed hit, pair action_id with its evidence.digest_sha256
+    as expected_fact_sha256. Keep body and domain fixed.
     Preserve capability_id, fault_code and time filters. Omit episode_search.final_state
     unless explicitly requested. For newest use top_k=1. Cite hits[0].value.action_id,
     final_state, fault_code and hits[0].evidence.evidence_id directly. Only for original

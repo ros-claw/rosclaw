@@ -88,7 +88,9 @@ is unavailable or mismatched, report that the record could not be reconciled.
 Never retry without the digest or repeat the action to recover a receipt.
 
 For indexed history alone, replace `episode_search` with the selected
-`action_id` and keep body and domain fixed. The operator configures scope.
+`action_id` and set `expected_fact_sha256` to its `evidence.digest_sha256`.
+Keep body and domain fixed. The operator configures scope. Stop if the
+selected record is missing or ambiguous.
 For a PowerContext reference, set `include_powercontext: true` in the same
 query as `episode_search` (checks the first returned action) or `action_id`
 (checks that exact action). Cite `hits[].powercontext.source_id` for the original

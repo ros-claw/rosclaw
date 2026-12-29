@@ -1959,8 +1959,14 @@ class SeekDBSQLStore(StructuredStore):
 
     def read_receipt_facts(self, filters: dict[str, str]) -> list[dict]:
         """Read with a SELECT-only DB account, bypassing schema initialization."""
-        if set(filters) != {"scope_id", "body_id", "action_id", "evidence_domain"}:
+        required = {"scope_id", "body_id", "action_id", "evidence_domain"}
+        if not required <= filters.keys() <= required | {"content_hash"}:
             raise ValueError("exact receipt reads require scope, body, action and evidence domain")
+        if "content_hash" in filters and (
+            not isinstance(filters["content_hash"], str)
+            or not re.fullmatch("[0-9a-f]{64}", filters["content_hash"])
+        ):
+            raise ValueError("receipt content_hash must be a lowercase SHA-256 digest")
         return self._query_rows(self._pool.acquire, "daemon_receipt_facts", filters, None, 2)
 
     def search_receipt_facts(
@@ -2305,7 +2311,7 @@ class SeekDBSQLStore(StructuredStore):
             # SeekDB databases can default to case-insensitive text comparisons.
             exact = key in {"robot_id", "body_id", "tenant_id", "project_id", "site_id", "memory_id"}
             if table in FACT_TABLES and (
-                key.endswith("_id") or key in {"id", "evidence_domain"}
+                key.endswith("_id") or key in {"id", "evidence_domain", "content_hash"}
             ):
                 exact = True
             if key == "id" and table in {

@@ -455,6 +455,15 @@ or `final_state` only when known. For a specific hit, pass both values in
 `get_execution_receipt` unchanged to the tool of that name for an owner check
 and digest comparison. Historical records never authorize a new dispatch.
 
+An offline import and a later index rebuild can preserve two different
+projections of the same action. Keep both sources. An action ID alone is
+ambiguous in this case. To read one indexed projection, pass the selected
+hit's `evidence.digest_sha256` as `expected_fact_sha256` alongside `action_id`
+in `query_memory`. The CLI accepts `--expected-fact-sha256` with either
+`memory physical --action-id` or `memory action-receipt`. An older projection
+may differ from the current daemon export. If owner verification fails, report
+the discrepancy. Never drop the digest to force a match.
+
 The daemon exports a reviewed primary fault code on new terminal events.
 Private error text and unrecognized codes stay local. Existing ledger events
 retain their original projections and digests. A missing code or no matching

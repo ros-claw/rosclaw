@@ -135,6 +135,7 @@ class MemoryRetrievalFacade:
         action_id: str,
         evidence_domain: EvidenceDomain,
         max_bytes: int | None = None,
+        expected_fact_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Read one historical fact from a trusted, scoped data-plane connection."""
         filters = {
@@ -155,13 +156,22 @@ class MemoryRetrievalFacade:
             "expert": "task-episodic",
             "historical": True,
         }
-        rows = store.read_receipt_facts(filters)
+        selectors = filters.copy()
+        if expected_fact_sha256 is not None:
+            if not isinstance(expected_fact_sha256, str) or not re.fullmatch(
+                "[0-9a-f]{64}", expected_fact_sha256
+            ):
+                raise ValueError("expected_fact_sha256 must be a lowercase SHA-256 digest")
+            selectors["content_hash"] = expected_fact_sha256
+        rows = store.read_receipt_facts(selectors)
         if not rows:
             return {**result, "status": "FACT_NOT_FOUND"}
         if any(row.get(key) != value for row in rows for key, value in filters.items()):
             return {**result, "status": "FACT_SCOPE_MISMATCH"}
         if len(rows) != 1:
             return {**result, "status": "FACT_AMBIGUOUS"}
+        if expected_fact_sha256 is not None and rows[0].get("content_hash") != expected_fact_sha256:
+            return {**result, "status": "FACT_DIGEST_MISMATCH"}
         return {**result, **receipt_match(rows[0], max_bytes=max_bytes)}
 
     def compare_body_history(
@@ -173,6 +183,7 @@ class MemoryRetrievalFacade:
         action_id: str,
         evidence_domain: EvidenceDomain,
         live_body_state: dict[str, Any],
+        expected_fact_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Compare authenticated historical evidence with a separately read Body identity."""
         history = self.retrieve_action_receipt(
@@ -181,6 +192,7 @@ class MemoryRetrievalFacade:
             body_id=body_id,
             action_id=action_id,
             evidence_domain=evidence_domain,
+            expected_fact_sha256=expected_fact_sha256,
         )
         result = {
             "schema_version": "rosclaw.memory-body-history.v1",

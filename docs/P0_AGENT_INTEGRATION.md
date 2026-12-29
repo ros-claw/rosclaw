@@ -166,6 +166,11 @@ domain with each query. For example, to find timed-out navigation without
 a known action ID, set `episode_search` to
 `{"capability_id":"limo.navigate_to_pose","final_state":"TIMED_OUT"}`.
 The result identifies historical candidate receipts within the selected window.
+To retrieve one indexed hit, pair its `value.action_id` with
+`expected_fact_sha256` from its `evidence.digest_sha256` in the same body and
+domain. This can distinguish historical projections across an upgrade.
+When the source is uncertain, report the ambiguity. Do not guess a digest or
+fall back to another source. Owner checks still use `get_execution_receipt`.
 
 Recording discovery counts each sealed recording once within its candidate
 window. A conflicting digest for the same recording ID invalidates the

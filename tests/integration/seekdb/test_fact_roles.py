@@ -215,7 +215,10 @@ def test_site_roles_reject_cross_scope_sql_and_cannot_rebind(
 def test_exact_receipt_isolation(roles, fault):
     """Only one intact fact from the scoped reader can identify a historical action."""
     from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+    from rosclaw.kernel.contracts import RECEIPT_SCHEMA_VERSION
+    from rosclaw.memory.physical_receipt import _read_batch
     from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+    from rosclaw_receipts.physical import ReceiptLocator
 
     admin, base, site, owner, _, reader, url = roles
     assert _dispatch(["db", "fact-views", "--database", site, "--scope", "Lab"]) == 0
@@ -225,12 +228,19 @@ def test_exact_receipt_isolation(roles, fault):
     write = SeekDBSQLStore(url(owner, base))
     read = SeekDBSQLStore(url(reader, site))
 
-    def retrieve(action):
-        query = PhysicalMemoryQuery(body_id="body", action_id=action, allowed_domains=[domain])
+    def retrieve(action, digest=None):
+        query = PhysicalMemoryQuery(
+            body_id="body", action_id=action, allowed_domains=[domain], expected_fact_sha256=digest
+        )
         return facade.retrieve_physical(query, store=read, trusted_scope_id="Lab")
 
     def fact(action, sequence, source="a" * 64):
-        payload = {"action_id": action, "body_id": "body", "evidence_domain": domain}
+        payload = {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "action_id": action, "body_id": "body", "evidence_domain": domain,
+            "capability_id": "test.slide", "mode": domain, "evidence_level": "SYNTHETIC",
+            "final_state": "COMPLETED", "acknowledgement_stage": "TASK_VERIFIED",
+        }
         return receipt_fact("Lab", source, sequence, "2026-12-01T00:00:00Z", payload)
 
     try:
@@ -246,7 +256,9 @@ def test_exact_receipt_isolation(roles, fault):
                 f"CREATE VIEW {site}.{table} AS {source} UNION ALL {source} WHERE action_id='target'"
             )
         elif fault == "second-source":
-            assert write.write_receipt_fact(fact("target", 1, "b" * 64)) != target["id"]
+            versions = [target, fact("target", 1, "b" * 64), fact("target", 1, "c" * 64)]
+            for row in versions[1:]:
+                assert write.write_receipt_fact(row) != target["id"]
         else:
             broken = dict(target, content_hash="0" * 64)
             with pytest.raises(ValueError):
@@ -262,6 +274,33 @@ def test_exact_receipt_isolation(roles, fault):
         reason = "FACT_INTEGRITY_ERROR" if fault.startswith("damaged") else "FACT_AMBIGUOUS"
         assert out["status"] == "ABSTAIN" and out["omissions"] == {"task-episodic": reason}
         assert not out["hits"] and not out["authorization_granted"]
+        # Filter before LIMIT 2. Pinned duplicates and invalid rows still fail closed.
+        def locator(digest):
+            return ReceiptLocator(
+                body_id="body", action_id="target", evidence_domain=domain, digest_sha256=digest,
+            )
+
+        if fault == "second-source":
+            for version in versions:
+                pinned = retrieve("target", version["content_hash"])
+                (match,) = pinned["hits"]
+                assert match["evidence"]["evidence_id"] == version["id"]
+                assert not pinned["authorization_granted"]
+            batch = [locator(row["content_hash"]) for row in [*versions, control]]
+            results = _read_batch(read, "Lab", batch)
+            assert [r.evidence_id if r else None for r in results] == [
+                *(row["id"] for row in versions), None
+            ]
+            assert _read_batch(read, "Other", batch) == [None] * 4
+        else:
+            digest = "0" * 64 if fault.startswith("damaged") else target["content_hash"]
+            pinned = retrieve("target", digest)
+            assert pinned["omissions"] == {"task-episodic": reason}
+            assert not pinned["hits"]
+            assert _read_batch(read, "Lab", [locator(digest)]) == [None]
+        missing = retrieve("target", control["content_hash"])
+        assert missing["omissions"] == {"task-episodic": "FACT_NOT_FOUND"}
+        assert not missing["hits"]
         neighbour = retrieve("control")
         (hit,) = neighbour["hits"]
         assert hit["evidence"]["evidence_id"] == control["id"]

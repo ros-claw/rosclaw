@@ -81,11 +81,9 @@ def _read_batch(
             body_id=locator.body_id,
             action_id=locator.action_id,
             evidence_domain=locator.evidence_domain,
+            expected_fact_sha256=locator.digest_sha256,
         )
-        if (
-            report["status"] != "FOUND"
-            or report["evidence"]["digest_sha256"] != locator.digest_sha256
-        ):
+        if report["status"] != "FOUND":
             results.append(None)
             continue
         results.append(HistoricalReceipt.from_history(report))

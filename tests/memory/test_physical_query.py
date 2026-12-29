@@ -77,6 +77,36 @@ def _live(**changes):
     }
 
 
+def test_exact_receipt_pin_is_not_an_authority_or_a_search_selector():
+    facts = Facts()
+    digest = facts.receipt["content_hash"]
+    pin = _query(expected_fact_sha256=digest)
+    report = _retrieve(pin, facts)
+    (hit,) = report["hits"]
+    assert hit["evidence"]["digest_sha256"] == digest
+    assert hit["get_execution_receipt"]["expected_fact_sha256"] == digest
+    assert not hit["usable_for_real_execution"] and not report["authorization_granted"]
+
+    for change in ({"body_id": "other"}, {"allowed_domains": ["SHADOW"]}, {"action_id": "other"}):
+        wrong = _retrieve(_query(expected_fact_sha256=digest, **change), facts)
+        assert wrong["omissions"] == {"task-episodic": "FACT_SCOPE_MISMATCH"}
+    wrong = _retrieve(pin, facts, scope="other")
+    assert wrong["omissions"] == {"task-episodic": "FACT_SCOPE_MISMATCH"}
+    # A reader ignoring the SQL predicate cannot substitute a different valid record.
+    mismatch = _retrieve(_query(expected_fact_sha256="0" * 64), facts)
+    assert mismatch["omissions"] == {"task-episodic": "FACT_DIGEST_MISMATCH"}
+    assert not mismatch["hits"] and digest not in json.dumps(mismatch)
+    assert len(facts.reads) == 6
+    facts.receipt["receipt"]["body_snapshot_hash"] = "edited"
+    assert _retrieve(pin, facts)["omissions"] == {"task-episodic": "FACT_INTEGRITY_ERROR"}
+
+    for invalid in (digest.upper(), digest[:63], " " + digest, digest + "\n", 1, "", False):
+        with pytest.raises(ValueError):
+            _query(expected_fact_sha256=invalid)
+    with pytest.raises(ValueError):
+        _query(action_id=None, compare_current_body=True, expected_fact_sha256=digest)
+
+
 def test_body_comparison_reuses_one_fact_and_reports_current_version():
     facts = Facts()
     report = _retrieve(_query(compare_current_body=True), facts, current_body=_live)
@@ -263,6 +293,12 @@ def test_cli_binds_scope_from_operator_and_does_not_query_embeddings(monkeypatch
     result = json.loads(capsys.readouterr().out)
     assert result["scope_id"] == "site-a"
     assert result["hits"][0]["evidence"]["evidence_id"] == facts.receipt["id"]
+    digest = result["hits"][0]["evidence"]["digest_sha256"]
+    for command in (argv, ["memory", "action-receipt", *argv[3:]]):
+        assert _dispatch([*command, "--expected-fact-sha256", digest]) == 0
+        assert digest in capsys.readouterr().out
+        assert _dispatch([*command, "--expected-fact-sha256", "0" * 64]) == 1
+        assert "FACT_DIGEST_MISMATCH" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -653,6 +689,17 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     assert found["data"]["status"] == "FOUND"
     assert found["data"]["hits"][0]["usable_for_real_execution"] is False
 
+    digest = found["data"]["hits"][0]["evidence"]["digest_sha256"]
+    request = _query().model_dump(mode="json")
+    pinned = json.loads(await query_memory(query={**request, "expected_fact_sha256": digest}))
+    assert pinned["ok"] and pinned["data"]["hits"] == found["data"]["hits"]
+    wrong = json.loads(await query_memory(query={**request, "expected_fact_sha256": "0" * 64}))
+    assert wrong["data"]["status"] == "ABSTAIN" and not wrong["data"]["hits"]
+    invalid = json.loads(await query_memory(query={**request, "expected_fact_sha256": "invalid"}))
+    assert invalid["error"]["code"] == "PHYSICAL_MEMORY_QUERY_INVALID"
+    assert facts.reads == ["receipt"] * 3
+    facts.reads.clear()
+
     for domains in (["UNKNOWN"], ["UNKNOWN", "FIXTURE", "REPLAY", "SHADOW"]):
         query = {
             "allowed_domains": domains,
@@ -684,7 +731,7 @@ async def test_harness_physical_query_uses_operator_scope(monkeypatch, tmp_path)
     assert unconfigured["ok"] is False
     assert unconfigured["error"]["code"] == "MEMORY_SCOPE_NOT_CONFIGURED"
     assert unconfigured["usable_for_real_execution"] is False
-    assert facts.reads == ["receipt", "receipt"]
+    assert facts.reads == ["receipt"]
 
 
 def test_episode_discovery_requires_no_action_id_and_preserves_scope():

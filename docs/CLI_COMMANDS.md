@@ -293,6 +293,12 @@ restricted to the deployment's authorized receipt records. This command reads
 the historical receipt by exact identity and returns its digest and source
 revision. For live action status, use `rosclaw daemon action-status`.
 
+If more than one source recorded the same scoped action, an unqualified
+read returns `FACT_AMBIGUOUS`. To read one selected history hit, pass its
+`evidence.digest_sha256` as `--expected-fact-sha256` to `memory action-receipt`
+or `memory physical --action-id`. Keep the original body and domain. The reader
+requires one intact matching record and never retries without the digest.
+
 `memory procedure` reads the active ContactPush simulation release with the
 deployment's pinned registry and role keys. It reports the exact release
 receipt and generation. Run `rosclaw memory procedure --help` for the registry

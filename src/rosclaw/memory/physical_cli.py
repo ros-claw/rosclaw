@@ -71,6 +71,7 @@ def cmd_memory_action_receipt(args: argparse.Namespace) -> int:
             "trusted_scope_id": scope,
             "body_id": args.body,
             "action_id": args.action_id,
+            "expected_fact_sha256": getattr(args, "expected_fact_sha256", None),
             "evidence_domain": args.domain,
         }
         if getattr(args, "compare_current_body", False):
@@ -106,6 +107,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
             allowed_domains=args.domain,
             purpose=args.purpose,
             action_id=args.action_id,
+            expected_fact_sha256=getattr(args, "expected_fact_sha256", None),
             include_powercontext=args.include_powercontext,
             episode_search=(
                 EpisodeSearch.model_validate_json(args.episode_search)
@@ -355,6 +357,8 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
         "action-receipt", help="Read a scoped historical action receipt"
     )
     p.add_argument("action_id")
+    pin_help = "Select the exact indexed action using evidence.digest_sha256 from a history hit"
+    p.add_argument("--expected-fact-sha256", help=pin_help)
     p.add_argument("--body", required=True)
     p.add_argument("--domain", choices=list(EvidenceDomain), required=True)
     p.add_argument(
@@ -369,6 +373,7 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     p.add_argument("--domain", action="append", choices=[*EvidenceDomain, "UNKNOWN"], required=True)
     p.add_argument("--purpose", choices=["DIAGNOSIS", "HISTORY", "PLAN"], default="DIAGNOSIS")
     p.add_argument("--action-id")
+    p.add_argument("--expected-fact-sha256", help=pin_help)
     p.add_argument(
         "--include-powercontext",
         action="store_true",

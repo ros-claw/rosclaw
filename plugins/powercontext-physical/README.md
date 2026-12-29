@@ -91,6 +91,8 @@ and single direct Source. It excludes replacements, merged records and
 derived artifacts. Exact ID search checks the selected receipts against
 SeekDB in one read batch (at most 16 locators, three seconds for the
 reader). The reader receives only body, action, domain and expected digest.
+The digest selects one exact source when several projections share an action
+ID. A latest-action search still requires an unambiguous action and timestamp.
 Missing, ambiguous or changed facts are omitted. An unavailable reader
 supplies no passage. For deployment checks only, exact searches with
 `mode` set to `verify` require both body and domain filters. If the reader

@@ -521,6 +521,7 @@ def _read_receipt(
         body_id=query.body_id,
         action_id=action_id,
         evidence_domain=EvidenceDomain(domain),
+        expected_fact_sha256=query.expected_fact_sha256,
         max_bytes=query.max_bytes,
     )
 
