@@ -164,3 +164,82 @@ async def test_daemon_projection_keeps_real_file_replay_historical(tmp_path):
             project_robot_state(runtime, "another-body")
     finally:
         runtime.stop()
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        '{"robot_id":"recorded","timestamp":1}',
+        '{"robot_id":"recorded","timestamp":1,"source":null}',
+        '{"robot_id":"recorded","timestamp":1,"source":["odom"]}',
+        '{"robot_id":"recorded","timestamp":1,"source":"unknown"}',
+        '{"robot_id":"recorded","timestamp":1,"source":"sense:degraded"}',
+        '{"robot_id":"recorded","timestamp":1,"source":"file_replay:empty"}',
+        '{"robot_id":"recorded","source":"odom"}',
+        '{"robot_id":"recorded","timestamp":false,"source":"odom"}',
+        '{"robot_id":"recorded","timestamp":-1,"source":"odom"}',
+        '{"timestamp":0,"source":"odom"}',
+        '{"robot_id":"recorded","timestamp":1,"source":"mock","source":"odom"}',
+        '{"robot_id":"recorded","timestamp":1,"source":"odom","raw":{"x_m":1e400}}',
+    ],
+)
+def test_file_replay_cannot_manufacture_provenance_from_defaults(tmp_path, row):
+    from rosclaw.contracts.observation import observation_kind
+
+    path = tmp_path / "incomplete.jsonl"
+    path.write_text(row)
+    state = FileReplayCollector(str(path), robot_id="recorded").collect()
+    assert observation_kind(state.source) == "unavailable"
+    assert "replay" not in state.raw
+
+
+def test_replay_keeps_explicit_zero_time_and_invalid_frame_position(tmp_path):
+    from rosclaw.contracts.observation import observation_kind
+
+    path = tmp_path / "demo.jsonl"
+    rows = [
+        {"robot_id": "r", "timestamp": 0, "source": "mock:demo"},
+        {"robot_id": "r", "source": "recorded:odom"},
+        {"robot_id": "r", "timestamp": 2, "source": "odom", "raw": {"replay": {}}},
+        {"robot_id": "r", "timestamp": 3, "source": "recorded:Camera 2"},
+    ]
+    path.write_text("\n".join(map(json.dumps, rows)))
+    replay = FileReplayCollector(str(path))
+    first = replay.collect()
+    assert first.timestamp == 0 and first.source == "file_replay:mock:demo"
+    assert first.raw["replay"]["original_source"] == "mock:demo"
+    for _ in range(2):
+        replay.step()
+        assert observation_kind(replay.collect().source) == "unavailable"
+    replay.step()
+    assert replay.collect().timestamp == 3
+    assert replay.collect().source == "file_replay:recorded:Camera 2"
+
+
+@pytest.mark.parametrize("robot_id", ["unknown", "  ", " robot", "robot\n", "robot\x00"])
+def test_replay_requires_an_explicit_recording_identity(tmp_path, robot_id):
+    from rosclaw.contracts.observation import observation_kind
+
+    path = tmp_path / "unbound.jsonl"
+    path.write_text(json.dumps({"robot_id": robot_id, "source": "odom", "timestamp": 0}))
+    assert observation_kind(FileReplayCollector(str(path)).collect().source) == "unavailable"
+
+
+def test_invalid_jsonl_rows_keep_their_own_step_and_never_relabel_a_frame(tmp_path):
+    from rosclaw.contracts.observation import observation_kind
+
+    path = tmp_path / "sequence.jsonl"
+    first = {"robot_id": "r", "source": "odom", "timestamp": 0, "raw": {"x_m": 1.0}}
+    last = {**first, "timestamp": 7}
+    path.write_bytes(
+        json.dumps(first).encode() + b'\n\n{"missing":\n\xff\n' + json.dumps(last).encode()
+    )
+    collector = FileReplayCollector(str(path))
+    assert collector.collect().timestamp == 0
+    for _ in range(2):
+        collector.step()
+        assert observation_kind(collector.collect().source) == "unavailable"
+    collector.step()
+    assert collector.collect().timestamp == 7
+    collector.step()
+    assert collector.collect().timestamp == 0

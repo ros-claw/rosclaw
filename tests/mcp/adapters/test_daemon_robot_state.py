@@ -222,6 +222,11 @@ async def test_shadow_origin_requires_an_explicit_reference_before_submission(
 @pytest.mark.parametrize(
     "source,mode,robot_id",
     [
+        ("FILE_REPLAY:demo", "live", "rh56-test"),
+        ("Mock:normal", "live", "rh56-test"),
+        ("file_replay:unknown", "replay", "rh56-test"),
+        ("file_replay:file_replay:empty", "replay", "rh56-test"),
+        ("file_replay:mock:stub", "replay", "rh56-test"),
         ("file_replay:demo", "live", "rh56-test"),
         ("file_replay:demo", "stale", "rh56-test"),
         ("hardware:demo", "replay", "rh56-test"),
@@ -366,6 +371,11 @@ async def test_original_state_and_provenance_over_authenticated_socket(
         ("unconfigured", "unconfigured", "STATE_PROVENANCE_UNAVAILABLE"),
         ("file_replay:empty", "file_replay", "STATE_PROVENANCE_UNAVAILABLE"),
         ("ros2:stub", "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
+        ("ros2:STUB", "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
+        ("file_replay :sensor", "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
+        ("sensor:\x00sample", "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
+        ("FILE_REPLAY:recorded", "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
+        ("UNKNOWN", "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
         ("unknown", "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
         (None, "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
         ([], "ros2", "STATE_PROVENANCE_UNAVAILABLE"),
@@ -526,7 +536,8 @@ async def test_harness_mcp_tools_hide_process_identity_while_sdk_retains_socket_
 
     from rosclaw.mcp.tools import ToolSession, get_robot_state, list_body_capabilities, tool_session
 
-    rpc, runtime, _, _ = daemon_client
+    rpc, runtime, _, daemon = daemon_client
+    monkeypatch.setattr(daemon.service, "_receipt_feed_scope", "private-workspace")
     runtime._sense = sense()
     client = RuntimeClient(
         project_root=tmp_path,
@@ -546,6 +557,10 @@ async def test_harness_mcp_tools_hide_process_identity_while_sdk_retains_socket_
             assert original["daemon_peer"]["uid"] >= 0
             result = json.loads(await tool())["data"]
             assert "daemon_peer" not in result
+            if tool is list_body_capabilities:
+                assert original["receipt_feed_scope"] == "private-workspace"
+                assert "receipt_feed_scope" not in result
+                assert "private-workspace" not in json.dumps(result)
             assert result["daemon_instance_id"] == original["daemon_instance_id"]
     finally:
         tool_session.reset(token)
@@ -596,6 +611,8 @@ async def test_emergency_response_keeps_stop_evidence_and_private_socket_identit
         ("source", " mock:normal"),
         ("source", "file_replay"),
         ("source", "file_replay: "),
+        ("raw", ["unexpected"]),
+        ("raw", None),
         ("timestamp", False),
         ("timestamp", None),
         ("timestamp", -1),
@@ -783,14 +800,24 @@ async def test_diagnostic_expires_while_waiting_for_event_loop(tmp_path, monkeyp
         rpc.get_robot_state.assert_called_with(wait_for_first_sec=0)
 
 
-@pytest.mark.parametrize("stale,changed", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "stale,changed,feed_scope",
+    [
+        (False, False, "site"),
+        (True, False, "site"),
+        (False, True, "site"),
+        (False, False, None),
+        (False, False, "other-site"),
+    ],
+)
 async def test_memory_replay_comparison_uses_daemon_freshness_and_binding(
-    daemon_client, monkeypatch, stale, changed
+    daemon_client, monkeypatch, stale, changed, feed_scope
 ):
     from rosclaw.daemon.receipt_feed import receipt_fact
     from rosclaw.mcp.tools import _query_physical_memory
 
     rpc, runtime, _, daemon = daemon_client
+    monkeypatch.setattr(daemon.service, "_receipt_feed_scope", feed_scope)
     if changed:
         monkeypatch.setattr(daemon.service, "_check_binding", Mock(side_effect=ValueError))
     runtime._sense = sense("file_replay:trajectory", stale=stale, collector="file_replay")
@@ -810,10 +837,63 @@ async def test_memory_replay_comparison_uses_daemon_freshness_and_binding(
         "body_id": "rh56-test", "action_id": "past", "allowed_domains": ["REPLAY"],
         "compare_current_body": True,
     })
+    assert report["authorization_granted"] is False
+    assert report["usable_for_real_execution"] is False
+    assert report["hits"][0]["value"]["action_id"] == "past"
     live = report["current_body"]
+    if feed_scope == "other-site":
+        assert live is None
+        assert "other-site" not in json.dumps(report)
+        assert report["omissions"]["body"] == "CURRENT_BODY_SCOPE_MISMATCH"
+        assert "compatibility" not in report["hits"][0]
+        return
     assert live["is_stale"] is stale
     assert live["binding_current"] is (not changed)
-    assert report["usable_for_real_execution"] is False
-    expected = "CURRENT_OBSERVATION_UNAVAILABLE" if stale or changed else "MATCH"
+    expected = (
+        "CURRENT_OBSERVATION_UNAVAILABLE" if stale or changed or feed_scope is None else "MATCH"
+    )
     assert report["hits"][0]["compatibility"] == expected
-    assert report["authorization_granted"] is False
+
+
+@pytest.mark.parametrize(
+    "source,metadata",
+    [
+        ("file_replay:odom", {"original_source": "mock:test"}),
+        ("file_replay:odom", {}),
+        ("file_replay:odom", None),
+        ("hardware:fixture", {"original_source": "odom"}),
+    ],
+)
+async def test_replay_origins_cannot_disagree_with_the_wire_label(
+    daemon_client, tmp_path, monkeypatch, source, metadata
+):
+    client = mcp(daemon_client, tmp_path, monkeypatch, sense(source))
+    try:
+        reply = await client.get_robot_state()
+        reply["body_state"]["raw"]["replay"] = metadata
+        monkeypatch.setattr(client._daemon_client, "get_robot_state", lambda: reply)
+        with pytest.raises(MCPError) as error:
+            await client.get_robot_state()
+        assert error.value.code == "STATE_PROVENANCE_UNAVAILABLE"
+    finally:
+        await client.aclose()
+
+
+def test_memory_read_preserves_daemon_scope_across_socket(daemon_client, monkeypatch):
+    from rosclaw.memory.physical_cli import _read_current_body
+
+    rpc, runtime, _, daemon = daemon_client
+    runtime._sense = sense("file_replay:odom", collector="file_replay")
+    runtime.robot_pack_status = {
+        "instance_id": "rh56-test",
+        "body_snapshot_hash": "body-recorded",
+        "safety": {"actuation": "forbidden"},
+    }
+    monkeypatch.setattr("rosclaw.daemon.client.DaemonClient", lambda **_: rpc)
+    monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "other-site")
+    assert _read_current_body(timeout_sec=1)["observation_comparable"] is False
+    monkeypatch.setattr(daemon.service, "_receipt_feed_scope", "site-a")
+    assert rpc.get_capability_inventory()["receipt_feed_scope"] == "site-a"
+    live = _read_current_body(timeout_sec=1)
+    assert live["scope_id"] == "site-a"
+    assert live["evidence_domain"] == "REPLAY"

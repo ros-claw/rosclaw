@@ -44,6 +44,7 @@ from .native_retriever import (
 from .physical import (
     PhysicalFactReader,
     PhysicalMemoryQuery,
+    body_in_scope,
     comparable_observation,
     receipt_match,
     retrieve_physical,
@@ -185,7 +186,9 @@ class MemoryRetrievalFacade:
             "schema_version": "rosclaw.memory-body-history.v1",
             "expert": "body",
             "status": history["status"],
-            "current_body_state": live_body_state,
+            "current_body_state": (
+                live_body_state if body_in_scope(live_body_state, trusted_scope_id) else None
+            ),
             "historical_body_state": None,
             "compatibility": "HISTORY_UNAVAILABLE",
         }
@@ -209,6 +212,8 @@ class MemoryRetrievalFacade:
 
     @staticmethod
     def body_history_compatibility(history: dict[str, Any], live: dict[str, Any]) -> str:
+        if not body_in_scope(live, history["scope_id"]):
+            return "CURRENT_BODY_SCOPE_MISMATCH"
         revision = history["value"].get("body_snapshot_hash")
         active_revision = live.get("body_snapshot_hash")
         active_domain = live.get("evidence_domain")

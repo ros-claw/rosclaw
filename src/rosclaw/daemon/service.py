@@ -613,6 +613,8 @@ class DaemonControlPlane:
         return {
             "schema_version": "rosclaw.capability_inventory.v1",
             "inventory_owner": "rosclawd",
+            # This scope belongs to the daemon's receipt publisher, never the reader.
+            "receipt_feed_scope": self._receipt_feed_scope,
             "daemon_instance_id": self._instance_id,
             "robot_id": str(getattr(getattr(self.runtime, "config", None), "robot_id", "")),
             "body": body,

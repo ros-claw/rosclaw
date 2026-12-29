@@ -1080,6 +1080,14 @@ def test_conflicting_episode_identity_returns_no_history():
         {"binding_current": None},
         {"is_stale": None},
         {"source": "unknown"},
+        {"source": "UNKNOWN"},
+        {"source": "FILE_REPLAY:odom"},
+        {"source": "sensor:STUB"},
+        {"source": "sense:Degraded"},
+        {"source": "sensor:\x00odom"},
+        {"source": "sensor::odom"},
+        {"source": "ros1:limo_scan"},
+        {"source": "ros1:limo_diagnostics"},
     ],
 )
 def test_comparison_requires_consistent_observation_on_both_routes(change):
@@ -1174,3 +1182,93 @@ def test_recording_streams_with_a_repeated_body_never_enter_memory(tmp_path):
     result = _retrieve(query, facts, recordings_root=tmp_path)
     assert not result["hits"]
     assert result["expert_status"]["recording"] == "RECORDING_INVALID"
+
+
+@pytest.mark.parametrize("scope", ["site-b", "site-A", "", None])
+@pytest.mark.parametrize("discovery", [False, True])
+def test_current_body_with_conflicting_scope_is_not_compared_or_returned(scope, discovery):
+    facts = Facts()
+    live = _live(
+        scope_id=scope,
+        source="mock:other-site",
+        age_ms=0,
+        is_stale=False,
+        body_snapshot_hash="revision-old",
+        binding_current=True,
+    )
+    direct = build_retrieval_facade().compare_body_history(
+        facts,
+        trusted_scope_id="site-a",
+        body_id="limo-a",
+        action_id="navigation-1",
+        evidence_domain="FIXTURE",
+        live_body_state=live,
+    )
+    facts.search_receipt_facts = lambda *a, **kw: [facts.receipt]
+    params = {"action_id": None, "episode_search": {}} if discovery else {}
+    routed = _retrieve(_query(compare_current_body=True, **params), facts, current_body=lambda: live)
+    assert routed["expert_status"]["body"] == "CURRENT_BODY_SCOPE_MISMATCH"
+    assert routed["current_body"] is None
+    assert "mock:other-site" not in json.dumps(routed)
+    assert direct["current_body_state"] is None
+    assert "mock:other-site" not in json.dumps(direct)
+    assert direct["compatibility"] == "CURRENT_BODY_SCOPE_MISMATCH"
+    assert direct["historical_body_state"]["action_id"] == "navigation-1"
+    assert "compatibility" not in routed["hits"][0]
+
+
+@pytest.mark.parametrize(
+    "domain,state,source,expected",
+    [
+        ("FIXTURE", "live", "mock:camera", "MATCH"),
+        ("HARDWARE", "live", "mock:camera", "CURRENT_OBSERVATION_UNAVAILABLE"),
+        ("HARDWARE", "live", "FILE_REPLAY:odom", "CURRENT_OBSERVATION_UNAVAILABLE"),
+        ("HARDWARE", "live", "ros1:limo_scan", "CURRENT_OBSERVATION_UNAVAILABLE"),
+        ("HARDWARE", "live", "sensor:odom", "MATCH"),
+        ("REPLAY", "replay", "file_replay:odom", "MATCH"),
+        ("REPLAY", "replay", "file_replay:unknown", "CURRENT_OBSERVATION_UNAVAILABLE"),
+        ("REPLAY", "live", "sensor:odom", "CURRENT_OBSERVATION_UNAVAILABLE"),
+        ("SIMULATION", "live", "sensor:sim", "MATCH"),
+        ("SHADOW", "live", "mock:camera", "CURRENT_OBSERVATION_UNAVAILABLE"),
+    ],
+)
+def test_body_comparison_agrees_across_domains_without_granting_execution(
+    domain, state, source, expected
+):
+    facts = Facts()
+    facts.receipt = receipt_fact(
+        "site-a", "a" * 64, 2, "2026-12-01T12:00:00+00:00",
+        {
+            "action_id": "navigation-1",
+            "body_id": "limo-a",
+            "body_snapshot_hash": "revision-old",
+            "evidence_domain": domain,
+        },
+    )
+    live = _live(
+        scope_id="site-a",
+        source=source,
+        age_ms=0,
+        is_stale=False,
+        evidence_domain=domain,
+        observation_state=state,
+        body_snapshot_hash="revision-old",
+        binding_current=True,
+    )
+    direct = build_retrieval_facade().compare_body_history(
+        facts,
+        trusted_scope_id="site-a",
+        body_id="limo-a",
+        action_id="navigation-1",
+        evidence_domain=domain,
+        live_body_state=live,
+    )
+    report = _retrieve(
+        _query(compare_current_body=True, allowed_domains=[domain]),
+        facts,
+        current_body=lambda: live,
+    )
+    (hit,) = report["hits"]
+    assert direct["compatibility"] == hit["compatibility"] == expected
+    assert direct["historical_body_state"]["usable_for_real_execution"] is False
+    assert hit["usable_for_real_execution"] is report["authorization_granted"] is False

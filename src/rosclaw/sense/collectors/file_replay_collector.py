@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
-from typing import Any
 
+from rosclaw.contracts.observation import observation_provenance
 from rosclaw.sense.collectors.base import BodyStateCollector
 from rosclaw.sense.schemas import BodyState
+from rosclaw.utils.files import parse_json_object
 
 logger = logging.getLogger("rosclaw.sense.collectors.file_replay")
 
@@ -16,9 +16,8 @@ logger = logging.getLogger("rosclaw.sense.collectors.file_replay")
 class FileReplayCollector(BodyStateCollector):
     """Replay BodyState snapshots from a JSONL file.
 
-    This is a stub for Phase 1.  It supports reading the latest snapshot from
-    a JSONL file and will be extended with timestamp-based playback, speed
-    control, and single-step ticks in a follow-up.
+    Each nonempty row occupies one step. Malformed rows stay unavailable at
+    their recorded position and never inherit defaults from another sample.
     """
 
     name = "file_replay"
@@ -26,37 +25,40 @@ class FileReplayCollector(BodyStateCollector):
     def __init__(self, replay_path: str | None = None, robot_id: str = "unknown"):
         self.replay_path = replay_path
         self.robot_id = robot_id
-        self._frames: list[dict[str, Any]] = []
+        self._frames: list[bytes] = []
         self._index = 0
 
     def _load(self) -> None:
         if self.replay_path is None or self._frames:
             return
         try:
-            with open(self.replay_path, encoding="utf-8") as f:
-                self._frames = [json.loads(line) for line in f if line.strip()]
+            with open(self.replay_path, "rb") as stream:
+                self._frames = [line for line in stream if line.strip()]
         except FileNotFoundError:
             logger.warning("Replay file not found: %s", self.replay_path)
-        except json.JSONDecodeError as e:
-            logger.warning("Failed to parse replay file %s: %s", self.replay_path, e)
+
+    def _unavailable(self) -> BodyState:
+        return BodyState(robot_id=self.robot_id, timestamp=time.time(), source="file_replay:empty")
 
     def collect(self) -> BodyState:
-        """Return the current replay frame or a fallback unknown state."""
+        """Preserve explicit recording identity and time, including time zero."""
         self._load()
         if not self._frames:
-            return BodyState(
-                robot_id=self.robot_id,
-                timestamp=time.time(),
-                source="file_replay:empty",
-            )
-        frame = self._frames[self._index % len(self._frames)]
-        state = BodyState.from_dict(frame)
-        # Reading a historical frame is not a new sensor observation. Keep its
-        # original timestamp and mark replay separately from that source.
-        original_source = state.source
-        state.source = f"file_replay:{original_source}"
+            return self._unavailable()
+        try:
+            frame = parse_json_object(self._frames[self._index % len(self._frames)])
+            original_source = frame.get("source")
+            raw = frame.get("raw", {})
+            if not isinstance(original_source, str) or not isinstance(raw, dict) or "replay" in raw:
+                return self._unavailable()
+            frame["source"] = f"file_replay:{original_source}"
+            if not observation_provenance(frame, frame.get("robot_id"), replay=True):
+                return self._unavailable()
+            state = BodyState.from_dict(frame)
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            return self._unavailable()
         state.raw = {
-            **state.raw,
+            **raw,
             "replay": {"original_source": original_source, "replayed_at": time.time()},
         }
         return state

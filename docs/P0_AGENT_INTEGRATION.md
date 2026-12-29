@@ -183,6 +183,17 @@ must confirm its binding and provide a non-stale observation with a valid
 age and consistent source. Older daemons that omit these fields cannot
 establish a match. A REPLAY match applies only to recorded evidence.
 Live ROS sources with no execution domain remain unclassified.
+
+The daemon supplies its receipt feed scope to the local memory reader over
+the authenticated socket. A different scope yields
+`CURRENT_BODY_SCOPE_MISMATCH` and omits the current body. The CLI and MCP
+cannot establish a match from an older or unscoped daemon. A trusted SDK
+provider that supplies its own observations must bind them to the requested
+site or include an explicit `scope_id` for comparison. The agent tool does
+not accept a scope override or expose the daemon's configured feed scope.
+Missing recording timestamps and malformed source labels make a replay
+frame unavailable. An explicit timestamp of zero remains valid for replay.
+
 Keep the historical receipt for diagnosis even when comparison fails.
 No match grants authority to execute an action.
 

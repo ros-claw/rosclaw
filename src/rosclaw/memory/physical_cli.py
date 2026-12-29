@@ -30,9 +30,13 @@ def _read_current_body(*, timeout_sec: float) -> dict[str, Any]:
         inventory = DaemonClient(timeout_sec=timeout_sec).get_capability_inventory()
         body = inventory["body"]
         observation = inventory["observation"]
-        if inventory.get("inventory_owner") == "rosclawd" and body.get("configured"):
+        if inventory.get("inventory_owner") == "rosclawd" and body.get("configured") is True:
+            # Older or unscoped daemons can still describe the body, but cannot
+            # establish that its observation belongs to this site's history.
+            scope = inventory.get("receipt_feed_scope")
             # Sense does not classify live ROS sources by execution domain.
             return {
+                **({"scope_id": scope} if scope is not None else {"observation_comparable": False}),
                 "body_id": body.get("instance_id"),
                 "body_snapshot_hash": body.get("body_snapshot_hash"),
                 "evidence_domain": "REPLAY" if observation["state"] == "replay" else None,

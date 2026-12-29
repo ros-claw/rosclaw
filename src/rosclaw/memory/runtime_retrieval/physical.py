@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.observation import (
+    DIAGNOSTIC_SOURCES,
     observation_age_valid,
     observation_kind,
     valid_replay_source,
@@ -439,19 +440,25 @@ def comparable_observation(value: dict[str, Any]) -> bool:
     if domain == "REPLAY":
         return value.get("observation_state") == "replay" and valid_replay_source(source)
     kind = observation_kind(source)
-    if value.get("observation_state") != "live":
+    if value.get("observation_state") != "live" or source in DIAGNOSTIC_SOURCES:
         return False
     return kind == "unverified" or (kind == "synthetic" and domain == "FIXTURE")
 
 
+def body_in_scope(value: dict[str, Any], trusted_scope_id: str) -> bool:
+    """Local providers may already be scoped. An explicit scope must always agree."""
+    return "scope_id" not in value or value["scope_id"] == trusted_scope_id
+
+
 def _load_current_body(
     query: PhysicalMemoryQuery,
+    trusted_scope_id: str,
     current_body: Callable[[], dict[str, Any]] | None,
 ) -> dict[str, Any]:
     value = current_body() if current_body is not None else {}
     if not value.get("body_id"):
         return {"status": "CURRENT_BODY_UNAVAILABLE"}
-    if value["body_id"] != query.body_id:
+    if value["body_id"] != query.body_id or not body_in_scope(value, trusted_scope_id):
         return {"status": "CURRENT_BODY_SCOPE_MISMATCH"}
     domain = value.get("evidence_domain") or "UNKNOWN"
     if domain != "UNKNOWN" and domain not in query.allowed_domains:
@@ -639,7 +646,9 @@ def retrieve_physical(
             lambda: _search_episodes(store, query, trusted_scope_id) if store is not None else unavailable,
         ))
     if query.compare_current_body:
-        reads.append(_Read("body", lambda: _load_current_body(query, current_body)))
+        reads.append(
+            _Read("body", lambda: _load_current_body(query, trusted_scope_id, current_body))
+        )
     if query.recent_recordings or query.recording_id or query.practice_id:
         reads.append(
             _Read(

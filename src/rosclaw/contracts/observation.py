@@ -17,24 +17,29 @@ DIAGNOSTIC_SOURCES = tuple(OBSERVER_SOURCES.values())
 
 def observation_kind(source: str) -> str:
     """Classify the observation label without asserting hardware provenance."""
+    if not isinstance(source, str) or not source.isprintable():
+        return "unavailable"
+    parts = source.split(":")
+    if any(not part or part != part.strip() for part in parts):
+        return "unavailable"
+    label = source.casefold()
     if (
-        not source.strip()
-        or source != source.strip()
-        or source
-        in {
-            "unknown",
-            "unconfigured",
-            "file_replay:empty",
-            "sense:degraded",
-            "ros2:unconfigured",
-            "ros2:unavailable",
-        }
-        or source.endswith((":stub", ":unconfigured", ":unavailable", ":"))
+        label in {"unknown", "unconfigured", "sense:degraded"}
+        or label.endswith((":stub", ":unconfigured", ":unavailable"))
+        or (label in DIAGNOSTIC_SOURCES and source != label)
     ):
         return "unavailable"
-    if source == "mock" or source.startswith("mock:"):
+    namespace = parts[0].casefold()
+    if namespace == "mock":
         return "synthetic"
-    if source == "file_replay" or source.startswith("file_replay:"):
+    if namespace == "file_replay":
+        # A wrapper cannot turn a missing, empty or nested origin into evidence.
+        if parts[0] != "file_replay" or len(parts) < 2:
+            return "unavailable"
+        if parts[1].casefold() in {"empty", "file_replay"}:
+            return "unavailable"
+        if observation_kind(source.removeprefix("file_replay:")) == "unavailable":
+            return "unavailable"
         return "historical_replay"
     # A source label alone cannot establish current, verified physical input.
     return "unverified"
@@ -46,13 +51,27 @@ def observation_provenance(body: dict[str, Any], robot_id: object, *, replay: bo
     if (
         not isinstance(source, str)
         or not isinstance(robot_id, str)
-        or not robot_id.strip()
+        or not robot_id
+        or robot_id != robot_id.strip()
+        or not robot_id.isprintable()
+        or robot_id.casefold() == "unknown"
         or body.get("robot_id") != robot_id
         or (type(stamp) is not int and type(stamp) is not float)
         or not 0 <= stamp < 2**64
         or (not replay and stamp == 0)
     ):
         return False
+    raw = body.get("raw", {})
+    if not isinstance(raw, dict):
+        return False
+    if "replay" in raw:
+        record = raw["replay"]
+        if (
+            not replay
+            or not isinstance(record, dict)
+            or record.get("original_source") != source.removeprefix("file_replay:")
+        ):
+            return False
     if not replay:
         return observation_kind(source) == "unverified"
     return valid_replay_source(source)
@@ -60,11 +79,7 @@ def observation_provenance(body: dict[str, Any], robot_id: object, *, replay: bo
 
 def valid_replay_source(source: str) -> bool:
     """Require a named recording, excluding the empty replay sentinel."""
-    return (
-        observation_kind(source) == "historical_replay"
-        and source.startswith("file_replay:")
-        and source.removeprefix("file_replay:").strip() not in {"", "empty"}
-    )
+    return observation_kind(source) == "historical_replay"
 
 
 def observation_age_valid(stale: object, age_ms: object) -> bool:

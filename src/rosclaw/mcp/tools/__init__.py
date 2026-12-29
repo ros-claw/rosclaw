@@ -163,7 +163,8 @@ def _tool_wrapper(name: str, coro_factory: Callable[..., Any]) -> ToolFunc:
             if isinstance(data, dict):
                 # Peer credentials authenticate the local IPC exchange. Keep the
                 # original SDK result and nested receipt facts intact.
-                data = {k: v for k, v in data.items() if k not in {"daemon_peer", "authenticated_peer"}}
+                private_fields = {"daemon_peer", "authenticated_peer", "receipt_feed_scope"}
+                data = {k: v for k, v in data.items() if k not in private_fields}
             envelope = make_response(
                 data, trace_id=trace_id, runtime_profile=tool_session.get().runtime_profile
             )
