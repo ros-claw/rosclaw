@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rosclaw.memory.models import practice_source_uri
 from rosclaw.memory.seekdb_client import InMemoryStructuredStore, SeekDBSQLStore, StructuredStore
 from rosclaw.practice.distiller import EpisodeFactBundle, EpisodeFactExtractor
 from rosclaw.practice.storage.catalog import update_reconcile_fields
@@ -106,7 +107,11 @@ class PracticeFactIngestor:
         task_id: str | None = None,
     ) -> IngestionReport:
         """Commit all facts before marking the local recording for downstream use."""
-        practice = self._layout.recorded_practice(practice_id)
+        try:
+            practice = self._layout.recorded_practice(practice_id)
+        except (ValueError, OSError) as exc:
+            # A catalog that failed identity validation cannot receive a checkpoint.
+            return IngestionReport(practice_id, None, errors=[str(exc)])
         if practice is None:
             raise ValueError(f"practice {practice_id} not found in catalog")
         episode_id = practice.get("episode_id") or practice_id
@@ -117,7 +122,7 @@ class PracticeFactIngestor:
                 raise FactConflictError("practice facts require transactional SeekDB SQL")
             if robot_id and practice.get("robot_id") and robot_id != practice["robot_id"]:
                 raise FactConflictError("robot identity conflict")
-            rows = _prepare_facts(practice, distillation_result, task_id)
+            rows, events_sha256 = _prepare_recording(practice, distillation_result, task_id)
             replay = False
             with self._client.row_transaction():
                 for (table, key), record in rows.items():
@@ -126,7 +131,7 @@ class PracticeFactIngestor:
                         replay = not inserted
                     if inserted:
                         continue
-                    _verify_fact(self._client, table, key, record)
+                    _verify_fact(self._client, table, key, rows, events_sha256)
                 # After this point the context manager may already have sent
                 # COMMIT when the connection fails. Never report a rollback.
                 report.committed = None
@@ -185,8 +190,30 @@ class PracticeFactIngestor:
         return self._client.insert("artifacts", record)
 
 
-def _verify_fact(client: StructuredStore, table: str, key: str, record: dict[str, Any]) -> None:
+FactRows = dict[tuple[str, str], dict[str, Any]]
+
+
+def _verify_fact(
+    client: StructuredStore, table: str, key: str, rows: FactRows, events_sha256: str,
+) -> None:
+    record = rows[table, key]
     found = client.query(table, {"id": key}, limit=1)
+    if found and table == "episodes" and found[0].get("artifact_uri") != record["artifact_uri"]:
+        # Older fact digests included the writer's absolute or relative path.
+        # Recompute with that spelling only after validating the practice suffix.
+        # Never resolve or open a path obtained from a remote database.
+        uri = found[0].get("artifact_uri")
+        pid = record["metadata"]["practice_id"]
+        suffix = ("sessions", pid, "raw", "events.jsonl")
+        if (
+            not isinstance(uri, str) or "://" in uri or ".." in Path(uri).parts
+            or Path(uri).parts[-len(suffix):] != suffix
+        ):
+            raise FactConflictError("episodes artifact identity conflict")
+        record = {**record, "artifact_uri": uri, "metadata": record["metadata"].copy()}
+        del record["metadata"]["fact_sha256"]
+        original = {**rows, (table, key): record}
+        record["metadata"]["fact_sha256"] = _digest([events_sha256, list(original.items())])
     if not found or any(found[0].get(k) != v for k, v in record.items()):
         raise FactConflictError(f"{table} identity conflict")
 
@@ -196,9 +223,9 @@ def verify_practice_facts(client: StructuredStore, root: Path, practice_id: str)
     practice = PracticeLayout(root).recorded_practice(practice_id)
     if not practice:
         raise FactConflictError("recording is missing")
-    rows = _prepare_facts(practice)
-    for (table, key), record in rows.items():
-        _verify_fact(client, table, key, record)
+    rows, events_sha256 = _prepare_recording(practice)
+    for table, key in rows:
+        _verify_fact(client, table, key, rows, events_sha256)
     return dict(Counter(table for table, _ in rows))
 
 
@@ -206,7 +233,13 @@ def _prepare_facts(
     practice: dict[str, Any],
     bundle: EpisodeFactBundle | None = None,
     task_id: str | None = None,
-) -> dict[tuple[str, str], dict[str, Any]]:
+) -> FactRows:
+    return _prepare_recording(practice, bundle, task_id)[0]
+
+
+def _prepare_recording(
+    practice: dict[str, Any], bundle: EpisodeFactBundle | None = None, task_id: str | None = None,
+) -> tuple[FactRows, str]:
     """Prepare and validate a complete write set before taking database locks."""
     practice_id = practice["practice_id"]
     episode_id = practice.get("episode_id") or practice_id
@@ -260,7 +293,7 @@ def _prepare_facts(
         for row in rows.values():
             row["metadata"] = {**row.get("metadata", {}), "evidence_domain": domain}
     summary["metadata"]["fact_sha256"] = _digest([bundle.events_sha256, list(rows.items())])
-    return rows
+    return rows, bundle.events_sha256
 
 
 def _episode_summary(
@@ -273,6 +306,9 @@ def _episode_summary(
     started_at = practice.get("start_time")
     ended_at = practice.get("end_time")
     outcome = practice.get("outcome", "unknown")
+    source = practice_source_uri(practice.get("practice_id"), practice.get("session_id"))
+    if not source:
+        raise FactConflictError("invalid recording identity")
     return {
         "id": episode_id,
         "task_id": task_id,
@@ -280,7 +316,7 @@ def _episode_summary(
         "started_at": _iso_to_timestamp(started_at),
         "ended_at": _iso_to_timestamp(ended_at) if ended_at else None,
         "outcome": outcome,
-        "artifact_uri": practice.get("events_jsonl_path"),
+        "artifact_uri": source,
         "metadata": {
             "practice_id": practice.get("practice_id"),
             "session_id": practice.get("session_id"),

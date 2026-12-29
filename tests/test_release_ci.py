@@ -546,3 +546,9 @@ def test_seekdb_gate_requires_scope_comparisons(tmp_path, defect):
     ET.ElementTree(root).write(report)
     with pytest.raises(ValueError, match="body comparison"):
         verify(report)
+
+
+def test_seekdb_requires_relocated_practice_proof():
+    from scripts.ci.verify_seekdb import REQUIRED, SQL
+
+    assert (SQL, "test_practice_relocated_replay_uses_only_selected_root") in REQUIRED

@@ -30,7 +30,6 @@ from rosclaw.practice.storage.events import (
     validate_recording_scope,
 )
 from rosclaw.practice.storage.layout import PracticeLayout
-from rosclaw.storage.snapshot_files import _check_reference
 from rosclaw.utils.files import read_json_object
 
 
@@ -226,21 +225,10 @@ def _load_from_catalog(
     directory = layout.session_dir(episode_id)
     if session_dir != directory and (directory.exists() or directory.is_symlink()):
         raise ValueError("ambiguous recording directory")
-    episode_path = _catalog_path(
-        practice.get("episode_json_path"),
-        fallback=layout.episode_json_path(practice_id),
-        root=layout.data_root,
-    )
-    manifest_path = _catalog_path(
-        practice.get("manifest_path"),
-        fallback=layout.manifest_path(practice_id),
-        root=layout.data_root,
-    )
-    events_path = _catalog_path(
-        practice.get("events_jsonl_path"),
-        fallback=layout.events_jsonl_path(practice_id),
-        root=layout.data_root,
-    )
+    practice = layout.local_practice(practice)
+    episode_path = Path(practice["episode_json_path"])
+    manifest_path = Path(practice["manifest_path"])
+    events_path = Path(practice["events_jsonl_path"])
     provider_path = layout.provider_dir(practice_id) / "provider_result.json"
 
     return _load_from_paths(
@@ -296,15 +284,6 @@ def _merge_catalog_fields(
         merged["practice_session"] = session
 
     return merged
-
-
-def _catalog_path(value: Any, *, fallback: Path, root: Path) -> Path:
-    # An absolute path in a relocated catalog is never a new read authority.
-    if value is not None:
-        if not isinstance(value, str):
-            raise ValueError("invalid catalog file reference")
-        _check_reference(root, fallback, value)
-    return fallback
 
 
 def _as_nonempty_str(value: Any) -> str | None:

@@ -8,6 +8,7 @@ consistent, and ready for distillation/export. It checks both the catalog
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,9 +17,8 @@ from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import iter_recording_events
 from rosclaw.practice.storage.layout import PracticeLayout
-from rosclaw.storage.snapshot_files import _read
+from rosclaw.storage.snapshot_files import _file_fingerprint, _read, _token
 from rosclaw.utils.files import parse_json_object
-from rosclaw.utils.yaml import load_unique_yaml
 
 logger = logging.getLogger("rosclaw.practice.verifier")
 
@@ -52,7 +52,7 @@ class PracticeVerifier:
     """Validate a practice session and its artifacts."""
 
     def __init__(self, data_root: Path | str):
-        self._data_root = Path(data_root)
+        self._data_root = Path(data_root).absolute()
         self._layout = PracticeLayout(self._data_root)
         self._artifact_store = ArtifactStore(self._data_root, layout=self._layout)
         self._expect_manifest = True
@@ -82,14 +82,14 @@ class PracticeVerifier:
             return report
 
         report.checked.append("catalog_exists")
-        catalog = PracticeCatalog(catalog_path, read_only=True)
         try:
-            self._verify_practice(catalog, practice_id, report, required_event_types)
-            self._verify_episodes(catalog, practice_id, report)
-            self._verify_artifacts(catalog, practice_id, report)
-            self._verify_episode_artifact_manifests(catalog, practice_id, report)
-        finally:
-            catalog.close()
+            with PracticeCatalog.recording_snapshot(self._data_root, catalog_path) as catalog:
+                self._verify_practice(catalog, practice_id, report, required_event_types)
+                self._verify_episodes(catalog, practice_id, report)
+                self._verify_artifacts(catalog, practice_id, report)
+                self._verify_episode_artifact_manifests(catalog, practice_id, report)
+        except (ValueError, OSError, sqlite3.Error, RecursionError) as exc:
+            report.add("error", "recording", f"invalid recording: {exc}")
 
         report.passed = not report.has_errors() and (not strict or not report.has_warnings())
         return report
@@ -107,6 +107,7 @@ class PracticeVerifier:
             report.add("error", "practice", f"practice {practice_id} not found in catalog")
             return
 
+        practice = self._layout.local_practice(practice)
         metadata = self._verify_session(catalog, practice_id, practice.get("session_id"), report)
         manifest_path = Path(practice.get("manifest_path", ""))
         if not self._expect_manifest:
@@ -140,7 +141,7 @@ class PracticeVerifier:
                     and artifact.get("session_id") == practice.get("session_id")
                     and artifact.get("episode_id") == practice.get("episode_id")
                     and artifact.get("sha256")
-                    and artifact.get("path") == str(self._layout.mcap_path(practice_id))
+                    and self._layout.local_reference(self._layout.mcap_path(practice_id), artifact.get("path"))
                 ):
                     report.add("error", "mcap_recording", "MCAP recording lacks a valid seal")
 
@@ -238,91 +239,66 @@ class PracticeVerifier:
             return
 
         for artifact in artifacts:
-            artifact_id = artifact.get("artifact_id")
-            if not isinstance(artifact_id, str):
-                report.add("error", "artifact", "artifact record missing artifact_id")
-                continue
-            artifact_path = Path(artifact.get("path") or "")
-            expected_sha = artifact.get("sha256")
-            if not artifact_path.exists():
-                report.add("error", "artifact", f"{artifact_id}: file missing: {artifact_path}")
-                continue
-            actual_sha = ArtifactStore._compute_sha256(artifact_path)
-            if expected_sha and actual_sha != expected_sha:
-                report.add(
-                    "error",
-                    "artifact",
-                    f"{artifact_id}: sha256 mismatch",
-                )
-                continue
-            # size_bytes consistency
-            expected_size = artifact.get("size_bytes")
-            if expected_size is not None and artifact_path.stat().st_size != expected_size:
-                report.add(
-                    "warning",
-                    "artifact",
-                    f"{artifact_id}: size mismatch",
-                )
+            key = artifact.get("artifact_id")
+            kind = artifact.get("artifact_type")
+            try:
+                if not isinstance(key, str) or not isinstance(kind, str):
+                    raise ValueError("artifact record missing identity")
+                if artifact.get("episode_id") != practice.get("episode_id"):
+                    raise ValueError("artifact belongs to a different episode")
+                primary = {
+                    "events_jsonl": self._layout.events_jsonl_path,
+                    "events_mcap": self._layout.mcap_path,
+                    "timeline_jsonl": self._layout.timeline_jsonl_path,
+                    "episode_json": self._layout.episode_json_path,
+                    "manifest": self._layout.manifest_path,
+                }
+                if kind in primary:
+                    if key != f"{practice_id}_{kind}":
+                        raise ValueError("artifact belongs to a different practice")
+                    path = self._layout.local_reference(primary[kind](practice_id), artifact.get("path"))
+                else:
+                    path = self._artifact_store.local_path(
+                        artifact, session_id=session_id, episode_id=practice.get("episode_id"),
+                    )
+                self._verify_file(path, artifact, "artifact", report)
+            except (OSError, ValueError) as exc:
+                report.add("error", "artifact", f"{key}: {exc}")
+
+    def _verify_file(self, path: Path, entry: dict, scope: str, report: VerificationReport) -> None:
+        key = entry.get("artifact_id")
+        try:
+            digest, size = _file_fingerprint(self._data_root, path)
+        except FileNotFoundError:
+            report.add("error", scope, f"{key}: file missing: {path}")
+            return
+        if digest != entry.get("sha256"):
+            report.add("error", scope, f"{key}: sha256 mismatch")
+        if size != entry.get("size_bytes") or type(entry.get("size_bytes")) is not int:
+            report.add("error", scope, f"{key}: size mismatch")
 
     def _verify_episode_artifact_manifests(
         self, catalog: PracticeCatalog, practice_id: str, report: VerificationReport
     ) -> None:
-        """Cross-check every episode ``artifact_manifest.yaml`` on disk.
-
-        Distill products (failures, body cognition, How interventions,
-        candidates, media, ...) are hash-registered by the ArtifactStore in
-        the per-episode artifact manifest, not in the catalog.  Verify each
-        listed artifact's path, sha256 and size so post-hoc tampering of
-        distilled knowledge is detected.
-        """
+        """Use the same local path and manifest parser as the artifact reader."""
         practice = catalog.get_practice(practice_id)
-        if practice is None:
+        if not practice or not practice.get("session_id"):
             return
-        session_id = practice.get("session_id")
-        if not session_id:
+        sid = _token(practice["session_id"], "session ID")
+        root = self._layout.sessions_dir / sid
+        if not root.is_dir():
             return
-
-        session_root = self._layout.sessions_dir / str(session_id)
-        if not session_root.exists():
-            return
-        manifests = sorted(session_root.rglob("artifact_manifest.yaml"))
-        if not manifests:
-            return
-        report.checked.append("episode_artifact_manifests")
-
-        for manifest_path in manifests:
+        for path in sorted(root.rglob("artifact_manifest.yaml")):
             try:
-                manifest = load_unique_yaml(manifest_path.read_bytes(), plain=True)
-                if not isinstance(manifest, dict) or not isinstance(manifest.get("artifacts", {}), dict):
-                    raise ValueError("invalid artifact manifest")
-            except Exception as exc:  # noqa: BLE001
-                report.add("error", "artifact_manifest", f"{manifest_path.name}: unreadable: {exc}")
-                continue
-            artifacts = manifest.get("artifacts") or {}
-            for artifact_id, entry in artifacts.items():
-                if not isinstance(entry, dict):
-                    continue
-                artifact_path = Path(entry.get("path") or "")
-                if not artifact_path.exists():
-                    report.add(
-                        "error",
-                        "artifact_manifest",
-                        f"{artifact_id}: file missing: {artifact_path}",
-                    )
-                    continue
-                expected_sha = entry.get("sha256")
-                if expected_sha:
-                    actual_sha = ArtifactStore._compute_sha256(artifact_path)
-                    if actual_sha != expected_sha:
-                        report.add("error", "artifact_manifest", f"{artifact_id}: sha256 mismatch")
-                        continue
-                expected_size = entry.get("size_bytes")
-                if expected_size is not None and artifact_path.stat().st_size != expected_size:
-                    report.add(
-                        "warning" if not report.strict else "error",
-                        "artifact_manifest",
-                        f"{artifact_id}: size mismatch",
-                    )
+                eid = None if path.parent == root else path.parent.name
+                if path != self._artifact_store.manifest_path(sid, eid):
+                    raise ValueError("unexpected artifact manifest location")
+                if "episode_artifact_manifests" not in report.checked:
+                    report.checked.append("episode_artifact_manifests")
+                for record in self._artifact_store.list_artifacts(sid, eid):
+                    self._verify_file(Path(record.path), record.to_dict(), "artifact_manifest", report)
+            except (ValueError, OSError, RecursionError) as exc:
+                report.add("error", "artifact_manifest", f"{path.name}: unreadable: {exc}")
 
     @staticmethod
     def _verify_jsonl(

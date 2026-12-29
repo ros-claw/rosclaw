@@ -110,6 +110,12 @@ trace_id → action_id → receipt_id → practice_id → session_id → episode
 5. 给我一个 Evolution Proposal —— 为什么提出？来自什么 Failure/Memory/Insight？
 6. 给我一个 Champion Skill —— 能否追到最初的 Physical Receipt？
 
+### 搬迁 Practice 录制
+
+先关闭写入器，保留同一份采集的目录索引、原始事件、分段和派生文件。读取端仅在选定的数据根目录中查找文件。索引或清单中原有的绝对路径只用来核对相对位置。缺少某段、引用另一个任务目录或指向符号链接时，应修复副本后再验证。不要用原目录里的同名文件补齐。
+
+新写入的 SeekDB 情景用采集号和会话号生成的 `urn:rosclaw:practice:v1:` 标识来源。相同内容搬迁后重试仍指向原记录，内容改变则报告冲突。历史记录曾将事件文件路径计入事实摘要。对账时仅将已核对采集后缀的旧路径字符串代入原摘要计算，保留原记录，不从该路径读取。来源标识本身不包含原始数据，备份仍需保留采集文件。
+
 ### 回填 RH56 工况时怎样核对来源
 
 一次采集内的事件号可以从头编号。写入端保留原始 `source_event_id`，并将采集号与会话号组成的确定性 URN 放进 `practice_event` 的 `artifact_uri`。用 `practice_source_uri(practice_id, session_id)` 可以从清单复算它。这个 URN 只标识来源，不指向文件，也不能证明数据经过签名或来自真机。不同采集可以复用事件号，同一采集重放只计一次。记忆更新时逐条继承原来源。

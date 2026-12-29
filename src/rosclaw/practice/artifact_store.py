@@ -13,8 +13,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import logging
-import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,8 +20,9 @@ from typing import Any
 import yaml
 
 from rosclaw.practice.storage.layout import PracticeLayout
-
-logger = logging.getLogger("rosclaw.practice.artifact_store")
+from rosclaw.storage.snapshot_files import _file_fingerprint, _token
+from rosclaw.utils.files import open_directory, publish_private, read_regular_file
+from rosclaw.utils.yaml import load_unique_yaml
 
 
 def _utc_now_iso() -> str:
@@ -59,7 +58,6 @@ class ArtifactStore:
     def __init__(self, base_dir: Path | str, layout: PracticeLayout | None = None):
         self._base_dir = Path(base_dir)
         self._layout = layout or PracticeLayout(self._base_dir)
-        self._layout.ensure_directories()
 
     @property
     def base_dir(self) -> Path:
@@ -69,52 +67,43 @@ class ArtifactStore:
     # Path helpers
     # ------------------------------------------------------------------
 
-    def artifact_dir(
-        self,
-        session_id: str,
-        episode_id: str | None,
-        artifact_type: str,
-    ) -> Path:
-        """Return the directory that will hold an artifact."""
-        if episode_id:
-            base = (
-                self._layout.sessions_dir
-                / session_id
-                / "episodes"
-                / episode_id
-                / "artifacts"
-                / artifact_type
-            )
-        else:
-            base = self._layout.sessions_dir / session_id / "artifacts" / artifact_type
-        base.mkdir(parents=True, exist_ok=True)
+    def _directory(self, session_id: str, episode_id: str | None) -> Path:
+        base = self._layout.sessions_dir / _token(session_id, "session ID")
+        if episode_id is not None:
+            base = base / "episodes" / _token(episode_id, "episode ID")
         return base
 
+    def artifact_dir(
+        self, session_id: str, episode_id: str | None, artifact_type: str,
+    ) -> Path:
+        base = self._directory(session_id, episode_id) / "artifacts" / _token(artifact_type, "artifact type")
+        with open_directory(base.absolute(), create=True):
+            return base
+
     def manifest_path(self, session_id: str, episode_id: str | None = None) -> Path:
-        """Return the artifact manifest path for a session or episode."""
-        if episode_id:
-            path = (
-                self._layout.sessions_dir
-                / session_id
-                / "episodes"
-                / episode_id
-                / "artifact_manifest.yaml"
-            )
-        else:
-            path = self._layout.sessions_dir / session_id / "artifact_manifest.yaml"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
+        return self._directory(session_id, episode_id) / "artifact_manifest.yaml"
 
     def _artifact_path(
-        self,
-        artifact_id: str,
-        artifact_type: str,
-        ext: str,
-        session_id: str,
-        episode_id: str | None,
+        self, artifact_id: str, artifact_type: str, ext: str,
+        session_id: str, episode_id: str | None,
     ) -> Path:
         directory = self.artifact_dir(session_id, episode_id, artifact_type)
-        return directory / f"{artifact_id}{ext}"
+        return directory / (_token(artifact_id, "artifact ID") + ext)
+
+    def local_path(
+        self, entry: dict[str, Any], *, session_id: str, episode_id: str | None,
+    ) -> Path:
+        """Reconstruct a derived artifact's path from its owning episode and type."""
+        if entry.get("session_id") != session_id or entry.get("episode_id") != episode_id:
+            raise ValueError("artifact belongs to a different recording")
+        directory = self._directory(session_id, episode_id) / "artifacts"
+        kind = _token(entry.get("artifact_type"), "artifact type")
+        key = _token(entry.get("artifact_id"), "artifact ID")
+        reference = entry.get("path")
+        if not isinstance(reference, str) or Path(reference).suffix not in {".jsonl", ".parquet", ".yaml"}:
+            raise ValueError("invalid artifact file reference")
+        path = directory / kind / (key + Path(reference).suffix)
+        return self._layout.local_reference(path, reference)
 
     # ------------------------------------------------------------------
     # Core write methods
@@ -209,51 +198,28 @@ class ArtifactStore:
         metadata: dict[str, Any] | None,
     ) -> ArtifactRecord:
         """Atomically write *data* to *path* if its checksum is new, then register."""
-        path.parent.mkdir(parents=True, exist_ok=True)
         sha256 = hashlib.sha256(data).hexdigest()
-        existing = self._lookup_existing(artifact_id, sha256, session_id, episode_id)
-        if existing:
-            logger.debug(
-                "Artifact %s unchanged (sha256=%s...), skipping write",
-                artifact_id,
-                sha256[:8],
-            )
-            return existing
-        self._atomic_write(path, data)
-        return self._register(
-            path,
-            artifact_id,
-            artifact_type,
-            session_id,
-            episode_id,
-            metadata,
-            sha256=sha256,
-            size_bytes=len(data),
-        )
-
-    @staticmethod
-    def _atomic_write(path: Path, data: bytes) -> None:
-        """Write *data* to a temp file and atomically replace *path*."""
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-
-    def _lookup_existing(
-        self,
-        artifact_id: str,
-        sha256: str,
-        session_id: str,
-        episode_id: str | None,
-    ) -> ArtifactRecord | None:
-        """Return the existing artifact record if its checksum matches."""
+        # Validate the whole manifest before replacing either file. Same content in
+        # the old root does not prove that the local copy exists or is intact.
         manifest = self._load_manifest(session_id, episode_id)
         existing = self._find_in_manifest(manifest, artifact_id)
-        if existing and existing.get("sha256") == sha256:
-            return ArtifactRecord(**existing)
-        return None
+        if existing:
+            if Path(existing["path"]) != path:
+                raise ValueError("artifact ID already bound to a different file")
+            if existing["sha256"] == sha256 and existing["size_bytes"] == len(data):
+                try:
+                    if self._fingerprint(path) == (sha256, len(data)):
+                        return ArtifactRecord(**existing)
+                except FileNotFoundError:
+                    pass
+        publish_private(path, data)
+        return self._register(
+            path, artifact_id, artifact_type, session_id, episode_id, metadata,
+            sha256=sha256, size_bytes=len(data), manifest=manifest,
+        )
+
+    def _fingerprint(self, path: Path) -> tuple[str, int]:
+        return _file_fingerprint(self._layout.data_root.absolute(), path.absolute())
 
     def _register(
         self,
@@ -263,34 +229,8 @@ class ArtifactStore:
         session_id: str,
         episode_id: str | None,
         metadata: dict[str, Any] | None,
-        sha256: str | None = None,
-        size_bytes: int | None = None,
+        *, sha256: str, size_bytes: int, manifest: dict[str, Any],
     ) -> ArtifactRecord:
-        """Compute checksum, update manifest, and return the artifact record."""
-        sha256 = sha256 or self._compute_sha256(path)
-        size_bytes = size_bytes or path.stat().st_size
-        manifest = self._load_manifest(session_id, episode_id)
-
-        existing = self._find_in_manifest(manifest, artifact_id)
-        if existing and existing.get("sha256") == sha256:
-            logger.debug(
-                "Artifact %s unchanged (sha256=%s...), skipping manifest update",
-                artifact_id,
-                sha256[:8],
-            )
-            return ArtifactRecord(
-                artifact_id=artifact_id,
-                artifact_type=existing.get("artifact_type", artifact_type),
-                path=str(path),
-                sha256=sha256,
-                size_bytes=existing.get("size_bytes", size_bytes),
-                schema_name=existing.get("schema_name", "unknown"),
-                created_at=existing.get("created_at", _utc_now_iso()),
-                session_id=session_id,
-                episode_id=episode_id,
-                metadata=existing.get("metadata", {}) or {},
-            )
-
         record = ArtifactRecord(
             artifact_id=artifact_id,
             artifact_type=artifact_type,
@@ -310,14 +250,32 @@ class ArtifactStore:
 
     def _load_manifest(self, session_id: str, episode_id: str | None) -> dict[str, Any]:
         path = self.manifest_path(session_id, episode_id)
-        if path.exists():
+        if path.exists() or path.is_symlink():
+            raw = read_regular_file(path.absolute(), max_bytes=8 * 1024 * 1024)
             try:
-                with open(path, encoding="utf-8") as f:
-                    loaded = yaml.safe_load(f)
-                    if isinstance(loaded, dict):
-                        return loaded
-            except Exception as e:
-                logger.warning("Failed to load manifest %s: %s", path, e)
+                manifest = load_unique_yaml(raw, plain=True)
+            except (yaml.YAMLError, TypeError, RecursionError) as exc:
+                raise ValueError("invalid artifact manifest") from exc
+            if (
+                not isinstance(manifest, dict) or manifest.get("schema_version") != self.SCHEMA_VERSION
+                or manifest.get("session_id") != session_id or manifest.get("episode_id") != episode_id
+                or not isinstance(manifest.get("artifacts"), dict)
+            ):
+                raise ValueError("invalid artifact manifest")
+            for key, entry in manifest["artifacts"].items():
+                if not isinstance(entry, dict) or entry.get("artifact_id") != key:
+                    raise ValueError("invalid manifest artifact ID")
+                entry["path"] = str(self.local_path(entry, session_id=session_id, episode_id=episode_id))
+                try:
+                    record = ArtifactRecord(**entry)
+                except TypeError as exc:
+                    raise ValueError("invalid manifest artifact") from exc
+                if (
+                    not isinstance(record.sha256, str) or len(record.sha256) != 64
+                    or type(record.size_bytes) is not int or record.size_bytes < 0
+                ):
+                    raise ValueError("invalid artifact digest or size")
+            return manifest
         return {
             "schema_version": self.SCHEMA_VERSION,
             "session_id": session_id,
@@ -331,8 +289,7 @@ class ArtifactStore:
         path = self.manifest_path(session_id, episode_id)
         manifest["session_id"] = session_id
         manifest["episode_id"] = episode_id
-        with open(path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(manifest, f, sort_keys=False, allow_unicode=True)
+        publish_private(path, yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True).encode())
 
     def _find_in_manifest(
         self, manifest: dict[str, Any], artifact_id: str
@@ -413,16 +370,17 @@ class ArtifactStore:
         episode_id: str | None = None,
     ) -> tuple[bool, str]:
         """Check whether the artifact on disk matches its registered checksum."""
-        record = self.get_artifact(artifact_id, session_id, episode_id)
-        if record is None:
-            return False, f"artifact {artifact_id} not found in manifest"
-        path = Path(record.path)
-        if not path.exists():
-            return False, f"artifact file missing: {path}"
-        actual_sha256 = self._compute_sha256(path)
-        if actual_sha256 != record.sha256:
-            return (
-                False,
-                f"sha256 mismatch: expected {record.sha256[:16]}..., got {actual_sha256[:16]}...",
-            )
+        try:
+            record = self.get_artifact(artifact_id, session_id, episode_id)
+            if record is None:
+                return False, f"artifact {artifact_id} not found in manifest"
+            actual, size = self._fingerprint(Path(record.path))
+        except FileNotFoundError:
+            return False, f"artifact file missing: {artifact_id}"
+        except (ValueError, OSError, RecursionError) as exc:
+            return False, str(exc)
+        if actual != record.sha256:
+            return False, f"sha256 mismatch: expected {record.sha256[:16]}..., got {actual[:16]}..."
+        if size != record.size_bytes:
+            return False, "artifact size mismatch"
         return True, "ok"

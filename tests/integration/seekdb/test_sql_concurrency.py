@@ -3238,3 +3238,38 @@ def test_sparse_memory_inserts_do_not_supply_or_erase_confidence(store):
     assert updated["confidence"] == 0.5 and updated["title"] == "renamed"
     store.insert("memory_items", {**base, "confidence": None})
     assert not store.memory_candidates(query)
+
+
+def test_practice_relocated_replay_uses_only_selected_root(store, tmp_path):
+    """A moved recording must verify without the original data root or a new SQL identity."""
+    import json
+
+    from rosclaw.memory.models import practice_source_uri
+    from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor, verify_practice_facts
+    from rosclaw.practice.storage.layout import PracticeLayout
+    from tests.test_practice_v2_evidence_bridge import _record_practice_v2_fixture
+
+    original, moved = tmp_path / "original", tmp_path / "moved"
+    _record_practice_v2_fixture(original)
+    pid = "practice_rh56_minimal_loop"
+    with PracticeFactIngestor(original, seekdb_client=store) as writer:
+        first = writer.ingest_practice(pid)
+    assert first.success and first.committed and not first.replayed
+    episode = store.query("episodes")[0]
+    assert episode["artifact_uri"] == practice_source_uri(pid, "session_rh56_minimal_loop")
+    original.rename(moved)
+    assert verify_practice_facts(store, moved, pid) == first.table_counts
+    with PracticeFactIngestor(moved, seekdb_client=store) as writer:
+        again = writer.ingest_practice(pid)
+        assert again.success and again.replayed
+        path = PracticeLayout(moved).events_jsonl_path(pid)
+        lines = path.read_text().splitlines()
+        payload = json.loads(lines[-1])
+        payload["payload"]["unrelated"] = "changed"
+        path.write_text("\n".join([*lines[:-1], json.dumps(payload)]) + "\n")
+        assert not writer.ingest_practice(pid).committed
+        with pytest.raises(ValueError):
+            verify_practice_facts(store, moved, pid)
+    assert store.query("episodes") == [episode]
+    assert not original.exists()
+    assert {name: store.count(name) for name in first.table_counts} == first.table_counts

@@ -6,15 +6,18 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.config import PracticeSession, PracticeSummary
 from rosclaw.practice.storage.events import iter_recording_events, read_recording_manifest
-from rosclaw.storage.snapshot_files import _token
+from rosclaw.storage.snapshot_files import _check_reference, _token
 from rosclaw.utils.files import open_directory
+
+if TYPE_CHECKING:
+    from rosclaw.practice.storage.catalog import PracticeCatalog
 
 logger = logging.getLogger("rosclaw.practice.storage.layout")
 
@@ -45,34 +48,63 @@ class PracticeLayout:
     def catalog_db_path(self) -> Path:
         return self.indexes_dir / "practice_catalog.sqlite"
 
+    def local_reference(self, path: Path, reference: Any) -> Path:
+        """Old catalog paths identify an asset. They never authorize a different root."""
+        if not isinstance(reference, str) or ".." in Path(reference).parts:
+            raise ValueError("invalid catalog file reference")
+        _check_reference(self.data_root, path, reference)
+        return path
+
+    def local_practice(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Validate all catalog file bindings before exposing the first local path."""
+        pid = record["practice_id"]
+        local = record.copy()
+        for column, path in (
+            ("manifest_path", self.manifest_path(pid)),
+            ("episode_json_path", self.episode_json_path(pid)),
+            ("events_jsonl_path", self.events_jsonl_path(pid)),
+        ):
+            reference = record.get(column)
+            if reference is not None:
+                self.local_reference(path, reference)
+            local[column] = str(path)
+        return local
+
+    def snapshot_record(
+        self, catalog: PracticeCatalog, practice_id: str,
+    ) -> dict[str, Any] | None:
+        practice = catalog.get_practice(practice_id)
+        if not practice:
+            return None
+        practice = self.local_practice(practice)
+        if practice.get("session_id"):
+            session = catalog.get_session(practice["session_id"])
+            if not session or session["practice_id"] != practice_id:
+                raise ValueError("incomplete or mismatched recording session")
+            practice["event_count"] = session.get("event_count")
+            practice["body_id"] = session.get("body_id")
+            metadata = session.get("metadata_json")
+            if metadata is not None and not isinstance(metadata, dict):
+                raise ValueError("invalid session domain metadata")
+            if metadata and "evidence_domain" in metadata:
+                practice["evidence_domain"] = recording_domain(metadata)
+        return practice
+
     def recorded_practice(self, practice_id: str) -> dict[str, Any] | None:
         """Inspect a recording without creating, migrating or starting its writers."""
         from rosclaw.practice.storage.catalog import PracticeCatalog
 
-        if not self.catalog_db_path.is_file():
+        path = self.catalog_db_path.absolute()
+        if not path.exists() and not path.is_symlink():
             return None
-        with PracticeCatalog(self.catalog_db_path, read_only=True) as catalog:
-            practice = catalog.get_practice(practice_id)
-            if practice and practice.get("session_id"):
-                session = catalog.get_session(practice["session_id"])
-                if session:
-                    practice["event_count"] = session.get("event_count")
-                    practice["body_id"] = session.get("body_id")
-                    metadata = session.get("metadata_json")
-                    if metadata is not None and not isinstance(metadata, dict):
-                        raise ValueError("invalid session domain metadata")
-                    metadata = metadata or {}
-                    if "evidence_domain" in metadata:
-                        practice["evidence_domain"] = recording_domain(metadata)
-            return practice
+        with PracticeCatalog.recording_snapshot(self.data_root.absolute(), path) as catalog:
+            return self.snapshot_record(catalog, practice_id)
 
     def recorded_events_path(self, practice_id: str) -> Path:
-        path = self.events_jsonl_path(practice_id)
-        if not path.exists():
-            record = self.recorded_practice(practice_id)
-            if record and record.get("events_jsonl_path"):
-                return Path(record["events_jsonl_path"])
-        return path
+        record = self.recorded_practice(practice_id)
+        if record:
+            return Path(record["events_jsonl_path"])
+        return self.events_jsonl_path(practice_id)
 
     def load_export_events(self, practice_id: str) -> list[dict[str, Any]]:
         jsonl_path = self.recorded_events_path(practice_id)

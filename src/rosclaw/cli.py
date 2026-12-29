@@ -746,11 +746,6 @@ def cmd_practice_replay(args: argparse.Namespace) -> int:
     practice_id = args.episode_id
     data_root = resolve_practice_data_root(getattr(args, "data_root", None))
     layout = PracticeLayout(data_root)
-    record = layout.recorded_practice(practice_id)
-
-    if record is None:
-        print(f"[ROSClaw] Practice '{practice_id}' not found.", file=sys.stderr)
-        return 1
 
     from collections import Counter
 
@@ -758,7 +753,11 @@ def cmd_practice_replay(args: argparse.Namespace) -> int:
     type_counts: Counter[str] = Counter()
     sample: list[dict[str, Any]] = []
     try:
-        for ev in iter_recording_events(layout.recorded_events_path(practice_id)):
+        record = layout.recorded_practice(practice_id)
+        if record is None:
+            print(f"[ROSClaw] Practice '{practice_id}' not found.", file=sys.stderr)
+            return 1
+        for ev in iter_recording_events(Path(record["events_jsonl_path"])):
             if len(sample) < 5:
                 sample.append(ev)
             source_counts[ev.get("source", "unknown")] += 1
@@ -797,12 +796,12 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
     if args.format == "jsonl":
         practice_id = args.practice_id or episode_id
         layout = PracticeLayout(args.data_root)
-        jsonl_path = layout.recorded_events_path(practice_id)
-        if not jsonl_path.exists():
-            print(f"[ROSClaw] Practice '{practice_id}' events not found.", file=sys.stderr)
-            return 1
         out_path = args.output
         try:
+            jsonl_path = layout.recorded_events_path(practice_id)
+            if not jsonl_path.exists():
+                print(f"[ROSClaw] Practice '{practice_id}' events not found.", file=sys.stderr)
+                return 1
             if out_path:
                 from tempfile import TemporaryDirectory
 
@@ -1617,6 +1616,7 @@ def cmd_practice_query(args: argparse.Namespace) -> int:
         return 1
     try:
         command = args.query_command
+        results: list[dict[str, Any]] | dict[str, Any] | None
         if command == "episodes":
             results = query.list_episodes(
                 body_id=getattr(args, "body_id", None),
