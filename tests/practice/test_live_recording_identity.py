@@ -483,7 +483,8 @@ def test_live_owner_survives_sparse_frames_and_archive(capture, location):
     assert rec.summary.recovery_sha256
     from rosclaw.practice.storage.recovery import read_recording
 
-    read_recording(layout, "p", None, None, index_chunks=True)
+    recovery, _ = read_recording(layout, "p", None, None, index_chunks=True)
+    assert OWNER.items() <= recovery["metadata"].items()
 
 
 @pytest.mark.parametrize("field", OWNER)

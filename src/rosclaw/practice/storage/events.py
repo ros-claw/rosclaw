@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
@@ -13,6 +12,7 @@ from rosclaw.contracts.common import recording_domain
 from rosclaw.utils.files import (
     check_json_fields,
     parse_json_value,
+    read_json_object,
     read_regular_file,
     regular_file,
     unique_json_fields,
@@ -33,17 +33,35 @@ def recording_parts(path: Path) -> list[Path]:
     return [*parts, path]
 
 
-def recording_lines(path: Path) -> Iterator[tuple[Path, int, str]]:
-    for part in recording_parts(path):
+def recording_fingerprint(path: Path) -> tuple[str, int]:
+    """Hash all bytes in writer order, including rotated parts and any empty tail."""
+    digest = hashlib.sha256()
+    size = 0
+    parts = recording_parts(path)
+    for part in parts:
+        with regular_file(part.absolute(), None) as (handle, length):
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            size += length
+    if parts != recording_parts(path):
+        raise ValueError("recording changed while hashing")
+    return digest.hexdigest(), size
+
+
+def recording_lines(
+    path: Path, *, on_line: Callable[[bytes], object] | None = None,
+) -> Iterator[tuple[Path, int, str]]:
+    parts = recording_parts(path)
+    for part in parts:
         with regular_file(part.absolute(), None) as (handle, _):
-            # Keep the descriptor open for the stability check on exit.
-            stream = io.TextIOWrapper(handle, encoding="utf-8")
-            try:
-                for number, line in enumerate(stream, 1):
-                    if line.strip():
-                        yield part, number, line
-            finally:
-                stream.detach()
+            for number, raw in enumerate(handle, 1):
+                if on_line is not None:
+                    on_line(raw)
+                line = raw.decode("utf-8")
+                if line.strip():
+                    yield part, number, line
+    if parts != recording_parts(path):
+        raise ValueError("recording changed while reading")
 
 
 # Quality diagnostics must see NaN/Inf to count them, but must never choose
@@ -56,9 +74,7 @@ def iter_recording_events(
 ) -> Iterator[dict[str, Any]]:
     """Optionally hash the input as it is read, independent of segment boundaries."""
     decode = parse_json_value if strict_numbers else _DIAGNOSTIC_DECODER.decode
-    for part, number, line in recording_lines(path):
-        if on_line is not None:
-            on_line(line.encode())
+    for part, number, line in recording_lines(path, on_line=on_line):
         try:
             event = decode(line)
         except (ValueError, RecursionError) as exc:
@@ -71,6 +87,8 @@ def iter_recording_events(
 class RecordingIdentityError(ValueError):
     """Automatic retries must not erase the recording scope of a failed notification."""
 
+
+MIGRATION_FORMAT = "practice.migration.1.3.v1"
 
 OWNER_FIELDS = ("tenant_id", "project_id", "site_id", "policy_id")
 RECORDING_FIELDS = (
@@ -144,8 +162,7 @@ def bind_recorded_event(
             raise ValueError("inconsistent event log time")
     except (ValueError, RecursionError) as exc:
         raise RecordingIdentityError("invalid Practice event data or log time") from exc
-    resolved = recording_identity(identity, [*declarations, vars(event)])
-    check_event_id(event.event_id, seen)
+    resolved = event_identity(recording_identity(identity, declarations), vars(event), seen)
     for key in ("session_id", "episode_id", "task_id", "skill_id", *OWNER_FIELDS):
         if getattr(event, key) is None:
             setattr(event, key, resolved[key])
@@ -217,16 +234,72 @@ def validate_recording_domain(
     return domain
 
 
+def event_identity(
+    identity: dict[str, str | None], event: Mapping[str, Any], seen: set[str],
+) -> dict[str, str | None]:
+    """Claims inside a failure or response must identify the same observation."""
+    if not isinstance(event, dict):
+        raise RecordingIdentityError("expected an event object")
+    declarations = [event]
+    if event.get("event_type") in ("failure_event", "how_intervention_event"):
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            raise RecordingIdentityError("missing failure or intervention payload")
+        declarations.append(payload)
+        for key in ("body_id", "trace_id", "action_id"):
+            value = payload.get(key)
+            if value is not None and (
+                not isinstance(value, str) or not value.strip() or event.get(key) not in (None, value)
+            ):
+                raise RecordingIdentityError(f"conflicting {key} on observation")
+    resolved = recording_identity(identity, declarations)
+    if "event_id" in event:
+        check_event_id(event["event_id"], seen)
+    return resolved
+
+
+def check_wire_event(
+    event: dict[str, Any], *, legacy_clocks: bool = False, sequence: int | None = None,
+) -> None:
+    """Validate declared v1 wire data without generating missing IDs or clocks."""
+    from rosclaw.practice.schemas import SCHEMA_VERSION, PracticeEventEnvelope
+
+    if sequence is None and "schema_version" not in event:
+        return
+    if event.get("schema_version") != SCHEMA_VERSION:
+        raise RecordingIdentityError("invalid practice event schema")
+    if not {"event_id", "timestamp_utc", "timestamp_ns"} <= event.keys():
+        raise RecordingIdentityError("incomplete practice event")
+    try:
+        frame = PracticeEventEnvelope.model_validate(event, strict=True)
+        if sequence is not None and frame.sequence_id != sequence:
+            raise ValueError("inconsistent event sequence")
+        if not legacy_clocks and frame.utc_nanoseconds() != frame.timestamp_ns:
+            raise ValueError("inconsistent log time")
+    except ValueError as exc:
+        raise RecordingIdentityError("invalid practice event or clock") from exc
+
+
+def migrated_clocks(manifest: dict[str, Any]) -> bool:
+    # The migration descriptor is never a switch on an arbitrary event/fixture.
+    legacy = manifest.get("legacy_source")
+    if legacy is None:
+        return False
+    if (
+        not isinstance(legacy, dict)
+        or legacy.get("format") != MIGRATION_FORMAT
+        or "evidence_domain" in manifest
+        or not isinstance(legacy.get("stream"), dict)
+    ):
+        raise RecordingIdentityError("invalid legacy recording descriptor")
+    return True
+
+
 def validate_recording_scope(
     header: dict[str, Any], events: list[dict[str, Any]], *sources: dict[str, Any],
 ) -> dict[str, str | None]:
     """One event stream may fill sparse identity fields, never switch their values."""
     seen: set[str] = set()
-    for event in events:
-        if not isinstance(event, dict):
-            raise RecordingIdentityError("expected an event object")
-        if "event_id" in event:
-            check_event_id(event["event_id"], seen)
     # Multi-body recordings are supported, but there is only one primary body.
     primary = None
     for source in (header, *sources):
@@ -236,7 +309,72 @@ def validate_recording_scope(
                 raise RecordingIdentityError("invalid or mixed recording body_id")
             primary = body
     identity = recording_identity(manifest_identity(header), (manifest_identity(s) for s in sources))
-    return recording_identity(identity, events)
+    for event in events:
+        identity = event_identity(identity, event, seen)
+    return identity
+
+
+class RecordingStream:
+    """Validate a single logical stream against the locally bound headers.
+
+    Callers must exhaust the iterator before using or publishing derived results.
+    Rotated segments and the active tail share the same identity and event IDs.
+    """
+
+    def __init__(self, practice: dict[str, Any], *, expect_manifest: bool = True):
+        self.path = Path(practice["events_jsonl_path"])
+        directory = self.path.parent.parent
+        docs = [practice]
+        self.legacy = False
+        manifest = directory / "manifest.yaml"
+        episode = directory / "episode.json"
+        if expect_manifest and (manifest.exists() or manifest.is_symlink()):
+            docs.append(read_recording_manifest(manifest))
+            self.legacy = migrated_clocks(docs[-1])
+        if episode.exists() or episode.is_symlink():
+            docs.append(read_json_object(episode))
+        self.identity = validate_recording_scope(practice, [], *docs[1:])
+        self.header = practice if practice.get("session_id") else docs[-1]
+        recording_domain(self.header, *docs[1:])
+        self.seal = practice.get("event_seal")
+        self.events_sha256 = ""
+        self.expected = None
+        for doc in docs:
+            count = doc.get("event_count")
+            if count is None:
+                continue
+            if type(count) is not int or count < 0 or self.expected not in (None, count):
+                raise RecordingIdentityError("inconsistent recording event count")
+            self.expected = count
+
+    def events(
+        self, *, on_line: Callable[[bytes], object] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        count = 0
+        seen: set[str] = set()
+        digest = hashlib.sha256()
+        size = 0
+
+        def account(line: bytes) -> None:
+            nonlocal size
+            digest.update(line)
+            size += len(line)
+            if on_line is not None:
+                on_line(line)
+
+        for event in iter_recording_events(self.path, on_line=account):
+            count += 1
+            recording_domain(self.header, event.get("quality", {}))
+            self.identity = event_identity(self.identity, event, seen)
+            check_wire_event(
+                event, legacy_clocks=self.legacy, sequence=count if self.seal else None,
+            )
+            yield event
+        if self.expected is not None and count != self.expected:
+            raise RecordingIdentityError("recording event count mismatch")
+        self.events_sha256 = digest.hexdigest()
+        if self.seal is not None and (self.events_sha256, size) != self.seal:
+            raise RecordingIdentityError("recording does not match sealed event stream")
 
 
 def read_session(directory: str | Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:

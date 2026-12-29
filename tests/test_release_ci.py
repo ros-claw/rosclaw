@@ -552,3 +552,9 @@ def test_seekdb_requires_relocated_practice_proof():
     from scripts.ci.verify_seekdb import REQUIRED, SQL
 
     assert (SQL, "test_practice_relocated_replay_uses_only_selected_root") in REQUIRED
+
+
+def test_seekdb_requires_scoped_practice_proof():
+    from scripts.ci.verify_seekdb import REQUIRED, SQL
+
+    assert (SQL, "test_scoped_practice_rejects_late_owner_changes_before_sql") in REQUIRED

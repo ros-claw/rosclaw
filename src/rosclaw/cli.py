@@ -65,7 +65,7 @@ from rosclaw.practice.config import (
 )
 from rosclaw.practice.control import cmd_practice_init, cmd_practice_start, cmd_practice_stop
 from rosclaw.practice.storage.catalog import PracticeCatalog
-from rosclaw.practice.storage.events import iter_recording_events, recording_lines
+from rosclaw.practice.storage.events import RecordingStream, iter_recording_events
 from rosclaw.practice.storage.fallback_sync import FallbackSync
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.provider.core.registry import ProviderRegistry
@@ -756,7 +756,7 @@ def cmd_practice_replay(args: argparse.Namespace) -> int:
         if record is None:
             print(f"[ROSClaw] Practice '{practice_id}' not found.", file=sys.stderr)
             return 1
-        for ev in iter_recording_events(Path(record["events_jsonl_path"])):
+        for ev in RecordingStream(record).events():
             if len(sample) < 5:
                 sample.append(ev)
             source_counts[ev.get("source", "unknown")] += 1
@@ -797,28 +797,27 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
         layout = PracticeLayout(args.data_root)
         out_path = args.output
         try:
-            jsonl_path = layout.recorded_events_path(practice_id)
-            if not jsonl_path.exists():
-                print(f"[ROSClaw] Practice '{practice_id}' events not found.", file=sys.stderr)
-                return 1
-            if out_path:
-                from tempfile import TemporaryDirectory
+            import shutil
+            from tempfile import TemporaryDirectory
 
-                output = Path(out_path).resolve()
-                if output.parent == jsonl_path.resolve().parent and (
-                    output.name == jsonl_path.name or output.name.startswith(jsonl_path.name + ".")
-                ):
-                    raise ValueError("export would overwrite a recording segment")
-                with TemporaryDirectory(dir=output.parent) as folder:
-                    staged = Path(folder) / "events.jsonl"
-                    with staged.open("w", encoding="utf-8") as stream:
-                        for _, _, line in recording_lines(jsonl_path):
-                            stream.write(line)
+            recording = layout.export_stream(practice_id)
+            output = Path(out_path).absolute() if out_path else None
+            if output and (output.is_symlink() or output.resolve().is_relative_to(
+                recording.path.resolve().parent.parent
+            )):
+                raise ValueError("export would overwrite recording data")
+            # Stage stdout too. A conflicting last frame invalidates the whole export.
+            with TemporaryDirectory(dir=output.parent if output else None) as folder:
+                staged = Path(folder) / "events.jsonl"
+                with staged.open("wb") as stream:
+                    for _ in recording.events(on_line=stream.write):
+                        pass
+                if output:
                     staged.replace(output)
-                print(f"[ROSClaw] Exported JSONL to {out_path}")
-            else:
-                for _, _, line in recording_lines(jsonl_path):
-                    sys.stdout.write(line)
+                    print(f"[ROSClaw] Exported JSONL to {out_path}")
+                else:
+                    with staged.open(encoding="utf-8") as text:
+                        shutil.copyfileobj(text, sys.stdout)
         except (ValueError, OSError) as exc:
             print(f"[ROSClaw] Cannot export recording: {exc}", file=sys.stderr)
             return 1

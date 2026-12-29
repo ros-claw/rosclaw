@@ -3273,3 +3273,29 @@ def test_practice_relocated_replay_uses_only_selected_root(store, tmp_path):
     assert store.query("episodes") == [episode]
     assert not original.exists()
     assert {name: store.count(name) for name in first.table_counts} == first.table_counts
+
+
+def test_scoped_practice_rejects_late_owner_changes_before_sql(store, tmp_path, capsys):
+    from rosclaw.practice.seekdb_ingestor import PracticeFactIngestor, verify_practice_facts
+    from tests.practice.test_fact_ownership import OWNER, PID, record, replace_events
+
+    layout = record(tmp_path, capsys)
+    frames = layout.load_export_events(PID)
+    path = layout.events_jsonl_path(PID)
+    original = path.read_bytes()
+    with PracticeFactIngestor(layout.data_root, seekdb_client=store) as writer:
+        for field in OWNER:
+            frames[-1][field] = OWNER[field].upper()
+            replace_events(layout, frames)
+            result = writer.ingest_practice(PID)
+            assert not result.committed
+            assert not store.count("episodes") and not store.count("failures")
+            frames[-1][field] = OWNER[field]
+        path.write_bytes(original)
+        result = writer.ingest_practice(PID)
+        assert result.success and not result.replayed
+        assert writer.ingest_practice(PID).replayed
+        for table, count in verify_practice_facts(store, layout.data_root, PID).items():
+            rows = store.query(table)
+            assert len(rows) == count
+            assert all(OWNER.items() <= row["metadata"].items() for row in rows)

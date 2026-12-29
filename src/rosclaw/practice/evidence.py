@@ -23,7 +23,10 @@ from rosclaw.practice.schemas import (
 )
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import (
+    RecordingStream,
+    check_wire_event,
     iter_recording_events,
+    migrated_clocks,
     read_recording_manifest,
     recording_identity,
     validate_recording_domain,
@@ -142,7 +145,10 @@ def _load_from_paths(
         practice=practice,
     )
 
-    events = list(iter_recording_events(events_path))
+    events = (
+        list(RecordingStream(practice).events())
+        if practice else list(iter_recording_events(events_path))
+    )
     if not events:
         raise ValueError("no events in recording")
     provider = (
@@ -160,6 +166,10 @@ def _load_from_paths(
     scope = validate_recording_scope(
         episode, events, manifest, catalog_episode or {}, practice or {}, session or {}, metadata or {},
     )
+    if not practice:
+        legacy_clocks = migrated_clocks(manifest)
+        for event in events:
+            check_wire_event(event, legacy_clocks=legacy_clocks)
     if scope["practice_id"] not in (None, session_dir.name):
         raise ValueError("practice_id does not match the recording directory")
     if provider is not None:
@@ -220,12 +230,14 @@ def _load_from_catalog(
         if not practice or (session_id and not session):
             raise ValueError("incomplete recording catalog entry")
         practice_id = practice["practice_id"]
+        practice = layout.snapshot_record(catalog, practice_id)
+        if practice is None:
+            raise ValueError("incomplete recording catalog entry")
 
     session_dir = layout.session_dir(practice_id)
     directory = layout.session_dir(episode_id)
     if session_dir != directory and (directory.exists() or directory.is_symlink()):
         raise ValueError("ambiguous recording directory")
-    practice = layout.local_practice(practice)
     episode_path = Path(practice["episode_json_path"])
     manifest_path = Path(practice["manifest_path"])
     events_path = Path(practice["events_jsonl_path"])

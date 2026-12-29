@@ -14,7 +14,14 @@ import yaml
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.schemas import SCHEMA_VERSION, PracticeEventEnvelope
 from rosclaw.practice.storage.catalog import PracticeCatalog, validate_recording_commit
-from rosclaw.practice.storage.events import check_event_id, manifest_identity, recording_identity
+from rosclaw.practice.storage.events import (
+    MIGRATION_FORMAT,
+    OWNER_FIELDS,
+    event_identity,
+    manifest_identity,
+    recording_identity,
+    validate_recording_scope,
+)
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.snapshot_files import (
     _check_reference,
@@ -35,7 +42,6 @@ from rosclaw.utils.files import parse_json_object
 from rosclaw.utils.yaml import load_unique_yaml
 
 _FORMAT = "practice.recovery.v1"
-MIGRATION_FORMAT = "practice.migration.1.3.v1"
 _MAX_RECEIPT = 1024 * 1024
 
 
@@ -101,7 +107,7 @@ def _snapshot(layout: PracticeLayout, pid: str, *, verify_files: bool) -> bytes:
                     k: metadata[k]
                     for k in (
                         "body_id",
-                        "policy_id",
+                        *OWNER_FIELDS,
                         "sources",
                         "seekdb_enabled",
                         "flush_barrier",
@@ -172,8 +178,7 @@ def _verify_events(
             or b"\n" in raw
         ):
             raise ValueError("recording event identity, time or sequence mismatch")
-        identity = recording_identity(identity, [vars(event)])
-        check_event_id(event.event_id, seen)
+        identity = event_identity(identity, vars(event), seen)
         if count == 1 and data["body_id"] and event.body_id not in (None, data["body_id"]):
             raise ValueError("mixed body_id in recording header")
         recording_domain(data["metadata"], event.quality)
@@ -307,6 +312,7 @@ def _verify_metadata(root: Path, receipt: bytes, pid: str) -> tuple[dict[str, An
     status = manifest["status"]
     episode = parse_json_object(documents["episode_json"])
     recording_domain(data["metadata"], manifest, episode)
+    validate_recording_scope(manifest, [], episode, data, data["metadata"])
     verify_episode(manifest, episode, eid, data["body_id"])
     if (
         not isinstance(summary, dict)

@@ -30,6 +30,7 @@ RESTORE = {
 }
 REQUIRED = {
     (SQL, "test_practice_relocated_replay_uses_only_selected_root"),
+    (SQL, "test_scoped_practice_rejects_late_owner_changes_before_sql"),
     ("tests.storage.test_practice_legacy", "test_legacy_practice_replay_keeps_scope_and_outcome"),
     (SQL, "test_immutable_fact_conflict_rolls_back_sibling_writes"),
     PROJECTION,

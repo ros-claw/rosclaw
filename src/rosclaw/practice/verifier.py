@@ -15,7 +15,13 @@ from pathlib import Path
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.storage.catalog import PracticeCatalog
-from rosclaw.practice.storage.events import iter_recording_events
+from rosclaw.practice.storage.events import (
+    RecordingStream,
+    check_wire_event,
+    event_identity,
+    iter_recording_events,
+    recording_fingerprint,
+)
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.snapshot_files import _file_fingerprint, _read, _token
 from rosclaw.utils.files import parse_json_object
@@ -150,8 +156,14 @@ class PracticeVerifier:
             report.add("error", "events_jsonl", f"events.jsonl missing: {events_path}")
         else:
             report.checked.append("events_jsonl_exists")
+            try:
+                snapshot = self._layout.snapshot_record(catalog, practice_id)
+                stream = RecordingStream(snapshot or practice, expect_manifest=self._expect_manifest)
+            except (ValueError, OSError, RecursionError) as exc:
+                report.add("error", "recording", f"invalid recording header: {exc}")
+                return
             self._verify_jsonl(
-                events_path,
+                stream,
                 report,
                 required_event_types or [],
                 catalog.count_source_events(practice_id),
@@ -228,17 +240,10 @@ class PracticeVerifier:
         if not session_id:
             return
 
-        artifacts = catalog.list_artifacts_v2(session_id=session_id)
         report.checked.append("artifact_records")
-        if not artifacts:
-            report.add(
-                "warning" if not report.strict else "error",
-                "artifacts",
-                "no v2 artifact records found",
-            )
-            return
-
-        for artifact in artifacts:
+        count = 0
+        for artifact in catalog.session_artifacts(session_id):
+            count += 1
             key = artifact.get("artifact_id")
             kind = artifact.get("artifact_type")
             try:
@@ -265,10 +270,24 @@ class PracticeVerifier:
             except (OSError, ValueError) as exc:
                 report.add("error", "artifact", f"{key}: {exc}")
 
+        session = catalog.get_session(session_id)
+        declared = (session or {}).get("artifact_count") or 0
+        if type(declared) is not int or declared < 0 or count < declared:
+            report.add("error", "artifacts", "catalog missing declared artifacts")
+        if not count:
+            report.add(
+                "warning" if not report.strict else "error",
+                "artifacts",
+                "no v2 artifact records found",
+            )
+
     def _verify_file(self, path: Path, entry: dict, scope: str, report: VerificationReport) -> None:
         key = entry.get("artifact_id")
         try:
-            digest, size = _file_fingerprint(self._data_root, path)
+            if entry.get("artifact_type") == "events_jsonl" and scope == "artifact":
+                digest, size = recording_fingerprint(path)
+            else:
+                digest, size = _file_fingerprint(self._data_root, path)
         except FileNotFoundError:
             report.add("error", scope, f"{key}: file missing: {path}")
             return
@@ -286,23 +305,42 @@ class PracticeVerifier:
             return
         sid = _token(practice["session_id"], "session ID")
         root = self._layout.sessions_dir / sid
-        if not root.is_dir():
-            return
-        for path in sorted(root.rglob("artifact_manifest.yaml")):
+        episode_id = practice.get("episode_id")
+        session = catalog.get_session(sid)
+        summary_id = f"summary_{episode_id}"
+        summary = catalog.get_artifact_v2(summary_id) if episode_id else None
+        # The coordinator counts primary files. The recorder counts derived
+        # artifacts and registers the summary both in the catalog and on disk.
+        minimum = (session or {}).get("artifact_count") if summary else 0
+        declared = minimum if type(minimum) is int else 0
+        expected = self._artifact_store.manifest_path(sid, episode_id)
+        paths = set(root.rglob("artifact_manifest.yaml")) if root.is_dir() else set()
+        if summary:
+            paths.add(expected)
+        for path in sorted(paths):
             try:
                 eid = None if path.parent == root else path.parent.name
                 if path != self._artifact_store.manifest_path(sid, eid):
                     raise ValueError("unexpected artifact manifest location")
                 if "episode_artifact_manifests" not in report.checked:
                     report.checked.append("episode_artifact_manifests")
-                for record in self._artifact_store.list_artifacts(sid, eid):
+                records = self._artifact_store.list_artifacts(sid, eid)
+                if path == expected:
+                    if len(records) < declared:
+                        raise ValueError("manifest missing declared artifacts")
+                    if summary and not any(
+                        record.artifact_id == summary_id and record.sha256 == summary["sha256"]
+                        and record.artifact_type == "summary" for record in records
+                    ):
+                        raise ValueError("missing or inconsistent episode summary")
+                for record in records:
                     self._verify_file(Path(record.path), record.to_dict(), "artifact_manifest", report)
             except (ValueError, OSError, RecursionError) as exc:
                 report.add("error", "artifact_manifest", f"{path.name}: unreadable: {exc}")
 
     @staticmethod
     def _verify_jsonl(
-        path: Path,
+        stream: RecordingStream,
         report: VerificationReport,
         required: list[str],
         catalog_count: int,
@@ -311,8 +349,18 @@ class PracticeVerifier:
         level = "error" if report.strict else "warning"
         kinds: set[str] = set()
         count = 0
+        seen: set[str] = set()
+        total = 0
         try:
-            for i, event in enumerate(iter_recording_events(path), 1):
+            for i, event in enumerate(iter_recording_events(stream.path), 1):
+                total += 1
+                try:
+                    stream.identity = event_identity(stream.identity, event, seen)
+                    check_wire_event(
+                        event, legacy_clocks=stream.legacy, sequence=i if stream.seal else None,
+                    )
+                except ValueError as exc:
+                    report.add("error", "event_envelope", f"line {i}: {exc}")
                 try:
                     recording_domain(metadata, event.get("quality", {}))
                 except ValueError as exc:
@@ -330,7 +378,7 @@ class PracticeVerifier:
                             "event_envelope",
                             f"line {i}: missing required field: {field_name}",
                         )
-                if "timestamp_ns" in event and not isinstance(event["timestamp_ns"], int):
+                if "timestamp_ns" in event and type(event["timestamp_ns"]) is not int:
                     report.add(
                         level, "event_envelope", f"line {i}: timestamp_ns must be an integer"
                     )
@@ -359,6 +407,8 @@ class PracticeVerifier:
         for kind in required:
             if kind not in kinds:
                 report.add("error", "event_types", f"missing required event type: {kind}")
+        if stream.expected not in (None, total):
+            report.add("error", "event_count", "recording event count mismatch")
         if catalog_count != count:
             report.add(
                 "error",

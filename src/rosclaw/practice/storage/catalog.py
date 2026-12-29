@@ -1265,6 +1265,14 @@ class PracticeCatalog:
             return None
         return self._decode_json_field(dict(row), "metadata_json")
 
+    def session_artifacts(self, session_id: str) -> Iterator[dict[str, Any]]:
+        """Visit all rows in a verification snapshot, independent of UI page size."""
+        with self._lock, contextlib.closing(self._conn.execute(
+            "SELECT * FROM practice_artifacts WHERE session_id = ?", (session_id,)
+        )) as cursor:
+            for row in cursor:
+                yield self._decode_json_field(dict(row), "metadata_json")
+
     def list_artifacts_v2(
         self,
         session_id: str | None = None,

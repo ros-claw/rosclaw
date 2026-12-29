@@ -13,7 +13,7 @@ import yaml
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.config import PracticeSession, PracticeSummary
 from rosclaw.practice.storage.events import (
-    iter_recording_events,
+    RecordingStream,
     owner_fields,
     read_recording_manifest,
     recording_identity,
@@ -87,6 +87,20 @@ class PracticeLayout:
             if not session or session["practice_id"] != practice_id:
                 raise ValueError("incomplete or mismatched recording session")
             practice["event_count"] = session.get("event_count")
+            asset = catalog.get_artifact_v2(f"{practice_id}_events_jsonl")
+            if asset is not None:
+                if (
+                    asset.get("session_id") != practice["session_id"]
+                    or asset.get("episode_id") != practice.get("episode_id")
+                    or asset.get("artifact_type") != "events_jsonl"
+                    or not isinstance(asset.get("sha256"), str)
+                    or type(asset.get("size_bytes")) is not int
+                ):
+                    raise ValueError("invalid event stream binding")
+                self.local_reference(self.events_jsonl_path(practice_id), asset.get("path"))
+                practice["event_seal"] = (asset["sha256"], asset["size_bytes"])
+            elif session.get("artifact_count"):
+                raise ValueError("missing event stream binding")
             practice["body_id"] = session.get("body_id")
             metadata = session.get("metadata_json")
             if metadata is not None and not isinstance(metadata, dict):
@@ -114,12 +128,20 @@ class PracticeLayout:
             return Path(record["events_jsonl_path"])
         return self.events_jsonl_path(practice_id)
 
-    def load_export_events(self, practice_id: str) -> list[dict[str, Any]]:
-        jsonl_path = self.recorded_events_path(practice_id)
-        if not jsonl_path.exists():
-            return []
+    def export_stream(self, practice_id: str) -> RecordingStream:
+        record = self.recorded_practice(practice_id)
+        if record is None:
+            record = {
+                "practice_id": practice_id,
+                "events_jsonl_path": str(self.events_jsonl_path(practice_id)),
+            }
+        return RecordingStream(record)
 
-        return list(iter_recording_events(jsonl_path))
+    def load_export_events(self, practice_id: str) -> list[dict[str, Any]]:
+        stream = self.export_stream(practice_id)
+        if not stream.path.exists() and not stream.path.is_symlink():
+            return []
+        return list(stream.events())
 
     def ensure_directories(self) -> None:
         for sub in (

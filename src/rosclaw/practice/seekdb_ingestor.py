@@ -285,6 +285,16 @@ def _prepare_recording(
         if policy is not None:
             policy["status"] = "promoted" if promotion.get("passed") is True else "rejected"
 
+    # An unscoped recording retains its pre-scope digest. Candidate policies
+    # may differ from the policy that was active during this recording.
+    owner = {k: v for k, v in bundle.ownership.items() if k != "policy_id"}
+    if owner:
+        for row in rows.values():
+            metadata = row.get("metadata") or {}
+            if any(metadata.get(k) not in (None, v) for k, v in owner.items()):
+                raise FactConflictError("conflicting fact ownership")
+            row["metadata"] = {**metadata, **owner}
+
     # Preserve the idempotency digest of episodes written before domain labels.
     if "evidence_domain" in practice:
         from rosclaw.contracts.common import recording_domain

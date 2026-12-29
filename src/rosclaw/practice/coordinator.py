@@ -27,6 +27,7 @@ from rosclaw.practice.storage.events import (
     bind_recorded_event,
     manifest_digest,
     owner_fields,
+    recording_fingerprint,
     recording_identity,
     session_identity,
 )
@@ -777,7 +778,10 @@ class PracticeCoordinator(LifecycleMixin):
         for artifact_id, artifact_type, path, schema_name in entries:
             if not path.exists():
                 continue
-            stat = path.stat()
+            if artifact_type == "events_jsonl":
+                digest, size = recording_fingerprint(path)
+            else:
+                digest, size = ArtifactStore._compute_sha256(path), path.stat().st_size
             records.append(
                 {
                     "artifact_id": artifact_id,
@@ -785,8 +789,8 @@ class PracticeCoordinator(LifecycleMixin):
                     "episode_id": session.episode_id,
                     "artifact_type": artifact_type,
                     "path": str(path),
-                    "sha256": ArtifactStore._compute_sha256(path),
-                    "size_bytes": stat.st_size,
+                    "sha256": digest,
+                    "size_bytes": size,
                     "schema_name": schema_name,
                     "created_at": _utc_now_iso(),
                     "metadata_json": json.dumps(

@@ -8,15 +8,13 @@ into SeekDB by ``PracticeFactIngestor``.
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.ids import generate_asset_id, generate_candidate_id
-from rosclaw.practice.storage.events import iter_recording_events
+from rosclaw.practice.storage.events import RecordingStream, owner_fields
 from rosclaw.practice.storage.layout import PracticeLayout
 
 
@@ -34,6 +32,7 @@ class EpisodeFactBundle:
     artifact_refs: dict[str, str] = field(default_factory=dict)
     events_sha256: str = ""
     event_count: int = 0
+    ownership: dict[str, str] = field(default_factory=dict)
 
 
 class EpisodeFactExtractor:
@@ -88,7 +87,6 @@ class EpisodeFactExtractor:
         contact_distribution: dict[str, int] = {}
         forces: dict[str, dict[str, Any]] = {}
         temperatures: dict[str, float] = {}
-        digest = hashlib.sha256()
         observed_at = None
         groups = {
             "failure_event": result.failures,
@@ -97,14 +95,9 @@ class EpisodeFactExtractor:
             "promotion_result_event": result.promotion_results,
             "sim2real_delta_event": result.sim2real_deltas,
         }
-        for ev in iter_recording_events(Path(practice["events_jsonl_path"]), on_line=digest.update):
+        stream = RecordingStream(practice)
+        for ev in stream.events():
             result.event_count += 1
-            recording_domain(practice, ev.get("quality", {}))
-            if any(
-                ev.get(k) and practice.get(k) and ev[k] != practice[k]
-                for k in ("robot_id", "session_id", "episode_id")
-            ):
-                raise ValueError("event identity conflicts with the recording")
             if not ev.get("event_type") or not isinstance(ev.get("payload"), dict):
                 raise ValueError("invalid event envelope")
             event_type = ev["event_type"]
@@ -136,9 +129,8 @@ class EpisodeFactExtractor:
                 kind = payload.get("event_type", "unknown")
                 contact_distribution[kind] = contact_distribution.get(kind, 0) + 1
 
-        if practice.get("event_count") not in (None, result.event_count):
-            raise ValueError("recording event count mismatch")
-        result.events_sha256 = digest.hexdigest()
+        result.ownership = owner_fields(stream.identity)
+        result.events_sha256 = stream.events_sha256
         for stats in forces.values():
             stats["mean"] = stats.pop("sum") / stats["count"]
 
