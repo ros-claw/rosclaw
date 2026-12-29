@@ -44,9 +44,8 @@ from rosclaw.integrations.lerobot.execution import (
     PermitManager,
     SingleStepExecutor,
 )
-from rosclaw.integrations.lerobot.observation_adapter import adapt_observation_for_worker
 from rosclaw.integrations.lerobot.policy_runtime.manager import PersistentRuntimeManager
-from rosclaw.integrations.lerobot.rollout.loop import _build_snapshot
+from rosclaw.integrations.lerobot.rollout.loop import _prepare_observation
 from rosclaw.integrations.lerobot.rollout.practice_bridge import (
     finalize_rollout_practice_session,
 )
@@ -221,14 +220,13 @@ def run_rh56_execute(
                 break
             if raw_observation is None:
                 break
-            snapshot = _build_snapshot(raw_observation, step_index, session_id)
+            snapshot, worker_obs = _prepare_observation(raw_observation, step_index, session_id, None)
             observation_id = recorder.record_observation_validated(
                 snapshot.to_dict(),
                 {"status": "ok", "errors": []},
                 frame_id=str(step_index),
             )
 
-            worker_obs = adapt_observation_for_worker(raw_observation)
             infer_response = runtime.call(
                 "INFER",
                 {"session_id": session_id, "observation": worker_obs, "step_index": step_index},

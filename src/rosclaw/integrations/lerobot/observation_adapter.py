@@ -12,17 +12,30 @@ P4 contract semantics:
 
 - State order must be deterministic. If ``state`` is a list, ``state_names`` or
   an explicit ``ObservationContract`` must be supplied to name/order the joints.
-- Dict ``state`` is only accepted when an ``ObservationContract`` defines the
-  expected feature names and their order.
-- Missing names are a fail-closed error.
+- A mapping uses contract order or explicit names, never insertion order.
+- Flat LeRobot vectors may already be in policy order.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rosclaw.integrations.lerobot.contracts import ObservationContract
+from rosclaw.integrations.lerobot.contracts.observation import (
+    ObservationContract,
+    validate_joint_names,
+)
+
+
+@dataclass(frozen=True)
+class AdaptedObservation:
+    """One policy input and the corresponding joint order for trace channels."""
+
+    worker: dict[str, Any]
+    names: list[str] | None
+    indices: list[int] | None
+    source: dict[str, Any]
 
 
 def adapt_observation_for_worker(
@@ -56,17 +69,21 @@ def adapt_observation_for_worker(
         ValueError: if state ordering/naming cannot be determined.
         FileNotFoundError: if a referenced image file does not exist.
     """
-    parsed_contract = None
-    if contract is not None:
-        parsed_contract = (
-            ObservationContract.from_dict(contract)
-            if isinstance(contract, dict)
-            else contract
-        )
+    if isinstance(contract, dict):
+        contract = ObservationContract.from_dict(contract)
+    return adapt_observation(input_data, contract).worker
 
+
+def adapt_observation(
+    input_data: dict[str, Any], contract: ObservationContract | None = None
+) -> AdaptedObservation:
     observation = input_data.get("observation", input_data)
     if not isinstance(observation, dict):
         raise ValueError(f"Expected observation dict, got {type(observation).__name__}")
+    if observation is not input_data and any(
+        k in input_data for k in ("state", "observation.state", "state_names")
+    ):
+        raise ValueError("Conflicting outer and nested joint input")
     base_dir_raw = input_data.get("_base_dir") or observation.get("_base_dir")
     base_dir = Path(base_dir_raw) if base_dir_raw else None
 
@@ -78,7 +95,7 @@ def adapt_observation_for_worker(
         out["task"] = str(task)
 
     # State: support both flat and nested keys.
-    state = _extract_state(observation, parsed_contract)
+    state, names, indices = _extract_state(observation, contract)
     if state is not None:
         out["observation.state"] = state
 
@@ -88,73 +105,60 @@ def adapt_observation_for_worker(
         image_path = Path(path)
         if base_dir is not None and not image_path.is_absolute():
             image_path = base_dir / image_path
-        if not image_path.exists():
+        if not image_path.is_file():
             raise FileNotFoundError(f"Observation image not found: {image_path}")
         out[f"observation.images.{name}"] = str(image_path.resolve())
 
-    return out
+    return AdaptedObservation(out, names, indices, observation)
 
 
 def _extract_state(
     observation: dict[str, Any],
     contract: ObservationContract | None,
-) -> list[float] | None:
-    if "observation.state" in observation:
-        values = observation["observation.state"]
-        if isinstance(values, list):
-            return [float(v) for v in values]
-        raise ValueError("observation.state must be a list of floats")
+) -> tuple[list[float] | None, list[str] | None, list[int] | None]:
+    flat = "observation.state" in observation
+    if flat and "state" in observation:
+        raise ValueError("Conflicting state and observation.state inputs")
+    feature = contract.get_state_feature() if contract else None
+    if not flat and "state" not in observation:
+        if feature and feature.required:
+            raise ValueError("Missing required observation.state")
+        return None, None, None
 
-    state = observation.get("state")
-    if state is None:
-        return None
-
-    if isinstance(state, list):
-        names = _resolve_state_names(observation, contract)
+    state = observation["observation.state" if flat else "state"]
+    expected = contract.get_state_names() if contract else None
+    declared = (
+        validate_joint_names(observation["state_names"]) if "state_names" in observation else None
+    )
+    names = expected or declared
+    indices = None
+    if isinstance(state, dict) and not flat:
         if names is None:
-            raise ValueError(
-                "observation.state is a list but no state_names or ObservationContract "
-                "was provided; joint ordering is ambiguous."
-            )
-        if len(state) != len(names):
-            raise ValueError(
-                f"observation.state length ({len(state)}) does not match "
-                f"state_names length ({len(names)})."
-            )
-        return [float(v) for v in state]
+            raise ValueError("Dictionary state requires state_names or an ObservationContract")
+        if any(name not in state for name in names):
+            raise ValueError("State is missing expected joints")
+        values = [state[name] for name in names]
+    elif isinstance(state, list):
+        if names is None and not flat:
+            raise ValueError("State list has no state_names or ObservationContract")
+        if names and len(state) != len(names):
+            raise ValueError("State length does not match joint names")
+        values = state
+    else:
+        raise ValueError("Expected a state vector or a joint mapping")
 
-    if isinstance(state, dict):
-        names = _resolve_state_names(observation, contract)
-        if names is None:
-            raise ValueError(
-                "observation.state is a dict but no ObservationContract was provided; "
-                "joint ordering is ambiguous."
-            )
-        missing = [n for n in names if n not in state]
-        if missing:
-            raise ValueError(
-                f"observation.state keys missing expected joints: {missing}"
-            )
-        return [float(state[n]) for n in names]
-
-    return [float(state)]
-
-
-def _resolve_state_names(
-    observation: dict[str, Any],
-    contract: ObservationContract | None,
-) -> list[str] | None:
-    """Return an explicit ordering of state joint names if available."""
-    if contract is not None:
-        names = contract.get_state_names()
-        if names:
-            return names
-
-    explicit_names = observation.get("state_names")
-    if isinstance(explicit_names, list) and explicit_names:
-        return [str(n) for n in explicit_names]
-
-    return None
+    if declared and expected:
+        if set(declared) != set(expected):
+            raise ValueError("State names do not match the ObservationContract")
+        positions = {name: i for i, name in enumerate(declared)}
+        indices = [positions[name] for name in expected]
+        if isinstance(state, list):
+            values = [state[i] for i in indices]
+    if not values or (feature and feature.shape and feature.shape != [len(values)]):
+        raise ValueError("Unexpected observation.state shape")
+    if any(type(v) not in (int, float) or not abs(v) <= 3.4028234e38 for v in values):
+        raise ValueError("Expected finite float32 joint values")
+    return [float(v) for v in values], names, indices
 
 
 def _extract_images(observation: dict[str, Any]) -> dict[str, str]:

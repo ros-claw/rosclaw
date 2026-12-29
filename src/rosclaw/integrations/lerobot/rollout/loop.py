@@ -26,10 +26,11 @@ from rosclaw.integrations.lerobot.contracts import (
     ObservationSnapshot,
     validate_observation_snapshot,
 )
-from rosclaw.integrations.lerobot.observation_adapter import adapt_observation_for_worker
+from rosclaw.integrations.lerobot.observation_adapter import adapt_observation
 from rosclaw.integrations.lerobot.policy_runtime.manager import PersistentRuntimeManager
 from rosclaw.integrations.lerobot.rollout.metrics import RolloutMetrics, StepTimer
 from rosclaw.integrations.lerobot.rollout.observation_source import (
+    FEEDBACK_CHANNELS,
     BodyObservationSource,
     FixtureObservationSource,
     ObservationSource,
@@ -390,7 +391,10 @@ def _run_step(
 ) -> dict[str, Any] | None:
     try:
         raw_observation = source.get_observation(step_index)
-    except ValueError as exc:
+        if raw_observation is None:
+            return None
+        snapshot, worker_obs = _prepare_observation(raw_observation, step_index, session_id, contract)
+    except (ValueError, OSError, TypeError) as exc:
         metrics.observation_validation_failures += 1
         message = str(exc)
         recorder.record_observation_failed(
@@ -404,13 +408,8 @@ def _run_step(
             "reason": RolloutStopReason.OBSERVATION_REQUIRED_MISSING,
             "errors": [message],
         }
-    if raw_observation is None:
-        return None
 
-    snapshot = _build_snapshot(raw_observation, step_index, session_id)
-    # With a contract, reject unknown/future source capture before adaptation
-    # or INFER. Receipt time records arrival only; it cannot establish freshness.
-    # Each step validates its own snapshot, so a later valid source can recover.
+    # Receipt time cannot establish freshness. Check the exact policy input.
     validation_report: dict[str, Any] = {"status": "ok", "errors": []}
     if contract is not None:
         validation = validate_observation_snapshot(contract, snapshot)
@@ -435,15 +434,6 @@ def _run_step(
         parent_event_id=parent_event_id,
         frame_id=str(step_index),
     )
-
-    try:
-        worker_obs = adapt_observation_for_worker(raw_observation, contract=contract)
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "stop": True,
-            "reason": RolloutStopReason.OBSERVATION_REQUIRED_MISSING,
-            "errors": [f"Observation adaptation failed: {exc}"],
-        }
 
     with StepTimer() as infer_timer:
         infer_response = runtime.call(
@@ -598,48 +588,53 @@ def _build_snapshot(
     step_index: int,
     session_id: str,
 ) -> ObservationSnapshot:
-    values = observation.get("observation.state", [])
-    names = observation.get("state_names")
-    if names is None and "state" in observation and isinstance(observation["state"], dict):
-        names = list(observation["state"].keys())
-    features = {
-        "observation.state": ObservationFeatureSnapshot(
-            valid=True,
-            values=list(values),
-            names=list(names) if names else None,
+    return _prepare_observation(observation, step_index, session_id, None)[0]
+
+
+def _prepare_observation(
+    observation: dict[str, Any],
+    step_index: int,
+    session_id: str,
+    contract: ObservationContract | None,
+) -> tuple[ObservationSnapshot, dict[str, Any]]:
+    received = time.monotonic_ns()
+    adapted = adapt_observation(observation, contract)
+    source, worker, names = adapted.source, adapted.worker, adapted.names
+    if "observation.state" not in worker and not any(
+        key.startswith("observation.images.") for key in worker
+    ):
+        raise ValueError("Missing sensor input for policy inference")
+    features = {}
+    if "observation.state" in worker:
+        features["observation.state"] = ObservationFeatureSnapshot(
+            values=list(worker["observation.state"]), names=names
         )
-    }
     # P5: record RH56 feedback channels as observation features so the
     # Practice trace carries force/current/temperature/status evidence.
-    for key in (
-        "observation.force",
-        "observation.current",
-        "observation.temperature",
-        "observation.status",
-    ):
-        channel_values = observation.get(key)
-        if isinstance(channel_values, list) and channel_values:
-            features[key] = ObservationFeatureSnapshot(
-                valid=True,
-                values=list(channel_values),
-                names=list(names) if names else None,
-            )
-    # Match the adapter's envelope selection for temporal metadata only.
-    # No wall/ROS/simulation clock conversion is implied. An absent capture
-    # remains unknown even though this process has just received the payload.
-    temporal_observation = observation.get("observation", observation)
-    if not isinstance(temporal_observation, dict):
-        temporal_observation = {}
-    captured = temporal_observation.get(
-        "captured_at_monotonic_ns", observation.get("captured_at_monotonic_ns")
-    )
-    return ObservationSnapshot(
+    for key in FEEDBACK_CHANNELS:
+        if key not in source:
+            continue
+        values = source[key]
+        if (
+            not isinstance(values, list)
+            or len(values) != len(worker.get("observation.state", []))
+            or not values
+            or any(type(v) not in (int, float) or not abs(v) <= 3.4028234e38 for v in values)
+        ):
+            raise ValueError(f"Invalid or misaligned joint feedback: {key}")
+        if adapted.indices is not None:
+            values = [values[i] for i in adapted.indices]
+        features[key] = ObservationFeatureSnapshot(values=list(values), names=names)
+    captured = source.get("captured_at_monotonic_ns", observation.get("captured_at_monotonic_ns"))
+    snapshot = ObservationSnapshot(
         snapshot_id=f"obs_{session_id}_{step_index}",
         session_id=session_id,
         captured_at_monotonic_ns=captured,
-        receipt_at_monotonic_ns=time.monotonic_ns(),
+        receipt_at_monotonic_ns=received,
+        task=worker.get("task", ""),
         features=features,
     )
+    return snapshot, worker
 
 
 def _policy_space_from_metadata(metadata: dict[str, Any]) -> ActionSpace:

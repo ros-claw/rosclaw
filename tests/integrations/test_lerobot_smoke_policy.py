@@ -67,6 +67,7 @@ def fake_lerobot_worker(monkeypatch, tmp_path: Path):
         "    'runtime': {'python': sys.executable, 'python_version': '3.12.0'},\n"
         "}\n"
         "if op == 'infer':\n"
+        "    (Path(__file__).parent / 'last_infer.json').write_text(json.dumps(req['observation']))\n"
         "    response['action'] = {\n"
         "        'type': 'lerobot_action_chunk',\n"
         "        'values': [[0.0]*14 for _ in range(100)],\n"
@@ -230,8 +231,8 @@ def test_smoke_policy_uses_local_policy_path(
         json.dumps(
             {
                 "observation": {
-                    "state": [0.0] * 14,
-                    "images": {"top": str(img)},
+                    "state": list(range(14)),
+                    "images": {"top": img.name},
                 }
             }
         ),
@@ -240,7 +241,11 @@ def test_smoke_policy_uses_local_policy_path(
 
     report = run_smoke_policy_sync(options)
 
-    assert report.status == "ok"
+    assert report.status == "ok", report.error
+    assert json.loads((tmp_path / "last_infer.json").read_text()) == {
+        "observation.state": list(range(14)),
+        "observation.images.top": str(img),
+    }
     assert report.stages["runtime_check"]["status"] == "ok"
     assert report.stages["materialize"]["status"] == "ok"
     assert report.stages["inspect"]["status"] == "ok"

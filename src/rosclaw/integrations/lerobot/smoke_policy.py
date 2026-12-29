@@ -114,7 +114,7 @@ async def run_smoke_policy(options: SmokePolicyOptions) -> SmokeReport:
         _populate_error_report(report, stages, runtime_info, policy_info, features, sample_obs, error=stage1.error)
         return _maybe_write_report(report, options)
 
-    materialized = stage1.data.get("materialization")
+    materialized = stage1.data["materialization"]
     local_policy_path = materialized.local_path if isinstance(materialized, MaterializationResult) else Path(materialized)
     policy_info["local_path"] = str(local_policy_path)
     policy_info["artifact_files"] = _artifact_files(local_policy_path)
@@ -308,8 +308,14 @@ async def _stage_infer(local_path: Path, options: SmokePolicyOptions) -> SmokeSt
             },
         )
 
-    # Ensure image paths are absolute so the worker can find them.
-    observation = _resolve_observation_paths(observation, observation_file.parent)
+    if not isinstance(observation, dict):
+        return SmokeStageResult(
+            status="error",
+            error={
+                "code": LeRobotWorkerErrorCode.OBSERVATION_SCHEMA_MISMATCH.value,
+                "message": "Expected an observation object",
+            },
+        )
 
     # Build an explicit observation contract from the manifest so state ordering
     # is deterministic and fail-closed even if the observation file lacks names.
@@ -365,7 +371,7 @@ async def _stage_infer(local_path: Path, options: SmokePolicyOptions) -> SmokeSt
         latency_sec=latency,
         data={
             "action_proposal": proposal,
-            "sample_observation": _summarize_observation(observation),
+            "sample_observation": _summarize_observation(observation, observation_file.parent),
         },
     )
 
@@ -388,7 +394,14 @@ def _build_provider_request(
         "timeout_sec": options.timeout_sec,
     }
     if observation is not None:
-        inputs["observation"] = observation
+        # Keep a single observation envelope and never merge file-controlled
+        # policy options into the provider request.
+        inputs["observation"] = observation.get("observation", observation)
+        inputs["_base_dir"] = str((options.observation_file or DEFAULT_OBSERVATION_FILE).parent)
+        if "observation" in observation:
+            for key in ("task", "state", "observation.state", "state_names"):
+                if key in observation:
+                    inputs[key] = observation[key]
     if observation_contract is not None:
         inputs["observation_contract"] = observation_contract.to_dict()
 
@@ -432,25 +445,6 @@ def _minimal_manifest() -> ProviderManifest:
         observability=ObservabilitySpec(),
         extra={"action_shape": [14]},
     )
-
-
-def _resolve_observation_paths(observation: dict[str, Any], base_dir: Path) -> dict[str, Any]:
-    """Resolve relative image paths in an observation dict."""
-    obs = observation.get("observation", observation)
-    if not isinstance(obs, dict):
-        return observation
-
-    images = obs.get("images")
-    if isinstance(images, dict):
-        resolved = {}
-        for name, path in images.items():
-            p = Path(path)
-            if not p.is_absolute():
-                p = base_dir / p
-            resolved[name] = str(p.resolve())
-        obs["images"] = resolved
-
-    return observation
 
 
 def _feature_shapes(features: dict[str, Any]) -> dict[str, Any]:
@@ -504,7 +498,7 @@ def _artifact_files(local_path: Path) -> dict[str, bool]:
     }
 
 
-def _summarize_observation(observation: dict[str, Any]) -> dict[str, Any]:
+def _summarize_observation(observation: dict[str, Any], base_dir: Path) -> dict[str, Any]:
     """Summarize the worker observation used for inference."""
     task = observation.get("task")
     obs = observation.get("observation", observation)
@@ -531,7 +525,7 @@ def _summarize_observation(observation: dict[str, Any]) -> dict[str, Any]:
             try:
                 from PIL import Image
 
-                with Image.open(path) as img:
+                with Image.open(base_dir / path) as img:
                     image_shapes[name] = list(img.size) + [len(img.getbands())]
             except Exception:  # noqa: BLE001
                 image_shapes[name] = None

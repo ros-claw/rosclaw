@@ -502,3 +502,214 @@ def test_shadow_uses_selected_joint_order_and_never_infers_missing_input(tmp_pat
     else:
         assert len(calls) == 1, result.errors
         assert calls[0]["observation"]["observation.state"] == [0.5, -0.2, 0.1]
+
+
+def _record_joint_fixture(tmp_path, sample, *, contract_names=("elbow", "wrist")):
+    from rosclaw.integrations.lerobot.contracts import ObservationContract, ObservationFeature
+    from rosclaw.integrations.lerobot.rollout.loop import run_proposal_only_loop
+
+    contract = ObservationContract(
+        id="arm",
+        policy={},
+        body={},
+        features={
+            "observation.state": ObservationFeature(
+                source={"names": list(contract_names)}, shape=[2], max_age_ms=60_000
+            ),
+        },
+    )
+    fixture = tmp_path / "joints.json"
+    fixture.write_text(json.dumps({"captured_at_monotonic_ns": time.monotonic_ns(), **sample}))
+    config = RolloutConfig(
+        mode=RolloutMode.PROPOSAL_ONLY,
+        policy_path="mock/policy",
+        observation_fixture=fixture,
+        observation_contract=contract,
+        steps=1,
+        control_hz=0,
+        run_sandbox_preflight=False,
+        trace_path=tmp_path / "trace.jsonl",
+        practice_data_root=tmp_path / "recording",
+    )
+    runtime = _make_runtime_manager_mock()
+    with patch(
+        "rosclaw.integrations.lerobot.rollout.loop.PersistentRuntimeManager", return_value=runtime
+    ):
+        result = run_proposal_only_loop(config)
+    inferred = [
+        call.args[1]["observation"]
+        for call in runtime.call.call_args_list
+        if call.args[0] == "INFER"
+    ]
+    rows = [json.loads(line) for line in Path(result.trace_path).read_text().splitlines()]
+    return result, inferred, rows
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        {"observation": {"state": {"wrist": -1.25, "elbow": 0.75}}},
+        {"observation": {"state": [-1.25, 0.75], "state_names": ["wrist", "elbow"]}},
+        {"observation": {"state": [0.75, -1.25]}},
+        {"observation.state": [-1.25, 0.75], "state_names": ["wrist", "elbow"]},
+    ],
+)
+def test_policy_trace_and_practice_share_contract_order(tmp_path, sample):
+    result, inferred, rows = _record_joint_fixture(tmp_path, sample)
+    assert result.stop_reason == RolloutStopReason.COMPLETED, result.errors
+    assert inferred == [{"observation.state": [0.75, -1.25]}]
+    (validated,) = [r for r in rows if r["event_type"] == "rollout.observation.validated"]
+    state = validated["payload"]["snapshot"]["features"]["observation.state"]
+    assert state["values"] == [0.75, -1.25]
+    assert state["names"] == ["elbow", "wrist"]
+    assert result.practice_id, result.warnings
+    frames = tmp_path / "recording" / "sessions" / result.practice_id / "frames_episode.json"
+    (frame,) = json.loads(frames.read_text())["frames"]
+    assert frame["observation"]["state"] == [0.75, -1.25]
+    assert frame["metadata"]["observation_event_id"] == validated["event_id"]
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        {"observation": {}},
+        {"observation.state": []},
+        {"observation.state": [0.5]},
+        {"observation.state": [0.5, True]},
+        {"observation.state": [0.5, float("nan")]},
+        {"observation.state": [0.5, 1e40]},
+        {"state": [1, 2], "state_names": ["wrist", "wrist"]},
+        {"observation": {"state": [1, 2], "state_names": ["knee", "elbow"]}},
+        {"observation": {"state": {"elbow": 0.75}}},
+        {"state": [1, 2], "observation.state": [3, 4]},
+        {"observation": {"state": [0.75, -1.25]}, "observation.state": [3, 4]},
+        {"observation.state": [1, 2], "observation.images.front": "missing.png"},
+        {"observation.state": [1, 2], "observation.current": [1]},
+        {"observation.state": [1, 2], "observation.force": [1, float("nan")]},
+    ],
+)
+def test_bad_joint_input_never_emits_validated_observation_or_inference(tmp_path, sample):
+    result, inferred, rows = _record_joint_fixture(tmp_path, sample)
+    assert result.stop_reason == RolloutStopReason.OBSERVATION_REQUIRED_MISSING
+    assert not inferred
+    assert result.metrics["observation_validation_failures"] == 1
+    kinds = [row["event_type"] for row in rows]
+    assert kinds.count("rollout.observation.failed") == 1
+    assert "rollout.observation.validated" not in kinds
+    assert "rollout.policy.inference" not in kinds
+
+
+def test_named_feedback_channels_follow_joint_permutation(tmp_path):
+    sample = {
+        "observation": {
+            "state": [1, 2],
+            "state_names": ["wrist", "elbow"],
+            "observation.current": [10, 20],
+            "observation.force": [30, 40],
+            "task": "hold",
+        }
+    }
+    result, inferred, rows = _record_joint_fixture(tmp_path, sample)
+    assert result.stop_reason == RolloutStopReason.COMPLETED, result.errors
+    assert inferred == [{"observation.state": [2, 1], "task": "hold"}]
+    (validated,) = [r for r in rows if r["event_type"] == "rollout.observation.validated"]
+    snapshot = validated["payload"]["snapshot"]
+    assert snapshot["task"] == "hold"
+    for channel, expected in [("current", [20, 10]), ("force", [40, 30])]:
+        feature = snapshot["features"][f"observation.{channel}"]
+        assert feature["names"] == ["elbow", "wrist"]
+        assert feature["values"] == expected
+
+
+@pytest.mark.parametrize("names", [("arm", "arm"), ("", "arm"), (0, "arm"), ("wrist",)])
+def test_malformed_contract_cannot_label_or_resize_state(tmp_path, names):
+    result, inferred, rows = _record_joint_fixture(
+        tmp_path, {"observation.state": [1, 2]}, contract_names=names
+    )
+    assert result.stop_reason == RolloutStopReason.OBSERVATION_REQUIRED_MISSING
+    assert not inferred
+    assert any(r["event_type"] == "rollout.observation.failed" for r in rows)
+
+
+def test_replay_uses_only_validated_state_from_recorded_trace(tmp_path, observation_fixture):
+    from rosclaw.integrations.lerobot.observation_adapter import adapt_observation_for_worker
+
+    source = FixtureObservationSource(observation_fixture)
+    config = RolloutConfig(
+        mode=RolloutMode.PROPOSAL_ONLY,
+        policy_path="mock/policy",
+        steps=2,
+        control_hz=0,
+        run_sandbox_preflight=False,
+        trace_path=tmp_path / "events.jsonl",
+    )
+    with patch(
+        "rosclaw.integrations.lerobot.rollout.loop.PersistentRuntimeManager",
+        return_value=_make_runtime_manager_mock(),
+    ):
+        result = _run_loop(config, source)
+    assert result.stop_reason == RolloutStopReason.COMPLETED
+    rows = [json.loads(line) for line in Path(result.trace_path).read_text().splitlines()]
+    good = next(row for row in rows if row["event_type"] == "rollout.observation.validated")
+    rows.insert(0, dict(good, event_type="rollout.observation.failed"))
+    fixture = tmp_path / "recorded.json"
+    fixture.write_text(json.dumps(rows))
+    replay = FixtureObservationSource(fixture)
+    assert replay.is_exhausted(2)
+    for i in range(2):
+        actual = replay.get_observation(i)
+        assert adapt_observation_for_worker(actual) == adapt_observation_for_worker(
+            source.get_observation(i)
+        )
+        assert actual.get("captured_at_monotonic_ns") is None
+
+
+@pytest.mark.parametrize("empty", [{}, {"task": "motion"}, {"observation": {"state_names": ["x"]}}])
+def test_no_sensor_input_cannot_reach_inference_without_contract(tmp_path, empty):
+    fixture = tmp_path / "empty.json"
+    fixture.write_text(json.dumps(empty))
+    config = RolloutConfig(
+        mode=RolloutMode.PROPOSAL_ONLY,
+        policy_path="mock/policy",
+        steps=1,
+        run_sandbox_preflight=False,
+        trace_path=tmp_path / "empty.jsonl",
+    )
+    runtime = _make_runtime_manager_mock()
+    with patch(
+        "rosclaw.integrations.lerobot.rollout.loop.PersistentRuntimeManager", return_value=runtime
+    ):
+        result = _run_loop(config, FixtureObservationSource(fixture))
+    assert result.stop_reason == RolloutStopReason.OBSERVATION_REQUIRED_MISSING
+    assert not any(c.args[0] == "INFER" for c in runtime.call.call_args_list)
+
+
+def test_fixture_preserves_capture_order_and_feedback_on_replay(tmp_path):
+    state = {"valid": True, "values": [2, 1], "names": ["b", "a"], "captured_at_monotonic_ns": 71}
+    channel = {"valid": True, "values": [20, 10], "names": ["b", "a"]}
+    snapshot = {
+        "features": {"observation.state": state, "observation.current": channel},
+        "captured_at_monotonic_ns": 81,
+        "receipt_at_monotonic_ns": 91,
+    }
+    event = {"event_type": "rollout.observation.validated", "payload": {"snapshot": snapshot}}
+    fixture = tmp_path / "recorded.json"
+    fixture.write_text(json.dumps([event]))
+    replay = FixtureObservationSource(fixture).get_observation(0)
+    assert replay["captured_at_monotonic_ns"] == 71
+    assert replay["state_names"] == ["b", "a"]
+    assert replay["observation.current"] == [20, 10]
+
+    channel["names"].reverse()
+    fixture.write_text(json.dumps([event]))
+    with pytest.raises(ValueError, match="feedback"):
+        FixtureObservationSource(fixture)
+
+
+def test_fixture_rejects_an_invalid_snapshot_even_with_validated_event_name(tmp_path):
+    path = tmp_path / "invalid.json"
+    invalid = {"valid": False, "values": [0.5]}
+    payload = {"snapshot": {"features": {"observation.state": invalid}}}
+    path.write_text(json.dumps([{"event_type": "rollout.observation.validated", "payload": payload}]))
+    with pytest.raises(ValueError, match="recorded joint state"):
+        FixtureObservationSource(path)

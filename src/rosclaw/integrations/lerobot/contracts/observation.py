@@ -13,6 +13,17 @@ OBSERVATION_CONTRACT_SCHEMA_VERSION = "rosclaw.observation_contract.v1"
 OBSERVATION_SNAPSHOT_SCHEMA_VERSION = "rosclaw.observation_snapshot.v1"
 
 
+def validate_joint_names(value: Any) -> list[str]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(not isinstance(name, str) or not name.strip() for name in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ValueError("Expected unique, non-empty joint names")
+    return list(value)
+
+
 @dataclass
 class ObservationFeature:
     """A single feature expected by the policy."""
@@ -96,10 +107,9 @@ class ObservationContract:
         if feat is None:
             return None
         source = feat.source or {}
-        names = source.get("names")
-        if isinstance(names, list):
-            return [str(n) for n in names]
-        return None
+        if "names" not in source:
+            return None
+        return validate_joint_names(source["names"])
 
 
 @dataclass

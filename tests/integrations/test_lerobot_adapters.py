@@ -158,3 +158,26 @@ def test_load_policy_manifest(minimal_policy_dir) -> None:
 def test_load_policy_manifest_missing_dir(tmp_path) -> None:
     with pytest.raises(FileNotFoundError):
         load_policy_manifest(tmp_path / "missing")
+
+
+def test_direct_worker_orders_explicit_joint_values_without_changing_source():
+    source = {"state": [2, 1], "state_names": ["wrist", "elbow"]}
+    contract = ObservationContract(
+        id="arm",
+        policy={},
+        body={},
+        features={
+            "observation.state": ObservationFeature(
+                source={"names": ["elbow", "wrist"]},
+                shape=[2],
+            )
+        },
+    )
+    assert adapt_observation_for_worker(source, contract) == {"observation.state": [1, 2]}
+    assert source == {"state": [2, 1], "state_names": ["wrist", "elbow"]}
+
+
+@pytest.mark.parametrize("values", [[True], [float("inf")], [1e40], [None], ["0.5"], []])
+def test_direct_worker_rejects_unusable_joint_values(values):
+    with pytest.raises(ValueError):
+        adapt_observation_for_worker({"observation.state": values})
