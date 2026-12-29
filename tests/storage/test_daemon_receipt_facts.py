@@ -305,3 +305,32 @@ def test_pool_contention_never_quarantines_a_committed_receipt(tmp_path, monkeyp
         assert flush_daemon_receipts(outbox, client)["total"] == 0
         connection.commit.assert_called_once_with()
     client.disconnect()
+
+
+@pytest.mark.parametrize("fault", ["split-mode", "unknown-state", "nonterminal", "surrogate", "nested"])
+def test_historical_import_must_be_readable_and_semantically_consistent(fault):
+    from rosclaw.daemon.receipt_feed import receipt_fact
+    from rosclaw.memory.runtime_retrieval.physical import receipt_match
+    from rosclaw.memory.seekdb_client import validate_physical_fact
+
+    receipt = {
+        "body_id": "test", "action_id": "old", "evidence_domain": "FIXTURE",
+        "mode": "DRY_RUN", "execution_mode": "DRY_RUN", "final_state": "FAILED",
+    }
+    if fault == "split-mode":
+        receipt["execution_mode"] = "FIXTURE"
+    elif fault == "unknown-state":
+        receipt["final_state"] = "PRIVATE_TEXT"
+    elif fault == "nonterminal":
+        receipt["final_state"] = "COMMAND_DISPATCHED"
+    elif fault == "surrogate":
+        receipt["diagnostic"] = "\ud800"
+    else:
+        nested = []
+        for _ in range(132):
+            nested = [nested]
+        receipt["diagnostic"] = nested
+    row = receipt_fact("site-a", "a" * 64, 1, "2026-12-01T00:00:00Z", receipt)
+    with pytest.raises(ValueError):
+        validate_physical_fact("daemon_receipt_facts", row)
+    assert receipt_match(row) == {"status": "FACT_INTEGRITY_ERROR"}

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from rosclaw.contracts.common import RECORDING_DOMAINS, fact_digest, fact_json, fact_time_key
+from rosclaw.utils.files import check_json_fields, parse_json_object
 
 if TYPE_CHECKING:
     from rosclaw.memory.retrieval import MemoryQuery
@@ -813,20 +814,13 @@ CONCAT(TIMESTAMPADD(MINUTE,
 """
 
 
-def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate field in physical evidence")
-    return fields
-
-
 def _decode_fact(table: str, row: dict[str, Any]) -> dict[str, Any]:
     # Only the designated payload is JSON. Keep malformed payloads opaque so
     # readers can report integrity failure without returning partial evidence.
     field = _FACT_PAYLOAD[table]
     if isinstance(row.get(field), str):
         with contextlib.suppress(ValueError, RecursionError):
-            row[field] = json.loads(row[field], object_pairs_hook=_unique_fields)
+            row[field] = parse_json_object(row[field])
     return row
 
 
@@ -846,9 +840,16 @@ def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
         if k != field and kind.startswith("TEXT") and not (k == "body_id" and row[k] is None)
     ):
         raise ValueError(f"invalid {table} payload")
+    check_json_fields(payload)
     fact_time_key(row["recorded_at"])
     if table == "daemon_receipt_facts":
-        from rosclaw.kernel.contracts import EvidenceDomain, ExecutionMode, evidence_domain_for_mode
+        from rosclaw.kernel.contracts import (
+            TERMINAL_ACTION_STATES,
+            ActionState,
+            EvidenceDomain,
+            ExecutionMode,
+            evidence_domain_for_mode,
+        )
 
         keys = ("scope_id", "source_id", "source_sequence")
         if (
@@ -861,6 +862,10 @@ def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
         ):
             raise ValueError("receipt does not match its physical fact")
         domain = EvidenceDomain(row["evidence_domain"])
+        if "final_state" in payload and ActionState(payload["final_state"]) not in TERMINAL_ACTION_STATES:
+            raise ValueError("receipt does not have a terminal state")
+        if "mode" in payload and payload.get("execution_mode", payload["mode"]) != payload["mode"]:
+            raise ValueError("inconsistent receipt modes")
         for key in ("mode", "execution_mode"):
             if key in payload and evidence_domain_for_mode(ExecutionMode(payload[key])) != domain:
                 raise ValueError("receipt execution mode disagrees with its evidence domain")
