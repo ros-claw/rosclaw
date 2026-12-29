@@ -31,6 +31,15 @@ export ROSCLAW_HOME="${WORKSPACE}/home"
 CLI="${WORKSPACE}/venv/bin/rosclaw"
 DAEMON="${WORKSPACE}/venv/bin/rosclawd"
 SOCKET="${ROSCLAW_HOME}/run/rosclawd.sock"
+# Firstboot and child processes discover console scripts through PATH. A
+# developer install or the CI bootstrap must not satisfy those probes.
+export PATH="${WORKSPACE}/venv/bin:${PATH}"
+for command in rosclaw rosclawd rosclaw-mcp rosclaw-mcp-serve; do
+  if [[ "$(command -v "$command")" != "${WORKSPACE}/venv/bin/$command" ]]; then
+    echo "ERROR: missing console script in the clean wheel environment: $command" >&2
+    exit 1
+  fi
+done
 
 "${CLI}" --version
 (
