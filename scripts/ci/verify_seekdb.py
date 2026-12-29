@@ -9,6 +9,7 @@ from pathlib import Path
 
 SQL = "tests.integration.seekdb.test_sql_concurrency"
 ROLES = "tests.integration.seekdb.test_fact_roles"
+BODY_COMPARISON = (ROLES, "test_current_body_against_scoped_seekdb")
 ISOLATION = (ROLES, "test_candidate_authority_isolation")
 CONSUMER = {
     (SQL, f"test_fact_consumer_dies_after_sql_commit[{feed}]")
@@ -54,6 +55,7 @@ REQUIRED = {
     (SQL, "test_withdrawn_support_cannot_credit_an_outcome_after_verification"),
     (ROLES, "test_site_roles_reject_cross_scope_sql_and_cannot_rebind"),
     (ROLES, "test_episode_discovery_against_scoped_seekdb"),
+    BODY_COMPARISON,
     *(
         (SQL, f"test_knowledge_usage_ledger_failure_isolates_one_attempt[{phase}]")
         for phase in ("second_unit", "before_commit", "after_commit")
@@ -67,6 +69,23 @@ REQUIRED = {
         for fault in ("damaged-fixture", "damaged-simulation", "duplicate-view", "second-source")
     ),
 }
+
+
+def _check_body_comparison(case: ET.Element) -> None:
+    """Direct, action-ID and episode routes must agree for each feed condition."""
+    expected = {
+        "same": "MATCH",
+        "foreign": "CURRENT_BODY_SCOPE_MISMATCH",
+        "unscoped": "CURRENT_OBSERVATION_UNAVAILABLE",
+        "unknown_origin": "CURRENT_OBSERVATION_UNAVAILABLE",
+        "detached": "CURRENT_OBSERVATION_UNAVAILABLE",
+    }
+    props = case.findall("properties/property")
+    values = {p.get("name"): p.get("value") for p in props}
+    if len(props) != len(values) or values != {
+        name: ",".join([verdict] * 3) for name, verdict in expected.items()
+    }:
+        raise ValueError("missing or inconsistent body comparison evidence")
 
 
 def _check_isolation(case: ET.Element) -> None:
@@ -159,6 +178,8 @@ def verify(report: Path) -> None:
         raise ValueError(f"SeekDB gate incomplete. {missing=}, {repeated=}, {incomplete=}")
     for case in cases:
         key = case.get("classname", ""), case.get("name", "")
+        if key == BODY_COMPARISON:
+            _check_body_comparison(case)
         if key == ISOLATION:
             _check_isolation(case)
         if key == PROJECTION or key in CONSUMER:

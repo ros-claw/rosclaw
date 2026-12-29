@@ -160,6 +160,16 @@ def _passing_engine_report():
     suite = ET.SubElement(root, "testsuite")
     for module, name in sorted(REQUIRED):
         case = ET.SubElement(suite, "testcase", classname=module, name=name)
+        if name == "test_current_body_against_scoped_seekdb":
+            props = ET.SubElement(case, "properties")
+            for key, expected in {
+                "same": "MATCH",
+                "foreign": "CURRENT_BODY_SCOPE_MISMATCH",
+                "unscoped": "CURRENT_OBSERVATION_UNAVAILABLE",
+                "unknown_origin": "CURRENT_OBSERVATION_UNAVAILABLE",
+                "detached": "CURRENT_OBSERVATION_UNAVAILABLE",
+            }.items():
+                ET.SubElement(props, "property", name=key, value=",".join([expected] * 3))
         if name == "test_candidate_authority_isolation":
             props = ET.SubElement(case, "properties")
             common = (
@@ -260,6 +270,7 @@ def test_seekdb_gate_requires_each_critical_case_once(tmp_path, mode):
     assert any("stop_and_ledger_replay" in case.get("name") for case in suite)
     assert any("exact_receipt_isolation" in case.get("name") for case in suite)
     assert ("tests.integration.seekdb.test_fact_roles", "test_candidate_authority_isolation") in REQUIRED
+    assert ("tests.integration.seekdb.test_fact_roles", "test_current_body_against_scoped_seekdb") in REQUIRED
     ET.ElementTree(root).write(report)
     verify(report)
     case = suite[0]
@@ -478,4 +489,34 @@ def test_seekdb_gate_requires_role_isolation_evidence(tmp_path, field, bad):
     report = tmp_path / "roles.xml"
     ET.ElementTree(root).write(report)
     with pytest.raises(ValueError, match="authority isolation"):
+        verify(report)
+
+
+@pytest.mark.parametrize(
+    "defect", ["missing", "duplicate", "foreign-match", "unbound", "missing-route"]
+)
+def test_seekdb_gate_requires_scope_comparisons(tmp_path, defect):
+    import xml.etree.ElementTree as ET
+
+    from scripts.ci.verify_seekdb import verify
+
+    root, suite = _passing_engine_report()
+    case = next(
+        item for item in suite if item.get("name") == "test_current_body_against_scoped_seekdb"
+    )
+    props = case.find("properties")
+    foreign = props.find("property[@name='foreign']")
+    if defect == "missing":
+        props.remove(foreign)
+    elif defect == "duplicate":
+        props.append(deepcopy(foreign))
+    elif defect == "foreign-match":
+        foreign.set("value", "CURRENT_BODY_SCOPE_MISMATCH,MATCH,CURRENT_BODY_SCOPE_MISMATCH")
+    elif defect == "unbound":
+        props.find("property[@name='unscoped']").set("value", "MATCH,MATCH,MATCH")
+    else:
+        props.find("property[@name='same']").set("value", "MATCH,MATCH")
+    report = tmp_path / "comparison.xml"
+    ET.ElementTree(root).write(report)
+    with pytest.raises(ValueError, match="body comparison"):
         verify(report)

@@ -271,6 +271,109 @@ def test_exact_receipt_isolation(roles, fault):
         write.disconnect()
 
 
+def test_current_body_against_scoped_seekdb(roles, monkeypatch, record_property):
+    """Same body, action and revision at two sites must not join across feeds."""
+    from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+    from rosclaw.memory.physical_cli import _read_current_body
+    from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
+
+    admin, base, site, owner, _, reader, url = roles
+    assert _dispatch(["db", "fact-views", "--database", site, "--scope", "Lab"]) == 0
+    admin.execute(f"GRANT SELECT ON {site}.daemon_receipt_facts TO {reader}")
+    write = SeekDBSQLStore(url(owner, base))
+    read = SeekDBSQLStore(url(reader, site))
+    facade = build_retrieval_facade()
+    identity = {"body_id": "cart", "action_id": "turn", "evidence_domain": "REPLAY"}
+    inventory = {
+        "inventory_owner": "rosclawd",
+        "body": {
+            "configured": True,
+            "instance_id": "cart",
+            "body_snapshot_hash": "rev",
+            "binding_current": True,
+        },
+        "observation": {
+            "state": "replay",
+            "source": "file_replay:odom",
+            "is_stale": False,
+            "age_ms": 0,
+        },
+    }
+    monkeypatch.setattr(
+        "rosclaw.daemon.client.DaemonClient.get_capability_inventory", lambda self: inventory
+    )
+    unavailable = "CURRENT_OBSERVATION_UNAVAILABLE"
+    mismatch = "CURRENT_BODY_SCOPE_MISMATCH"
+    cases = (
+        ("same", "Lab", "file_replay:odom", True, "MATCH"),
+        ("foreign", "lab", "file_replay:foreign", True, mismatch),
+        ("unscoped", None, "file_replay:odom", True, unavailable),
+        ("unknown_origin", "Lab", "file_replay:unknown", True, unavailable),
+        ("detached", "Lab", "file_replay:odom", False, unavailable),
+    )
+    try:
+        ids = {}
+        for scope in ("Lab", "lab"):
+            fact = receipt_fact(
+                scope,
+                "a" * 64,
+                1,
+                "2026-12-01T00:00:00Z",
+                {**identity, "body_snapshot_hash": "rev"},
+            )
+            write.write_receipt_fact(fact)
+            ids[scope] = fact["id"]
+
+        for name, scope, source, bound, expected in cases:
+            if scope is None:
+                inventory.pop("receipt_feed_scope", None)
+            else:
+                inventory["receipt_feed_scope"] = scope
+            inventory["observation"]["source"] = source
+            inventory["body"]["binding_current"] = bound
+            current = _read_current_body(timeout_sec=1)
+            direct = facade.compare_body_history(
+                read, trusted_scope_id="Lab", live_body_state=current, **identity
+            )
+            assert direct["compatibility"] == expected
+            history = direct["historical_body_state"]
+            assert history["evidence"]["evidence_id"] == ids["Lab"]
+            assert history["usable_for_real_execution"] is False
+            assert (direct["current_body_state"] is None) == (expected == mismatch)
+            verdicts = [direct["compatibility"]]
+            for selector in ({"action_id": "turn"}, {"episode_search": {}}):
+                query = PhysicalMemoryQuery.model_validate(
+                    {
+                        **selector,
+                        "body_id": "cart",
+                        "allowed_domains": ["REPLAY"],
+                        "compare_current_body": True,
+                    }
+                )
+                result = facade.retrieve_physical(
+                    query,
+                    trusted_scope_id="Lab",
+                    store=read,
+                    current_body=lambda value=current: value,
+                )
+                (hit,) = result["hits"]
+                assert hit["evidence"]["evidence_id"] == ids["Lab"]
+                assert hit["historical"] is True
+                assert result["authorization_granted"] is hit["usable_for_real_execution"] is False
+                if expected == mismatch:
+                    assert result["expert_status"]["body"] == mismatch
+                    assert result["current_body"] is None
+                    assert "compatibility" not in hit
+                    assert source not in json.dumps([result, direct])
+                else:
+                    assert hit["compatibility"] == expected
+                verdicts.append(hit.get("compatibility", result["expert_status"]["body"]))
+            record_property(name, ",".join(verdicts))
+    finally:
+        read.disconnect()
+        write.disconnect()
+
+
 def test_episode_discovery_against_scoped_seekdb(roles, record_testsuite_property):
     """60 no-ID queries with case-sensitive neighbours and a read-only site view.
 
