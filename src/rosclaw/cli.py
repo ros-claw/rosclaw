@@ -1201,36 +1201,47 @@ def cmd_practice_run(args: argparse.Namespace) -> int:
 def cmd_practice_validate(args: argparse.Namespace) -> int:
     """Validate a recorded practice episode on disk.
 
-    Checks that the session directory, episode.json, manifest.yaml,
-    events.jsonl, and timeline.jsonl exist and are consistent.  In strict
+    Checks episode.json, manifest.yaml and the canonical events.jsonl stream.
+    An optional legacy timeline contributes diagnostics only. In strict
     mode the episode must contain camera, provider, and sandbox events.
     """
+    from rosclaw.practice.storage.events import (
+        read_recording_manifest,
+        validate_recording_domain,
+        validate_recording_scope,
+    )
+    from rosclaw.utils.files import read_json_object
+
     data_root = resolve_practice_data_root(getattr(args, "data_root", None))
     episode_id = args.episode_id
     strict = getattr(args, "strict", False)
-
-    layout = PracticeLayout(data_root)
-    session_dir = layout.session_dir(episode_id)
-
-    # Support passing a direct path as the episode id.
-    if not session_dir.exists() and Path(episode_id).exists():
-        session_dir = Path(episode_id)
-
     errors: list[str] = []
     warnings: list[str] = []
     checks: dict[str, Any] = {}
-
-    if not session_dir.exists():
-        errors.append(f"session directory not found: {session_dir}")
-        result = {
+    session_dir = None
+    try:
+        # Only this local, read-only command accepts an explicit directory.
+        # Ingest, write and export continue to accept bounded IDs exclusively.
+        supplied = Path(episode_id)
+        if supplied.is_absolute() or len(supplied.parts) > 1 or str(episode_id).startswith("./"):
+            if ".." in supplied.parts or not supplied.name:
+                raise ValueError("invalid recording directory")
+            session_dir = supplied
+        else:
+            session_dir = PracticeLayout(data_root).session_dir(episode_id)
+        if not session_dir.is_dir():
+            errors.append(f"session directory not found: {session_dir}")
+    except (ValueError, TypeError, OSError) as exc:
+        errors.append(f"invalid recording directory: {exc}")
+    if errors or session_dir is None:
+        _print_practice_validate(args, {
             "valid": False,
-            "episode_id": episode_id,
-            "session_dir": str(session_dir),
+            "episode_id": str(episode_id),
+            "session_dir": str(session_dir or ""),
             "errors": errors,
             "warnings": warnings,
             "checks": checks,
-        }
-        _print_practice_validate(args, result)
+        })
         return 1
 
     episode_path = session_dir / "episode.json"
@@ -1249,43 +1260,51 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
         episode: dict[str, Any] = {}
     else:
         try:
-            episode = json.loads(episode_path.read_text(encoding="utf-8"))
-        except Exception as exc:
+            episode = read_json_object(episode_path)
+        except (ValueError, OSError, RecursionError) as exc:
             errors.append(f"failed to parse episode.json: {exc}")
             episode = {}
 
-    if not manifest_path.exists():
+    manifest = {}
+    try:
+        manifest = read_recording_manifest(manifest_path)
+    except FileNotFoundError:
         errors.append(f"missing manifest.yaml: {manifest_path}")
+    except (ValueError, OSError, RecursionError) as exc:
+        errors.append(f"failed to parse manifest.yaml: {exc}")
 
     events: list[dict[str, Any]] = []
-    if not events_path.exists():
+    try:
+        events = list(iter_recording_events(events_path))
+        validate_recording_scope(episode, events, manifest, {"practice_id": session_dir.name})
+        checks["evidence_domain"] = validate_recording_domain(episode, events, manifest)
+    except FileNotFoundError:
         errors.append(f"missing events.jsonl: {events_path}")
-    else:
-        try:
-            events = list(iter_recording_events(events_path))
-        except Exception as exc:
-            errors.append(f"failed to parse events.jsonl: {exc}")
+    except (ValueError, OSError, RecursionError) as exc:
+        errors.append(f"failed to parse events.jsonl: {exc}")
 
-    timeline: list[dict[str, Any]] = []
+    # The deprecated timeline is diagnostic only. A stale copy must never
+    # establish that a required event occurred in the canonical recording.
+    timeline_count = 0
     if not timeline_path.exists():
-        warnings.append(
-            f"missing timeline.jsonl: {timeline_path} (events.jsonl is the canonical stream)"
-        )
+        warnings.append(f"missing timeline.jsonl: {timeline_path} (events.jsonl is the canonical stream)")
     else:
         try:
-            with open(timeline_path, encoding="utf-8") as f:
-                timeline = [json.loads(line) for line in f if line.strip()]
-        except Exception as exc:
+            timeline_count = sum(1 for _ in iter_recording_events(timeline_path))
+            if timeline_count != len(events):
+                warnings.append(f"timeline count ({timeline_count}) does not match events count ({len(events)})")
+        except (ValueError, OSError, RecursionError) as exc:
             warnings.append(f"failed to parse timeline.jsonl: {exc}")
 
-    # timeline.jsonl is deprecated; derive checks from the canonical events.jsonl.
-    check_events = timeline if timeline else events
-    event_count = episode.get("event_count", len(events))
-    checks["event_count"] = event_count
-    checks["timeline_count"] = len(timeline)
-
-    if event_count == 0:
+    checks["event_count"] = len(events)
+    checks["timeline_count"] = timeline_count
+    if not events:
         errors.append("episode contains zero events")
+    for header in (episode, manifest):
+        count = header.get("event_count")
+        if count is not None and (type(count) is not int or count != len(events)):
+            errors.append("recording event count mismatch")
+            break
 
     outcome = episode.get("outcome", "UNKNOWN")
     checks["outcome"] = outcome
@@ -1294,27 +1313,28 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
     elif outcome != "SUCCESS":
         warnings.append(f"episode outcome is not SUCCESS: {outcome}")
 
-    if timeline and len(timeline) != len(events):
-        warnings.append(
-            f"timeline count ({len(timeline)}) does not match events count ({len(events)})"
-        )
+    def labels(key: str) -> set[str]:
+        values = [ev.get(key) for ev in events]
+        if any(not isinstance(v, str) or not v.strip() for v in values):
+            errors.append(f"invalid recording {key}")
+        return {value for value in values if isinstance(value, str)}
 
-    # Event-type and source checks.
-    timeline_types = {ev.get("event_type") for ev in check_events}
-    checks["event_types"] = sorted(timeline_types)
-    if "runtime.start" not in timeline_types:
-        errors.append("missing runtime.start event")
-    if "runtime.stop" not in timeline_types:
-        errors.append("missing runtime.stop event")
+    event_types = labels("event_type")
+    checks["event_types"] = sorted(event_types)
+    for expected in ("runtime.start", "runtime.stop"):
+        if expected not in event_types:
+            errors.append(f"missing {expected} event")
 
-    sources = episode.get("sources", {}) if episode else {}
+    sources = episode.get("sources", {})
+    if not isinstance(sources, dict) or any(type(v) is not bool for v in sources.values()):
+        errors.append("invalid recording sources")
+        sources = {}
     checks["sources_requested"] = sources
-    if sources.get("camera") and "rgbd_frame" not in timeline_types:
-        errors.append("camera source enabled but no camera.rgbd_frame event")
-    if sources.get("provider") and "provider.result" not in timeline_types:
-        errors.append("provider source enabled but no provider.result event")
-    if sources.get("sandbox") and "decision" not in timeline_types:
-        errors.append("sandbox source enabled but no sandbox.decision event")
+    for source, kind in (("camera", "rgbd_frame"), ("provider", "provider.result"), ("sandbox", "decision")):
+        if sources.get(source) and not any(
+            ev.get("source") == source and ev.get("event_type") == kind for ev in events
+        ):
+            errors.append(f"{source} source enabled but no {source}.{kind} event")
 
     # Artifact existence checks.
     if sources.get("camera"):
@@ -1332,7 +1352,7 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
         checks["depth_frame_count"] = 0
 
     if strict:
-        present_sources = {ev.get("source") for ev in events}
+        present_sources = labels("source")
         checks["sources_present"] = sorted(present_sources)
         if "camera" not in present_sources:
             errors.append("strict validation requires a camera event")

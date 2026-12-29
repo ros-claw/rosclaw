@@ -10,6 +10,11 @@ from rosclaw.memory.gate import MemoryWriteGate
 from rosclaw.memory.models import GateDecision, MemoryItem
 from rosclaw.memory.types import camera_artifacts, recording_time
 from rosclaw.practice.evidence import PracticeEpisodeEvidence
+from rosclaw.practice.storage.events import (
+    recording_identity,
+    validate_recording_domain,
+    validate_recording_scope,
+)
 
 
 def prepare_episode(
@@ -28,15 +33,15 @@ def prepare_episode(
         raise ValueError("recording robot_id mismatch")
     if evidence.query_episode_id not in (episode_id, episode.get("practice_id")):
         raise ValueError("episode_id does not match the requested recording")
-    for source in (evidence.practice, evidence.session):
-        if source and any(
-            source.get(k) and source[k] != episode.get(k)
-            for k in ("robot_id", "body_id", "episode_id")
-        ):
-            raise ValueError("recording identity conflicts with the practice catalog")
-
+    scope = validate_recording_scope(
+        episode, evidence.events, evidence.scope, evidence.practice or {}, evidence.session or {},
+    )
+    recording_identity(scope, [evidence.provider or {}])
+    domain = validate_recording_domain(episode, evidence.events)
+    if domain != evidence.evidence_domain:
+        raise ValueError("recording evidence domain changed")
     task = episode.get("task") or {}
-    label = task.get("skill_id") or task.get("task_name") or task.get("task_id") or "unknown"
+    label = scope["skill_id"] or task.get("task_name") or scope["task_id"] or "unknown"
     title = f"Practice episode {episode_id}: {label}"
     status = episode.get("status")
     outcome = str(
@@ -70,36 +75,39 @@ def prepare_episode(
         )
 
     tags = ["practice", str(episode.get("robot_type") or "unknown"), robot_id]
-    if task.get("skill_id"):
-        tags.append(str(task["skill_id"]))
+    if skill_id := scope["skill_id"]:
+        tags.append(skill_id)
     item = MemoryItem(
         memory_id="mem_episode_" + hashlib.sha256(episode_id.encode()).hexdigest(),
         memory_type="episodic",
         event_time=event_time,
         robot_id=robot_id,
         body_id=episode.get("body_id"),
-        tenant_id=episode.get("tenant_id"),
-        project_id=episode.get("project_id"),
-        site_id=episode.get("site_id"),
+        tenant_id=scope["tenant_id"],
+        project_id=scope["project_id"],
+        site_id=scope["site_id"],
+        policy_id=scope["policy_id"],
         episode_id=episode_id,
-        practice_id=episode.get("practice_id"),
-        session_id=episode.get("session_id"),
-        task_id=task.get("task_id"),
+        practice_id=scope["practice_id"],
+        session_id=scope["session_id"],
+        task_id=scope["task_id"],
         task_name=task.get("task_name"),
-        skill_id=task.get("skill_id"),
+        skill_id=scope["skill_id"],
         title=title,
         document=f"{title}. Outcome {outcome}. {len(events)} events.",
         outcome=outcome,
         tags=tags,
         evidence_refs=[episode_id],
         artifact_refs=list(dict.fromkeys(row["uri"] for row in artifacts)),
-        metadata={"recording_sha256": digest, "event_count": len(events)},
+        metadata={"recording_sha256": digest, "event_count": len(events), "evidence_domain": domain},
     )
     decision = MemoryWriteGate().evaluate(item)
     if decision.decision != GateDecision.STORE:
         raise ValueError(decision.reason)
 
     duration = episode.get("duration_ms")
+    summary: dict[str, Any] = {key: value for key, value in scope.items() if value is not None}
+    summary.update({key: episode[key] for key in ("robot_type", "body_id") if key in episode})
     experience = {
         "id": episode_id,
         "event_type": "practice_episode",
@@ -112,19 +120,9 @@ def prepare_episode(
         "tags": tags,
         "duration_sec": duration / 1000 if isinstance(duration, (int, float)) else 0.0,
         "metadata": {
+            "evidence_domain": domain,
             "event_time_observed": item.event_time is not None,
-            "episode": {
-                key: episode[key]
-                for key in (
-                    "robot_id",
-                    "robot_type",
-                    "body_id",
-                    "episode_id",
-                    "practice_id",
-                    "session_id",
-                )
-                if key in episode
-            },
+            "episode": summary,
             "events": events,
             "memory_id": item.memory_id,
         },

@@ -836,6 +836,35 @@ def test_recording_transaction_and_robot_isolation(store, monkeypatch, tmp_path)
     assert store.count("artifacts", {"uri": "x.png"}) == 0
 
 
+def test_recording_preserves_sparse_ownership_on_retry(store, tmp_path):
+    import json
+
+    from rosclaw.memory.interface import MemoryInterface
+    from tests.test_memory_ingest_practice_episode import _make_episode
+
+    session = _make_episode(tmp_path, "ep")
+    path = session / "raw/events.jsonl"
+    declared = {"site_id": "Bay", "skill_id": "inspect", "policy_id": "observe-only"}
+    path.write_text(path.read_text() + "\n" + json.dumps(declared))
+    manifest = session / "manifest.yaml"
+    manifest.write_text("session_id: SessionA\ntenant_id: team\nproject_id: trial\n")
+    expected = {**declared, "session_id": "SessionA", "tenant_id": "team", "project_id": "trial"}
+    memory = MemoryInterface("d405_lab_01", seekdb_client=store)
+    assert memory.ingest_episode("ep", tmp_path)["status"] == "success"
+    assert memory.ingest_episode("ep", tmp_path)["replayed"]
+    row, = store.query("memory_items", expected)
+    assert {k: row[k] for k in expected} == expected
+    assert not store.query("memory_items", {"site_id": "bay"})
+    for field, value in expected.items():
+        if field in declared:
+            manifest.write_text(f"{field}: other\n")
+        else:
+            manifest.write_text(json.dumps({**expected, field: value.swapcase()}))
+        assert memory.ingest_episode("ep", tmp_path)["status"] == "error", field
+    assert store.query("memory_items") == [row]
+    assert store.count("experience_graph") == 1
+
+
 def test_conflicting_first_imports_cannot_mix_frames(store, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 

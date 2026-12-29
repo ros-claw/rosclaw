@@ -431,7 +431,10 @@ class KnowledgeInterface(LifecycleMixin):
         evidence = load_episode_evidence(episode_id, data_root)
         if evidence.errors:
             logger.warning("[Know] Failed to read episode evidence: %s", "; ".join(evidence.errors))
-        episode = evidence.episode if evidence.found else {}
+        usable = evidence.found and (
+            self.robot_id == "rosclaw_default" or evidence.episode.get("robot_id") == self.robot_id
+        )
+        episode = evidence.episode if usable else {}
 
         task_key = task.lower().strip()
         return {
@@ -443,8 +446,8 @@ class KnowledgeInterface(LifecycleMixin):
             "capabilities": self._TASK_CAPABILITY_REQUIREMENTS.get(task_key, []),
             "steps": self._TASK_DECOMPOSITIONS.get(task_key, []),
             "evidence": {
-                "event_count": evidence.event_count if evidence.found else 0,
-                "sources": evidence.sources if evidence.found else [],
+                "event_count": evidence.event_count if usable else 0,
+                "sources": evidence.sources if usable else [],
             },
         }
 

@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.utils.files import check_json_fields, parse_json_value, unique_json_fields
+from rosclaw.contracts.common import recording_domain
+from rosclaw.utils.files import (
+    check_json_fields,
+    parse_json_value,
+    read_regular_file,
+    regular_file,
+    unique_json_fields,
+)
 
 if TYPE_CHECKING:
     from rosclaw.practice.config import PracticeSession
@@ -27,11 +35,15 @@ def recording_parts(path: Path) -> list[Path]:
 
 def recording_lines(path: Path) -> Iterator[tuple[Path, int, str]]:
     for part in recording_parts(path):
-        with part.open(encoding="utf-8") as stream:
-            for number, line in enumerate(stream, 1):
-                if not line.strip():
-                    continue
-                yield part, number, line
+        with regular_file(part.absolute(), None) as (handle, _):
+            # Keep the descriptor open for the stability check on exit.
+            stream = io.TextIOWrapper(handle, encoding="utf-8")
+            try:
+                for number, line in enumerate(stream, 1):
+                    if line.strip():
+                        yield part, number, line
+            finally:
+                stream.detach()
 
 
 # Quality diagnostics must see NaN/Inf to count them, but must never choose
@@ -135,15 +147,39 @@ def bind_recorded_event(
     identity.update(resolved)
 
 
+def _manifest_bytes(path: Path) -> bytes:
+    return read_regular_file(path.absolute(), max_bytes=8 * 1024 * 1024)
+
+
+def _parse_manifest(raw: bytes) -> dict[str, Any]:
+    import yaml
+
+    from rosclaw.utils.yaml import load_unique_yaml
+
+    try:
+        manifest = load_unique_yaml(raw, plain=True)
+    except (yaml.YAMLError, TypeError, RecursionError) as exc:
+        raise RecordingIdentityError("malformed recording manifest") from exc
+    if not isinstance(manifest, dict):
+        raise RecordingIdentityError("invalid recording manifest")
+    return manifest
+
+
+def read_recording_manifest(path: Path) -> dict[str, Any]:
+    return _parse_manifest(_manifest_bytes(path))
+
+
 def manifest_digest(directory: Path) -> str:
     """Use the same exact bytes for practice close and every recovery path."""
     path = directory / "manifest.yaml"
-    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else ""
+    return hashlib.sha256(_manifest_bytes(path)).hexdigest() if path.exists() else ""
 
 
 def manifest_identity(manifest: dict[str, Any]) -> dict[str, str | None]:
     """Interpret legacy nested task fields just once for JSONL and MCAP."""
-    task = manifest.get("task") or {}
+    task = manifest.get("task")
+    if task is None:
+        task = {}
     if not isinstance(task, dict):
         raise RecordingIdentityError("invalid task in recording manifest")
     declared = dict(manifest)
@@ -166,6 +202,38 @@ def check_event_id(value: Any, seen: set[str]) -> None:
     seen.add(value)
 
 
+def validate_recording_domain(
+    header: dict[str, Any], events: list[dict[str, Any]], *documents: dict[str, Any],
+) -> str:
+    """An event or a derived header cannot promote a fixture to hardware evidence."""
+    domain = recording_domain(header, *documents)
+    for event in events:
+        recording_domain(header, event.get("quality", {}))
+    return domain
+
+
+def validate_recording_scope(
+    header: dict[str, Any], events: list[dict[str, Any]], *sources: dict[str, Any],
+) -> dict[str, str | None]:
+    """One event stream may fill sparse identity fields, never switch their values."""
+    seen: set[str] = set()
+    for event in events:
+        if not isinstance(event, dict):
+            raise RecordingIdentityError("expected an event object")
+        if "event_id" in event:
+            check_event_id(event["event_id"], seen)
+    # Multi-body recordings are supported, but there is only one primary body.
+    primary = None
+    for source in (header, *sources):
+        body = source.get("body_id")
+        if body is not None:
+            if not isinstance(body, str) or not body.strip() or primary not in (None, body):
+                raise RecordingIdentityError("invalid or mixed recording body_id")
+            primary = body
+    identity = recording_identity(manifest_identity(header), (manifest_identity(s) for s in sources))
+    return recording_identity(identity, events)
+
+
 def read_session(directory: str | Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Return one recording's verified identity and unmodified, ordered events."""
     directory = Path(directory)
@@ -173,26 +241,13 @@ def read_session(directory: str | Path) -> tuple[dict[str, Any], list[dict[str, 
     manifest: dict[str, Any] = {}
     digest = ""
     if path.exists():
-        import yaml
-
-        from rosclaw.utils.yaml import load_unique_yaml
-
-        raw = path.read_bytes()
+        raw = _manifest_bytes(path)
         digest = hashlib.sha256(raw).hexdigest()
-        try:
-            manifest = load_unique_yaml(raw, plain=True)
-        except (yaml.YAMLError, TypeError, RecursionError) as exc:
-            raise RecordingIdentityError("malformed recording manifest") from exc
-        if not isinstance(manifest, dict):
-            raise RecordingIdentityError("invalid recording manifest")
+        manifest = _parse_manifest(raw)
     events = list(iter_recording_events(directory / "raw" / "events.jsonl"))
     if not events:
         raise RecordingIdentityError("no events in recording")
-    seen: set[str] = set()
-    for event in events:
-        if "event_id" in event:
-            check_event_id(event["event_id"], seen)
-    identity = recording_identity(manifest_identity(manifest), events)
+    identity = validate_recording_scope(manifest, events)
     # A composite recording can have telemetry from more than one body.
     body = manifest.get("body_id") or events[0].get("body_id")
     if manifest.get("body_id") and events[0].get("body_id") not in (None, body):

@@ -240,7 +240,11 @@ class HeuristicEngine:
         evidence = load_episode_evidence(episode_id, data_root)
         if evidence.errors:
             logger.warning("Failed to read episode evidence for HOW advise: %s", evidence.errors)
-        events = evidence.events if evidence.found else []
+        recorded_body = evidence.episode.get("body_id") or evidence.episode.get("robot_id")
+        usable = evidence.found and bool(body_id) and body_id == recorded_body and all(
+            event.get("body_id") in (None, body_id) for event in evidence.events
+        )
+        events = evidence.events if usable else []
 
         error_log = f"{failure} on body {body_id} (episode {episode_id})"
         recovery = self._practice_how_intervention(failure, events)
@@ -250,7 +254,6 @@ class HeuristicEngine:
                 context={
                     "body_id": body_id,
                     "episode_id": episode_id,
-                    "events": events,
                 },
             )
         if recovery is None:
@@ -269,7 +272,7 @@ class HeuristicEngine:
             "intervention": recovery,
             "evidence": {
                 "event_count": len(events),
-                "sources": evidence.sources if evidence.found else [],
+                "sources": evidence.sources if usable else [],
             },
         }
 
@@ -278,45 +281,27 @@ class HeuristicEngine:
         failure: str,
         events: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
-        """Return a recorded HOW intervention from episode evidence if available."""
-        candidates: list[dict[str, Any]] = []
-        for event in events:
-            if event.get("event_type") != "how_intervention_event":
-                continue
-            payload = event.get("payload")
-            if not isinstance(payload, dict):
-                continue
-            candidates.append({"event": event, "payload": payload})
+        """Only suggest a resolution linked to this exact failure observation."""
+        from rosclaw.practice.evidence import resolved_intervention
 
-        if not candidates:
+        match = resolved_intervention(failure, events)
+        if match is None:
             return None
-
-        selected = candidates[0]
-        normalized_failure = failure.lower().replace(" ", "_")
-        for candidate in candidates:
-            payload = candidate["payload"]
-            haystack = " ".join(
-                str(payload.get(key, ""))
-                for key in ("failure_id", "description", "intervention_id", "outcome")
-            ).lower()
-            if normalized_failure in haystack.replace(" ", "_") or failure.lower() in haystack:
-                selected = candidate
-                break
-
-        event = selected["event"]
-        payload = selected["payload"]
-        action = str(payload.get("description") or "Apply recorded HOW intervention.")
-        rule_id = str(payload.get("intervention_id") or event.get("event_id") or "practice_how")
+        incident, event, payload, domain = match
         return {
-            "rule_id": rule_id,
+            "rule_id": payload.intervention_id,
             "condition": failure,
-            "action": action,
-            "action_taken": payload.get("action_taken"),
+            "action": payload.description,
+            "action_taken": payload.action_taken,
             "priority": 10,
             "source": "practice_how_intervention",
-            "outcome": payload.get("outcome"),
-            "evidence_refs": payload.get("evidence_refs", []),
-            "event_id": event.get("event_id"),
+            "outcome": payload.outcome,
+            "evidence_refs": payload.evidence_refs,
+            "event_id": event["event_id"],
+            "failure_id": payload.failure_id,
+            "failure_event_id": incident["event_id"],
+            "evidence_domain": domain,
+            "execution_authority": False,
         }
 
     async def record_outcome(self, rule_id: str, success: bool) -> bool:

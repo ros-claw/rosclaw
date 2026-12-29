@@ -12,10 +12,9 @@ import yaml
 
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.config import PracticeSession, PracticeSummary
-from rosclaw.practice.storage.events import iter_recording_events
+from rosclaw.practice.storage.events import iter_recording_events, read_recording_manifest
 from rosclaw.storage.snapshot_files import _token
 from rosclaw.utils.files import open_directory
-from rosclaw.utils.yaml import load_unique_yaml
 
 logger = logging.getLogger("rosclaw.practice.storage.layout")
 
@@ -241,8 +240,7 @@ class PracticeLayout:
         if not path.exists():
             return None
         try:
-            manifest = load_unique_yaml(path.read_bytes(), plain=True)
-            return manifest if isinstance(manifest, dict) else None
+            return read_recording_manifest(path)
         except Exception as e:
             logger.warning("Failed to read manifest %s: %s", path, e)
             return None

@@ -250,6 +250,8 @@ class MemoryRepository:
                     current
                     and current.same_scope(item)
                     and current.episode_id == item.episode_id
+                    and current.practice_id == item.practice_id
+                    and current.session_id == item.session_id
                     and current.metadata.get("recording_sha256")
                     == item.metadata["recording_sha256"]
                 ):

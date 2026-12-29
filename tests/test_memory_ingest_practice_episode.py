@@ -226,3 +226,126 @@ def test_ingest_preserves_missing_and_zero_timestamps(tmp_path, times, expected)
     assert memory.event_time == expected
     assert summary["timestamp"] == (expected or 0.0)
     assert summary["metadata"]["event_time_observed"] is (expected is not None)
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "../foreign", "$episode_id", "n" * 300, "bad\x00id"])
+def test_invalid_recording_id_fails_before_opening_a_store(tmp_path, bad, monkeypatch, capsys):
+    from rosclaw.practice.evidence import load_episode_evidence
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid input reached a writer")
+
+    monkeypatch.setattr(StoreFactory, "create_structured_store", unexpected)
+    assert cmd_memory_ingest(SimpleNamespace(episode_id=bad, data_root=tmp_path)) == 1
+    assert "Memory ingest failed" in capsys.readouterr().err
+    evidence = load_episode_evidence(bad, tmp_path)
+    assert not evidence.found and evidence.errors and not evidence.events
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("defect", [
+    "event_task", "event_site", "event_session", "repeated_event", "duplicate_episode",
+    "invalid_task", "foreign_manifest", "duplicate_provider", "linked_event", "linked_header",
+])
+def test_invalid_recording_never_crosses_the_evidence_bridge(tmp_path, defect):
+    from rosclaw.practice.evidence import load_episode_evidence
+
+    session = _make_episode(tmp_path, "ep")
+    header = session / "episode.json"
+    episode = json.loads(header.read_text())
+    events = session / "raw/events.jsonl"
+    if defect == "event_task":
+        events.write_text(events.read_text() + '\n{"task_id":"other"}')
+    elif defect in {"event_site", "event_session"}:
+        k = defect.removeprefix("event_") + "_id"
+        events.write_text(events.read_text() + "\n" + "\n".join(json.dumps({k: v}) for v in ("a", "b")))
+    elif defect == "repeated_event":
+        events.write_text(events.read_text() + '\n{"event_id":"e"}\n{"event_id":"e"}')
+    elif defect == "duplicate_episode":
+        header.write_text('{"robot_id":"other",' + header.read_text()[1:])
+    elif defect == "invalid_task":
+        header.write_text(json.dumps({**episode, "task": "wrong"}))
+    elif defect == "foreign_manifest":
+        (session / "manifest.yaml").write_text("robot_id: other\n")
+    elif defect == "duplicate_provider":
+        (session / "provider/provider_result.json").write_text('{"status":"failed","status":"ok"}')
+    else:
+        original = events if defect == "linked_event" else header
+        foreign = tmp_path / "outside"
+        original.rename(foreign)
+        original.symlink_to(foreign)
+    evidence = load_episode_evidence("ep", tmp_path)
+    assert evidence.errors and not evidence.found
+    assert not evidence.episode and not evidence.events and evidence.provider is None
+    memory = MemoryInterface.in_memory("d405_lab_01")
+    memory._do_initialize()
+    assert memory.ingest_episode("ep", tmp_path)["status"] == "error"
+    assert not memory.get_experience("ep")
+
+
+def test_scope_from_sparse_events_is_preserved_in_the_stored_episode(tmp_path):
+    session = _make_episode(tmp_path, "ep")
+    events = session / "raw/events.jsonl"
+    values = {"site_id": "North", "tenant_id": "team", "project_id": "alpha",
+              "policy_id": "limited", "skill_id": "inspect", "session_id": "session-1"}
+    with events.open("a") as f:
+        f.write("\n" + json.dumps(values))
+    client = InMemoryKnowledgeStore()
+    memory = MemoryInterface("d405_lab_01", seekdb_client=client)
+    memory._do_initialize()
+    assert memory.ingest_episode("ep", tmp_path)["status"] == "success"
+    item, = client.query("memory_items")
+    assert {k: item.get(k) for k in values} == values
+    assert memory.ingest_episode("ep", tmp_path)["replayed"]
+
+
+def test_changed_in_memory_episode_scope_is_rejected_before_commit(tmp_path):
+    from rosclaw.practice.evidence import load_episode_evidence
+
+    _make_episode(tmp_path, "ep")
+    memory = MemoryInterface.in_memory("d405_lab_01")
+    memory._do_initialize()
+    evidence = load_episode_evidence("ep", tmp_path)
+    evidence.events[0]["task_id"] = "other"
+    assert memory.ingest_evidence(evidence)["status"] == "error"
+    assert not memory.get_experience("ep")
+
+
+@pytest.mark.parametrize("field", ["practice_id", "session_id", "policy_id", "site_id"])
+def test_manifest_only_scope_survives_replay_without_changing_raw_hash(tmp_path, field):
+    session = _make_episode(tmp_path, "ep")
+    evidence = session / "manifest.yaml"
+    original = "ep" if field == "practice_id" else "scope-a"
+    evidence.write_text(f"{field}: {original}\n")
+    client = InMemoryKnowledgeStore()
+    mem = MemoryInterface("d405_lab_01", seekdb_client=client)
+    mem._do_initialize()
+    assert mem.ingest_episode("ep", tmp_path)["status"] == "success"
+    item, = client.query("memory_items")
+    assert item.get(field) == original
+    assert mem.ingest_episode("ep", tmp_path)["replayed"]
+    evidence.write_text(f"{field}: scope-b\n")
+    assert mem.ingest_episode("ep", tmp_path)["status"] == "error"
+    evidence.write_text("{}\n")
+    assert mem.ingest_episode("ep", tmp_path)["status"] == "error"
+    assert client.query("memory_items") == [item]
+
+
+@pytest.mark.parametrize("defect", ["no_events", "empty_events", "task_list", "bad_task", "foreign_provider"])
+def test_legacy_evidence_never_admits_damaged_recordings(tmp_path, defect):
+    from rosclaw.practice.evidence import load_episode_evidence
+
+    session = _make_episode(tmp_path, "ep")
+    manifest = session / "manifest.yaml"
+    if defect == "no_events":
+        (session / "raw/events.jsonl").unlink()
+    elif defect == "empty_events":
+        (session / "raw/events.jsonl").write_text("\n")
+    elif defect == "foreign_provider":
+        (session / "provider/provider_result.json").write_text('{"episode_id":"other"}')
+    elif defect == "task_list":
+        manifest.write_text("task: []\n")
+    else:
+        manifest.write_text("task: {task_id: task-B}\n")
+    result = load_episode_evidence("ep", tmp_path)
+    assert result.errors and not result.found and not result.episode

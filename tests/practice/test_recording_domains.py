@@ -271,3 +271,50 @@ def test_consistent_edits_to_catalog_and_metadata_do_not_relabel_frames(tmp_path
             assert queue.stats()["total"] == 0
         finally:
             queue.close()
+
+
+@pytest.mark.parametrize("tamper", ["manifest", "episode", "stream", "catalog", "remove", "false_kind"])
+def test_memory_bridge_rejects_mixed_domains_and_preserves_source(tmp_path, tamper):
+    from rosclaw.memory.interface import MemoryInterface
+    from rosclaw.practice.evidence import load_episode_evidence
+    from tests.test_practice_v2_evidence_bridge import EPISODE_ID, _record_practice_v2_fixture
+
+    _record_practice_v2_fixture(tmp_path)
+    layout = PracticeLayout(tmp_path)
+    pid = "practice_rh56_minimal_loop"
+    if tamper == "stream":
+        events = layout.load_export_events(pid)
+        events[-1]["quality"]["evidence_domain"] = "UNKNOWN"
+        layout.events_jsonl_path(pid).write_text("".join(json.dumps(e) + "\n" for e in events))
+    elif tamper in ("catalog", "remove"):
+        with sqlite3.connect(layout.catalog_db_path) as db:
+            metadata = json.loads(db.execute("SELECT metadata_json FROM practice_sessions").fetchone()[0])
+            if tamper == "remove":
+                metadata.pop("evidence_domain")
+            else:
+                metadata["evidence_domain"] = "UNKNOWN"
+            db.execute("UPDATE practice_sessions SET metadata_json=?", (json.dumps(metadata),))
+    else:
+        path = layout.manifest_path(pid) if tamper == "manifest" else layout.episode_json_path(pid)
+        doc = yaml.safe_load(path.read_text())
+        doc["evidence_domain"] = "HARDWARE" if tamper == "false_kind" else "UNKNOWN"
+        path.write_text(json.dumps(doc))
+    assert not load_episode_evidence(EPISODE_ID, tmp_path).found
+    mem = MemoryInterface.in_memory("rh56")
+    mem._do_initialize()
+    assert mem.ingest_episode(pid, tmp_path)["status"] == "error"
+    assert not mem.get_experience(EPISODE_ID)
+
+
+def test_memory_retains_fixture_provenance_for_legacy_and_typed_readers(tmp_path):
+    from rosclaw.memory.interface import MemoryInterface
+    from rosclaw.memory.models import MemoryItem
+    from tests.test_practice_v2_evidence_bridge import EPISODE_ID, _record_practice_v2_fixture
+
+    _record_practice_v2_fixture(tmp_path)
+    mem = MemoryInterface.in_memory("rh56")
+    mem._do_initialize()
+    assert mem.ingest_episode(EPISODE_ID, tmp_path)["status"] == "success"
+    memory, = mem.seekdb_client.query("memory_items")
+    assert MemoryItem.from_record(memory).metadata["evidence_domain"] == "FIXTURE"
+    assert mem.get_experience(EPISODE_ID)["metadata"]["evidence_domain"] == "FIXTURE"

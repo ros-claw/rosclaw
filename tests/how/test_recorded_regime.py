@@ -117,17 +117,17 @@ def test_decide_reads_one_snapshot_for_timing_and_retrieval(tmp_path, monkeypatc
     store = InMemoryStructuredStore()
     store.connect()
     monkeypatch.setattr(how, "_open_knowledge", lambda args: (store, "memory"))
-    from pathlib import Path
+    from rosclaw.practice.storage import events
 
-    original = Path.open
+    original = events.regular_file
     reads = []
 
-    def counted(self, *args, **kwargs):
-        if self.name == "events.jsonl":
-            reads.append(self)
-        return original(self, *args, **kwargs)
+    def counted(path, *args, **kwargs):
+        if path.name == "events.jsonl":
+            reads.append(path)
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", counted)
+    monkeypatch.setattr(events, "regular_file", counted)
     assert how.cmd_how_decide(_args(tmp_path, body="rh56_right_01")) == 0
     output = json.loads(capsys.readouterr().out)
     assert len(reads) == 1

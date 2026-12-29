@@ -152,3 +152,56 @@ class TestPracticeValidateCli:
             json=False,
         )
         assert cmd_practice_validate(args) == 0
+
+    @pytest.mark.parametrize("defect", [
+        "mixed_scope", "missing_stop", "missing_type", "invalid_source", "duplicate_episode",
+        "not_object", "count_drift", "malformed_sources", "stale_timeline", "foreign_id",
+    ])
+    def test_canonical_recording_required_even_with_passing_timeline(self, valid_session, defect, capsys):
+        root, pid = valid_session
+        session = root / "sessions" / pid
+        path = session / "raw" / "events.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        header = session / "episode.json"
+        episode = json.loads(header.read_text())
+        if defect == "mixed_scope":
+            rows[1]["task_id"], rows[3]["task_id"] = "task-a", "task-b"
+        elif defect == "missing_stop":
+            rows.pop()
+        elif defect == "missing_type":
+            del rows[2]["event_type"]
+        elif defect == "invalid_source":
+            rows[2]["source"] = {}
+        elif defect == "count_drift":
+            episode["event_count"] = 25
+        elif defect == "malformed_sources":
+            episode["sources"] = ["camera"]
+        elif defect == "stale_timeline":
+            rows[1]["event_type"] = "unrelated"
+        elif defect == "foreign_id":
+            episode["practice_id"] = "different"
+        path.write_text("".join(json.dumps(ev) + "\n" for ev in rows))
+        header.write_text(json.dumps(episode))
+        if defect == "duplicate_episode":
+            header.write_text('{"event_count": 0,' + header.read_text()[1:])
+        if defect == "not_object":
+            header.write_text("[]")
+        args = SimpleNamespace(episode_id=pid, data_root=str(root), strict=True, json=True)
+        assert cmd_practice_validate(args) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert not report["valid"] and report["errors"]
+
+    def test_legacy_timeline_cannot_overrule_canonical_events(self, valid_session, capsys):
+        root, pid = valid_session
+        (root / "sessions" / pid / "timeline.jsonl").write_text('{"event_type":"unrelated"}\n')
+        args = SimpleNamespace(episode_id=pid, data_root=str(root), strict=True, json=True)
+        assert cmd_practice_validate(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["warnings"] and report["checks"]["event_count"] == 5
+
+    @pytest.mark.parametrize("invalid", [".", "..", "../foreign", "$episode_id", "x" * 300])
+    def test_invalid_id_returns_a_validation_error(self, tmp_path, invalid, capsys):
+        args = SimpleNamespace(episode_id=invalid, data_root=str(tmp_path), json=True)
+        assert cmd_practice_validate(args) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert not report["valid"] and report["errors"]
