@@ -150,7 +150,16 @@ def parse_json_value(raw: bytes | str) -> Any:
         object_pairs_hook=unique_json_fields,
         parse_constant=invalid,
     )
-    check_json_fields(result)
+    # json.loads has already enforced key types, uniqueness and finite numbers.
+    # Plain ASCII without escapes cannot contain a surrogate. Every level of
+    # nesting consumes an opening delimiter, including in UTF-16/32 input.
+    # Counting delimiters inside strings only sends more inputs to the full walk.
+    if isinstance(raw, str):
+        bounded = raw.isascii() and "\\" not in raw and raw.count("{") + raw.count("[") <= 128
+    else:
+        bounded = raw.isascii() and b"\\" not in raw and raw.count(b"{") + raw.count(b"[") <= 128
+    if not bounded:
+        check_json_fields(result)
     return result
 
 
