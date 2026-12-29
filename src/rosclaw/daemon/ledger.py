@@ -193,8 +193,26 @@ class DaemonLedger:
             if limit is not None:
                 query += " LIMIT ?"
                 parameters.append(limit)
-            rows = self._connection.execute(query, parameters).fetchall()
-            return [self._decode_event(row) for row in rows]
+            return [self._decode_event(row) for row in self._connection.execute(query, parameters)]
+
+    def recovery_events(
+        self, entity_kind: str, *, entity_id: str | None = None, group_by_id: bool = False
+    ) -> Iterator[LedgerEvent]:
+        """Stream a startup scan under the ledger lock. Never append during the scan."""
+        with self._lock:
+            self._require_open()
+            self._verify_external_changes_locked()
+            query = (
+                "SELECT sequence, event_type, entity_kind, entity_id, created_at, "
+                "payload_json, previous_mac, event_mac FROM ledger_events WHERE entity_kind = ?"
+            )
+            parameters = [entity_kind]
+            if entity_id is not None:
+                query += " AND entity_id = ?"
+                parameters.append(entity_id)
+            query += " ORDER BY entity_id, sequence" if group_by_id else " ORDER BY sequence"
+            for row in self._connection.execute(query, parameters):
+                yield self._decode_event(row)
 
     def status(self) -> dict[str, Any]:
         """Return non-secret durability and integrity status."""
@@ -348,7 +366,7 @@ class DaemonLedger:
                    payload_json, previous_mac, event_mac
             FROM ledger_events ORDER BY sequence
             """
-        ).fetchall()
+        )
         expected_sequence = 1
         previous_mac = "GENESIS"
         first_event: LedgerEvent | None = None

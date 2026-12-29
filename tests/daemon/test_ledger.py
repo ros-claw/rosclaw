@@ -354,3 +354,28 @@ def test_ledger_checks_portable_payload_before_beginning_append(tmp_path, fault)
         ledger.append("AUDIT", entity_kind="AUDIT", entity_id="valid", payload={"v": (1, 2)})
     with DaemonLedger(path, read_only=True) as reader:
         assert reader.events()[-1].payload == {"v": [1, 2]}
+
+
+def test_reopen_streams_verification_without_materializing_all_rows(tmp_path, monkeypatch):
+    path = tmp_path / "state" / "ledger"
+    with DaemonLedger(path) as ledger:
+        for seq in range(4):
+            ledger.append("AUDIT", entity_kind="AUDIT", entity_id=str(seq), payload={"seq": seq})
+    original = DaemonLedger._open_database
+
+    class StreamingConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, key):
+            return getattr(self.connection, key)
+
+        def execute(self, sql, *args):
+            cursor = self.connection.execute(sql, *args)
+            if "payload_json" in sql and "SELECT" in sql:
+                return (row for row in cursor)
+            return cursor
+
+    monkeypatch.setattr(DaemonLedger, "_open_database", lambda self: StreamingConnection(original(self)))
+    with DaemonLedger(path, read_only=True) as reader:
+        assert [event.payload["seq"] for event in reader.events(entity_kind="AUDIT")] == list(range(4))

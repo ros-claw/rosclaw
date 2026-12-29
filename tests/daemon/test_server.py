@@ -1177,7 +1177,11 @@ def test_repeated_restart_recovery_never_discards_pending_real_actions(
         )
 
     with DaemonLedger(database, key_path=key) as ledger:
-        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service = DaemonControlPlane(
+            runtime=_runtime(), ledger=ledger, max_queued_actions=1, max_retained_actions=1
+        )
+        # Even an older terminal REAL job may need publication reconciliation.
+        assert set(service._jobs) == set(action_ids)
         service.start()
         status = service.get_runtime_status(peer)
         second_action = service.get_action_status(actions[1].action_id, peer)
@@ -2487,7 +2491,7 @@ def test_restart_bounds_memory_while_older_durable_actions_remain_queryable(
     database = tmp_path / "state" / "ledger.sqlite3"
     key = tmp_path / "state" / "ledger.key"
     peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
-    action_ids = [f"action-durable-restart-{index}" for index in range(3)]
+    action_ids = ["z-oldest", "a-next", "m-newest"]
     with DaemonLedger(database, key_path=key) as ledger:
         service = DaemonControlPlane(
             runtime=_runtime(),
@@ -2514,6 +2518,8 @@ def test_restart_bounds_memory_while_older_durable_actions_remain_queryable(
             max_queued_actions=1,
             max_retained_actions=1,
         )
+        # Do not eagerly cache the full ledger, even for the interval before start().
+        assert list(restored._jobs) == action_ids[-1:]
         restored.start()
         runtime_status = restored.get_runtime_status(peer)
         oldest = restored.get_action_status(action_ids[0], peer)
@@ -2523,6 +2529,59 @@ def test_restart_bounds_memory_while_older_durable_actions_remain_queryable(
     assert runtime_status["history"]["evicted"] == 2
     assert oldest["action_id"] == action_ids[0]
     assert oldest["state"] == "FINISHED"
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong-mode", "stale-transition"])
+def test_restart_validates_evicted_and_acknowledged_actions(tmp_path, fault):
+    path = tmp_path / "private" / "ledger"
+    peer = PeerCredentials(pid=101, uid=os.geteuid(), gid=os.getegid())
+    timestamp = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    runtime = _runtime()
+    with DaemonLedger(path) as ledger:
+        # The second action finishes first. The original submission order controls retention.
+        actions = [_shadow_action(action_id=key) for key in ("z-old", "b-new")]
+        for action in actions:
+            ledger.append(
+                "ACTION_SUBMITTED", entity_kind="ACTION", entity_id=action.action_id,
+                payload={"action": action.to_dict(), "peer": peer.to_dict(), "submitted_at": timestamp},
+            )
+        for action in reversed(actions):
+            receipt = runtime.action_gateway.reject(action, code="DECLINED", message="test")
+            ledger.append(
+                "ACTION_TERMINAL", entity_kind="ACTION", entity_id=action.action_id,
+                payload={
+                    "scheduler_state": "FINISHED", "finished_at": timestamp,
+                    "receipt": receipt.to_dict(),
+                },
+            )
+        if fault == "stale-transition":
+            ledger.append(
+                "ACTION_STARTED", entity_kind="ACTION", entity_id="z-old",
+                payload={"started_at": timestamp},
+            )
+            expected = "invalid start transition"
+        else:
+            keys = ["z-old" if fault == "wrong-mode" else "missing"]
+            requirement = {"action_ids": keys, "real_action_ids": keys}
+            ledger.append(
+                "RECOVERY_REQUIRED", entity_kind="RECOVERY", entity_id="rosclawd",
+                payload={
+                    **requirement, "required_at": timestamp,
+                    "reason": "interrupted_real_action_outcome_unknown",
+                },
+            )
+            ledger.append(
+                "RECOVERY_ACKNOWLEDGED", entity_kind="RECOVERY", entity_id="rosclawd",
+                payload={
+                    **requirement, "acknowledged_at": timestamp,
+                    "reason": "fixture", "peer": peer.to_dict(),
+                },
+            )
+            expected = "persisted recovery requirement is invalid"
+        with pytest.raises(LedgerIntegrityError, match=expected):
+            DaemonControlPlane(
+                runtime=_runtime(), ledger=ledger, max_queued_actions=1, max_retained_actions=1
+            )
 
 
 def test_daemon_constructor_rejects_world_accessible_socket_mode(

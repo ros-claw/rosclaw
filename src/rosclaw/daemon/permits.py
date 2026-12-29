@@ -428,7 +428,7 @@ class PermitAuthority:
         from rosclaw.daemon.ledger import LedgerIntegrityError
 
         assert self.ledger is not None
-        for event in self.ledger.events(entity_kind="PERMIT"):
+        for event in self.ledger.recovery_events("PERMIT"):
             if event.event_type == "PERMIT_REGISTERED":
                 raw_permit = event.payload.get("permit")
                 if not isinstance(raw_permit, dict):

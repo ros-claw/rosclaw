@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import heapq
 import hmac
 import json
 import logging
@@ -13,12 +14,13 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from itertools import chain, groupby
 from math import isfinite
 from pathlib import Path
 from typing import Any
@@ -410,9 +412,8 @@ class DaemonControlPlane:
         self._expiry_batch: Future[None] | None = None
         self._watchdog = RuntimeWatchdog(self._watchdog_tick)
         if self.ledger is not None:
-            self._operator_registry.reconcile(self.ledger.events(entity_kind="OPERATOR_ENROLLMENT"))
+            self._operator_registry.reconcile(self.ledger.recovery_events("OPERATOR_ENROLLMENT"))
             self._restore_jobs_from_ledger()
-            self._restore_recovery_from_ledger()
             self._invalidate_previous_generation_operator_proposals()
 
     @property
@@ -2167,8 +2168,14 @@ class DaemonControlPlane:
         """Durably close pending consent from every earlier daemon generation."""
 
         assert self.ledger is not None
-        latest: dict[str, tuple[str, dict[str, Any]]] = {}
-        for event in self.ledger.events(entity_kind="OPERATOR_PROPOSAL"):
+        pending: dict[str, dict[str, Any]] = {}
+        invalidatable = {
+            ProposalState.CREATED.value,
+            ProposalState.PRESENTED.value,
+            ProposalState.ACCEPTED.value,
+            ProposalState.PERMIT_ISSUED.value,
+        }
+        for event in self.ledger.recovery_events("OPERATOR_PROPOSAL"):
             if event.event_type == "OPERATOR_PROPOSAL_CREATED":
                 action_id = event.payload["action"]["action_id"]
                 # Earlier releases assigned random IDs. Retain only this legacy
@@ -2182,16 +2189,11 @@ class DaemonControlPlane:
                 raw_proposal = event.payload.get("proposal")
                 state = raw_proposal.get("state") if isinstance(raw_proposal, dict) else None
             if isinstance(state, str):
-                latest[event.entity_id] = (state, event.payload)
-        invalidatable = {
-            ProposalState.CREATED.value,
-            ProposalState.PRESENTED.value,
-            ProposalState.ACCEPTED.value,
-            ProposalState.PERMIT_ISSUED.value,
-        }
-        for request_id, (state, payload) in latest.items():
-            if state not in invalidatable:
-                continue
+                if state in invalidatable:
+                    pending[event.entity_id] = event.payload
+                else:
+                    pending.pop(event.entity_id, None)
+        for request_id, payload in pending.items():
             self.ledger.append(
                 "OPERATOR_PROPOSAL_INVALIDATED",
                 entity_kind="OPERATOR_PROPOSAL",
@@ -4027,11 +4029,32 @@ class DaemonControlPlane:
 
     def _restore_jobs_from_ledger(self) -> None:
         assert self.ledger is not None
-        grouped: dict[str, list[LedgerEvent]] = {}
-        for event in self.ledger.events(entity_kind="ACTION"):
-            grouped.setdefault(event.entity_id, []).append(event)
-        for action_id, events in grouped.items():
-            self._jobs[action_id] = self._decode_persisted_job(events)
+        required = self._restore_recovery_from_ledger()
+        pending = set(self._recovery_real_action_ids)
+        # The entity index groups interleaved histories. Validate every transition,
+        # including older jobs that will be reloaded on demand after startup.
+        history = self.ledger.recovery_events("ACTION", group_by_id=True)
+        recent: list[tuple[int, _ActionJob]] = []
+        active: list[tuple[int, _ActionJob]] = []
+        for action_id, group in groupby(history, key=lambda event: event.entity_id):
+            events = iter(group)
+            first = next(events)
+            job = self._decode_persisted_job(chain((first,), events))
+            if required.pop(action_id, False) and job.action.execution_mode is not ExecutionMode.REAL:
+                raise LedgerIntegrityError("persisted recovery requirement is invalid")
+            entry = (first.sequence, job)
+            if job.receipt is None or action_id in pending:
+                active.append(entry)
+            elif len(recent) < self._max_retained_actions:
+                heapq.heappush(recent, entry)
+            else:
+                heapq.heappushpop(recent, entry)
+                self._evicted_actions += 1
+        if required:
+            raise LedgerIntegrityError("persisted recovery requirement is invalid")
+        # Preserve submission order for cancellation, eviction and unknown outcomes.
+        for _, job in sorted(active + recent):
+            self._jobs[job.action.action_id] = job
 
     @contextlib.contextmanager
     def _locked_job(self, action_id: str) -> Iterator[_ActionJob | None]:
@@ -4075,11 +4098,10 @@ class DaemonControlPlane:
         return self._decode_persisted_job(events) if events else None
 
     @staticmethod
-    def _decode_persisted_job(events: list[LedgerEvent]) -> _ActionJob:
+    def _decode_persisted_job(events: Iterable[LedgerEvent]) -> _ActionJob:
         job: _ActionJob | None = None
-        entity_id = events[0].entity_id
         for event in events:
-            if event.entity_id != entity_id:
+            if job is not None and event.entity_id != job.action.action_id:
                 raise LedgerIntegrityError("persisted action event scope is inconsistent")
             if event.event_type == "ACTION_SUBMITTED":
                 if job is not None:
@@ -4203,9 +4225,11 @@ class DaemonControlPlane:
             raise LedgerIntegrityError("persisted action has no submission event")
         return job
 
-    def _restore_recovery_from_ledger(self) -> None:
+    def _restore_recovery_from_ledger(self) -> dict[str, bool]:
+        """Return every referenced action and whether it must be REAL, even after review."""
         assert self.ledger is not None
-        for event in self.ledger.events(entity_kind="RECOVERY", entity_id="rosclawd"):
+        required: dict[str, bool] = {}
+        for event in self.ledger.recovery_events("RECOVERY", entity_id="rosclawd"):
             if event.event_type == "RECOVERY_REQUIRED":
                 try:
                     action_ids = _persisted_string_list(
@@ -4222,13 +4246,11 @@ class DaemonControlPlane:
                 if (
                     event.payload.get("reason") != "interrupted_real_action_outcome_unknown"
                     or not set(real_action_ids).issubset(action_ids)
-                    or any(action_id not in self._jobs for action_id in action_ids)
-                    or any(
-                        self._jobs[action_id].action.execution_mode is not ExecutionMode.REAL
-                        for action_id in real_action_ids
-                    )
                 ):
                     raise LedgerIntegrityError("persisted recovery requirement is invalid")
+                for action_id in action_ids:
+                    required.setdefault(action_id, False)
+                required.update(dict.fromkeys(real_action_ids, True))
                 if self._recovery_required and (
                     not set(self._recovery_action_ids).issubset(action_ids)
                     or not set(self._recovery_real_action_ids).issubset(real_action_ids)
@@ -4292,6 +4314,7 @@ class DaemonControlPlane:
                 self._recovery_real_action_ids = []
                 continue
             raise LedgerIntegrityError(f"unsupported recovery ledger event: {event.event_type!r}")
+        return required
 
     def _record_recovery(self, newly_unknown: list[str]) -> None:
         with self._recovery_writer:
