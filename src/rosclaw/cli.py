@@ -27,7 +27,6 @@ import os
 import shutil
 import sys
 import time
-from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -1003,185 +1002,19 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
     return 0
 
 
-def _fixture_event_datetime(event: dict[str, Any]):
-    """Return the RuntimeEvent timestamp represented by a fixture event."""
-    from datetime import datetime
-
-    ts_utc = event.get("timestamp_utc")
-    if isinstance(ts_utc, str) and ts_utc:
-        try:
-            return datetime.fromisoformat(ts_utc.replace("Z", "+00:00"))
-        except ValueError:
-            pass
-    ts_ns = event.get("timestamp_ns")
-    if isinstance(ts_ns, int):
-        return datetime.fromtimestamp(ts_ns / 1_000_000_000, tz=UTC)
-    return datetime.now(UTC)
-
-
 def cmd_practice_record(args: argparse.Namespace) -> int:
     """Record a deterministic practice session from a JSON fixture."""
-    from rosclaw.practice.recorder import PracticeRecorder
-    from rosclaw.runtime.bus import RuntimeBus
-    from rosclaw.runtime.event import RuntimeEvent
+    from pydantic import ValidationError
 
-    fixture_path = Path(args.fixture)
+    from rosclaw.practice.fixture import record_fixture
+
     data_root_arg = getattr(args, "out", None) or getattr(args, "data_root", None)
-    data_root = resolve_practice_data_root(data_root_arg)
-
     try:
-        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        summary = record_fixture(Path(args.fixture), resolve_practice_data_root(data_root_arg))
     except Exception as exc:
-        print(f"[rosclaw-practice] Failed to read fixture {fixture_path}: {exc}", file=sys.stderr)
+        reason = str(exc) if isinstance(exc, ValueError) and not isinstance(exc, ValidationError) else type(exc).__name__
+        print(f"[rosclaw-practice] Fixture recording failed: {reason}", file=sys.stderr)
         return 1
-
-    events = fixture.get("events")
-    if not isinstance(events, list) or not events:
-        print("[rosclaw-practice] Fixture must contain a non-empty events list.", file=sys.stderr)
-        return 1
-
-    practice_id = fixture.get("practice_id") or f"practice_{int(time.time() * 1000)}"
-    session_id = fixture.get("session_id") or practice_id
-    episode_id = fixture.get("episode_id")
-    robot_id = fixture.get("robot_id") or "fixture_robot"
-    robot_type = fixture.get("robot_type")
-    body_id = fixture.get("body_id")
-    task_id = fixture.get("task_id")
-    task_name = fixture.get("task_name") or task_id
-    skill_id = fixture.get("skill_id")
-    policy_id = fixture.get("policy_id")
-    trace_id = fixture.get("trace_id") or practice_id
-    outcome = fixture.get("outcome", "SUCCESS")
-    reward = fixture.get("reward", 0.0)
-    failure_labels = fixture.get("failure_labels", [])
-    fixture_sources = sorted(
-        {
-            source
-            for event in events
-            if isinstance(event, dict)
-            and (source := event.get("source"))
-            and isinstance(source, str)
-        }
-    )
-    sources = fixture.get("sources") or dict.fromkeys(fixture_sources, True)
-
-    required_fields = ("event_id", "event_type", "trace_id", "timestamp_ns", "timestamp_utc")
-    for idx, event in enumerate(events, 1):
-        if not isinstance(event, dict):
-            print(f"[rosclaw-practice] Fixture event {idx} is not an object.", file=sys.stderr)
-            return 1
-        missing = [field for field in required_fields if event.get(field) in (None, "")]
-        if missing:
-            print(
-                f"[rosclaw-practice] Fixture event {idx} missing required fields: {', '.join(missing)}",
-                file=sys.stderr,
-            )
-            return 1
-
-    bus = RuntimeBus()
-    recorder = PracticeRecorder(bus, data_root=data_root, publish_to_event_bus=False)
-    recorder.initialize()
-    recorder.start()
-
-    start_ts = _fixture_event_datetime(events[0])
-    bus.publish(
-        RuntimeEvent(
-            id=session_id,
-            timestamp=start_ts,
-            source="practice_fixture",
-            robot=robot_id,
-            body_id=body_id,
-            type="practice.start",
-            payload={
-                "practice_id": practice_id,
-                "session_id": session_id,
-                "episode_id": episode_id,
-                "robot_id": robot_id,
-                "robot_type": robot_type,
-                "task_id": task_id,
-                "task_name": task_name,
-                "skill_id": skill_id,
-                "sources": sources,
-                "seekdb_enabled": False,
-            },
-            metadata={
-                "trace_id": trace_id,
-                "session_metadata": {
-                    "body_id": body_id,
-                    "policy_id": policy_id,
-                    "fixture": str(fixture_path),
-                    "evidence_domain": "FIXTURE",
-                },
-            },
-        )
-    )
-
-    for raw_event in events:
-        event = dict(raw_event)
-        event.setdefault("schema_version", "practice.event.v1")
-        event.setdefault("practice_id", practice_id)
-        event.setdefault("session_id", session_id)
-        event.setdefault("episode_id", episode_id)
-        event.setdefault("robot_id", robot_id)
-        event.setdefault("body_id", body_id)
-        event.setdefault("task_id", task_id)
-        event.setdefault("skill_id", skill_id)
-
-        bus.publish(
-            RuntimeEvent(
-                id=str(event["event_id"]),
-                timestamp=_fixture_event_datetime(event),
-                source=event.get("source") or "system",
-                robot=event.get("robot_id") or robot_id,
-                body_id=event.get("body_id") or body_id,
-                type=event["event_type"],
-                payload=event,
-                metadata={
-                    "trace_id": event.get("trace_id") or trace_id,
-                    "source": event.get("source") or "system",
-                    "task_id": event.get("task_id") or task_id,
-                    "skill_id": event.get("skill_id") or skill_id,
-                    "action_id": event.get("action_id"),
-                    "frame_id": event.get("frame_id"),
-                    "tags": event.get("tags", []),
-                    "quality": event.get("quality", {}),
-                    "payload_ref": event.get("payload_ref", {}),
-                    "parent_event_id": event.get("parent_event_id"),
-                    "source_timestamp_ns": event.get("source_timestamp_ns"),
-                },
-            )
-        )
-
-    stop_ts = _fixture_event_datetime(events[-1])
-    bus.publish(
-        RuntimeEvent(
-            timestamp=stop_ts,
-            source="practice_fixture",
-            robot=robot_id,
-            body_id=body_id,
-            type="practice.stop",
-            payload={
-                "practice_id": practice_id,
-                "outcome": outcome,
-                "reward": reward,
-                "event_count": len(events),
-                "failure_labels": failure_labels,
-                "sources": sources,
-                "seekdb_enabled": False,
-            },
-            metadata={"trace_id": trace_id},
-        )
-    )
-    recorder.stop()
-
-    summary = {
-        "practice_id": practice_id,
-        "session_id": session_id,
-        "episode_id": episode_id,
-        "event_count": len(events),
-        "data_root": str(data_root),
-        "events_jsonl": str(PracticeLayout(data_root).events_jsonl_path(practice_id)),
-    }
     if getattr(args, "json", False):
         print(json.dumps(summary, indent=2))
     else:

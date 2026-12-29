@@ -44,6 +44,7 @@ from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import (
     RecordingIdentityError,
     bind_recorded_event,
+    owner_fields,
     recording_identity,
     session_identity,
 )
@@ -93,6 +94,13 @@ def _normalize_outcome(outcome: str | None) -> str:
     if upper == "UNKNOWN":
         return "unknown"
     return outcome.lower()
+
+
+def _session_metadata(event: RuntimeEvent) -> dict[str, Any]:
+    metadata = event.metadata.get("session_metadata", {})
+    if not isinstance(metadata, dict):
+        raise RecordingIdentityError("invalid session metadata")
+    return metadata
 
 
 class PracticeRecorder(RuntimeConsumer):
@@ -431,16 +439,19 @@ class PracticeRecorder(RuntimeConsumer):
         skill_id = payload.get("skill_id") or event.metadata.get("skill_id")
         session_id = _token(payload.get("session_id", event.id), "session ID")
         episode_id = _token(payload.get("episode_id", generate_episode_id()), "episode ID")
-        recording_identity(
+        session_metadata = _session_metadata(event)
+        if event.body_id is not None and session_metadata.get("body_id") not in (None, event.body_id):
+            raise RecordingIdentityError("conflicting primary body_id")
+        declared = recording_identity(
             {
                 "practice_id": practice_id,
                 "robot_id": robot_id,
                 "session_id": session_id,
                 "episode_id": episode_id,
-                "task_id": task_id,
+                "task_id": task_id or task_name,
                 "skill_id": skill_id,
             },
-            [payload, event.metadata, {"robot_id": event.robot}],
+            [payload, event.metadata, session_metadata, {"robot_id": event.robot}],
         )
         session_dir = self.layout.session_dir(practice_id)
         if "session_dir" in payload and (
@@ -466,7 +477,7 @@ class PracticeRecorder(RuntimeConsumer):
             session_id=session_id,
             episode_id=episode_id,
             tags=list(event.metadata.get("tags", [])),
-            metadata=dict(event.metadata.get("session_metadata", {})),
+            metadata={**session_metadata, **owner_fields(declared)},
         )
         if event.body_id:
             self._session.metadata["body_id"] = event.body_id
@@ -546,7 +557,10 @@ class PracticeRecorder(RuntimeConsumer):
 
         payload = event.payload or {}
         try:
-            recording_identity(self._identity, [payload, event.metadata, {"robot_id": event.robot}])
+            recording_identity(
+                self._identity,
+                [payload, event.metadata, _session_metadata(event), {"robot_id": event.robot}],
+            )
         except RecordingIdentityError:
             logger.warning("Ignoring practice.stop for a different recording")
             return
@@ -955,8 +969,10 @@ class PracticeRecorder(RuntimeConsumer):
         envelope = self._runtime_to_envelope(event)
         assert self._session is not None
         bind_recorded_event(
-            self._identity, envelope, self._event_ids, event.metadata, {"robot_id": event.robot}
+            self._identity, envelope, self._event_ids, event.metadata,
+            _session_metadata(event), {"robot_id": event.robot},
         )
+        self._session.metadata.update(owner_fields(self._identity))
         envelope.quality["evidence_domain"] = self._session.metadata["evidence_domain"]
 
         # Capture body_id from incoming events so the episode summary can be

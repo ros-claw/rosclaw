@@ -72,6 +72,7 @@ class RecordingIdentityError(ValueError):
     """Automatic retries must not erase the recording scope of a failed notification."""
 
 
+OWNER_FIELDS = ("tenant_id", "project_id", "site_id", "policy_id")
 RECORDING_FIELDS = (
     "practice_id",
     "robot_id",
@@ -79,11 +80,13 @@ RECORDING_FIELDS = (
     "episode_id",
     "task_id",
     "skill_id",
-    "tenant_id",
-    "project_id",
-    "site_id",
-    "policy_id",
+    *OWNER_FIELDS,
 )
+
+
+def owner_fields(source: Mapping[str, Any]) -> dict[str, str]:
+    """Keep unscoped v1 recordings sparse, including their historical digests."""
+    return {key: source[key] for key in OWNER_FIELDS if source.get(key) is not None}
 
 
 def recording_identity(
@@ -108,12 +111,8 @@ def recording_identity(
 def session_identity(session: PracticeSession) -> dict[str, str | None]:
     """Initialize the same sparse identity used when the closed recording is read."""
     return recording_identity(
-        {
-            **vars(session),
-            "task_id": session.task_id or session.task_name,
-            "policy_id": session.metadata.get("policy_id"),
-        },
-        [],
+        {**vars(session), "task_id": session.task_id or session.task_name},
+        [session.metadata],
     )
 
 
@@ -128,6 +127,12 @@ def bind_recorded_event(
 
     if event.schema_version != SCHEMA_VERSION:
         raise RecordingIdentityError("invalid practice event schema")
+    for key in ("event_type", "trace_id", "body_id", "action_id", "frame_id", "parent_event_id"):
+        value = getattr(event, key, None)
+        if value is None and key != "event_type":
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise RecordingIdentityError(f"invalid {key} on observation")
     try:
         check_json_fields(vars(event))
         if (
@@ -141,7 +146,7 @@ def bind_recorded_event(
         raise RecordingIdentityError("invalid Practice event data or log time") from exc
     resolved = recording_identity(identity, [*declarations, vars(event)])
     check_event_id(event.event_id, seen)
-    for key in ("session_id", "episode_id", "task_id", "skill_id", "policy_id"):
+    for key in ("session_id", "episode_id", "task_id", "skill_id", *OWNER_FIELDS):
         if getattr(event, key) is None:
             setattr(event, key, resolved[key])
     identity.update(resolved)

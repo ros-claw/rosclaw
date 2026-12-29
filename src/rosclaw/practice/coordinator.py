@@ -26,6 +26,8 @@ from rosclaw.practice.storage.events import (
     RecordingIdentityError,
     bind_recorded_event,
     manifest_digest,
+    owner_fields,
+    recording_identity,
     session_identity,
 )
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
@@ -212,6 +214,7 @@ class PracticeCoordinator(LifecycleMixin):
         self._source_event_count = 0
         self._dds_observed = False
         self._failure_labels = []
+        declared = recording_identity({}, [vars(self.config)])
         practice_id = generate_practice_id()
         session_id = generate_session_id()
         episode_id = generate_episode_id()
@@ -238,6 +241,7 @@ class PracticeCoordinator(LifecycleMixin):
         )
         # The session owns its instance identity even if the next run is reconfigured.
         body_id = self.config.body_id
+        self._session.metadata.update(owner_fields(declared))
         self._session.metadata["evidence_domain"] = "FIXTURE" if self.config.mock else "UNKNOWN"
         self._identity = session_identity(self._session)
         self._event_ids: set[str] = set()
@@ -666,6 +670,7 @@ class PracticeCoordinator(LifecycleMixin):
         if self._session is not None:
             with self._lock:
                 bind_recorded_event(self._identity, event, self._event_ids)
+                self._session.metadata.update(owner_fields(self._identity))
             if event.trace_id is None:
                 event.trace_id = self._session.practice_id
             if event.body_id is None:

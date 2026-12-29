@@ -201,6 +201,10 @@ class PracticeConfig:
     seekdb_bridge: Any | None = None
     sense_runtime: Any | None = None
     body_id: str | None = None
+    tenant_id: str | None = None
+    project_id: str | None = None
+    site_id: str | None = None
+    policy_id: str | None = None
 
     @property
     def data_root_path(self) -> Path:

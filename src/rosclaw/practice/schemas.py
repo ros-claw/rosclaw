@@ -13,7 +13,15 @@ from datetime import UTC, datetime
 from time import time_ns
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    FiniteFloat,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 from rosclaw.contracts.common import fact_time_key
 from rosclaw.contracts.perception import RecordedProposal, VisualEmbedding
@@ -114,12 +122,24 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
     skill_id: str | None = None
     action_id: str | None = None
     policy_id: str | None = None
+    tenant_id: str | None = Field(None, strict=True)
+    project_id: str | None = Field(None, strict=True)
+    site_id: str | None = Field(None, strict=True)
 
     payload: dict[str, Any] = Field(default_factory=dict)
     payload_ref: dict[str, str] = Field(default_factory=dict)
 
     quality: dict[str, Any] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _wire_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # Existing v1 manifests and MCAP readers compare exact frame fields.
+        fields = handler(self)
+        for key in ("tenant_id", "project_id", "site_id"):
+            if fields.get(key) is None:
+                fields.pop(key, None)
+        return fields
 
     def model_post_init(self, __context: Any) -> None:
         # Recovery requires both fields to be explicit in the original wire data.

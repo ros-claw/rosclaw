@@ -12,7 +12,12 @@ import yaml
 
 from rosclaw.contracts.common import recording_domain
 from rosclaw.practice.config import PracticeSession, PracticeSummary
-from rosclaw.practice.storage.events import iter_recording_events, read_recording_manifest
+from rosclaw.practice.storage.events import (
+    iter_recording_events,
+    owner_fields,
+    read_recording_manifest,
+    recording_identity,
+)
 from rosclaw.storage.snapshot_files import _check_reference, _token
 from rosclaw.utils.files import open_directory
 
@@ -86,6 +91,9 @@ class PracticeLayout:
             metadata = session.get("metadata_json")
             if metadata is not None and not isinstance(metadata, dict):
                 raise ValueError("invalid session domain metadata")
+            episode = catalog.get_episode(practice["episode_id"]) if practice.get("episode_id") else None
+            scope = recording_identity(practice, [session, metadata or {}, episode or {}])
+            practice.update(owner_fields(scope))
             if metadata and "evidence_domain" in metadata:
                 practice["evidence_domain"] = recording_domain(metadata)
         return practice
@@ -205,6 +213,7 @@ class PracticeLayout:
         body_id = session.metadata.get("body_id") if session.metadata else None
         manifest: dict[str, Any] = {
             "schema_version": "practice.manifest.v1",
+            **owner_fields(session.metadata),
             "practice_id": session.practice_id,
             "session_id": session.session_id,
             "episode_id": session.episode_id,
@@ -288,6 +297,7 @@ class PracticeLayout:
         path = self.episode_json_path(practice_id)
         payload: dict[str, Any] = {
             "schema_version": "practice.episode.v1",
+            **owner_fields(session.metadata),
             "evidence_domain": recording_domain(session.metadata),
             "practice_id": practice_id,
             "session_id": session.session_id,

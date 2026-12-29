@@ -452,3 +452,92 @@ def test_conflicting_capture_log_times_are_rejected_before_binding(capture, chan
         rec.record_sample(frame)
     assert rec.flush_barrier()["target"] == 0
     assert layout.events_jsonl_path("p").read_bytes() == b""
+
+
+OWNER = {"tenant_id": "lab", "project_id": "survey", "site_id": "east", "policy_id": "v3"}
+
+
+@pytest.mark.parametrize("location", ["payload", "metadata", "session_metadata", "first_frame"])
+def test_live_owner_survives_sparse_frames_and_archive(capture, location):
+    bus, rec, layout = capture
+    start_payload = dict(SCOPE)
+    meta = {}
+    if location == "payload":
+        start_payload.update(OWNER)
+    elif location == "metadata":
+        meta.update(OWNER)
+    elif location == "session_metadata":
+        meta["session_metadata"] = dict(OWNER)
+    bus.publish(RuntimeEvent(type="practice.start", payload=start_payload, metadata=meta))
+    first = event(sample(body_id="left"))
+    if location == "first_frame":
+        first.payload.update(OWNER)
+    rec.record_sample(first)
+    rec.record_sample(event(sample(body_id="right")))
+    bus.publish(RuntimeEvent(type="practice.stop", payload=SCOPE))
+    scope, frames = read_session(layout.session_dir("p"))
+    for item in [scope, *frames, layout.read_manifest("p"), json.loads(layout.episode_json_path("p").read_bytes()), layout.recorded_practice("p")]:
+        assert {key: item.get(key) for key in OWNER} == OWNER
+    assert [row["body_id"] for row in frames] == ["left", "right"]
+    pytest.importorskip("mcap")
+    assert rec.summary.recovery_sha256
+    from rosclaw.practice.storage.recovery import read_recording
+
+    read_recording(layout, "p", None, None, index_chunks=True)
+
+
+@pytest.mark.parametrize("field", OWNER)
+@pytest.mark.parametrize("where", ["start", "frame", "stop"])
+def test_capture_owner_cannot_be_overridden(capture, field, where):
+    bus, rec, layout = capture
+    owner = {**SCOPE, **OWNER}
+    conflict = {field: "different"}
+    if where == "start":
+        with pytest.raises(RecordingIdentityError):
+            rec.on_event(RuntimeEvent(type="practice.start", payload=owner, metadata={"session_metadata": conflict}))
+        assert rec.session is None and not layout.session_dir("p").exists()
+    else:
+        bus.publish(RuntimeEvent(type="practice.start", payload=owner))
+        if where == "frame":
+            frame = event(sample())
+            frame.payload.update(conflict)
+            with pytest.raises(RecordingIdentityError):
+                rec.record_sample(frame)
+            assert rec.flush_barrier()["target"] == 0
+        else:
+            bus.publish(RuntimeEvent(type="practice.stop", payload={**SCOPE, **conflict}))
+            assert rec.session is not None and rec.summary is None
+        assert not layout.episode_json_path("p").exists()
+
+
+def test_older_unscoped_practice_frames_keep_their_wire_fields():
+    frame = sample()
+    for payload in (frame.model_dump(), frame.model_dump(mode="json"), json.loads(frame.model_dump_json())):
+        assert "policy_id" in payload
+        assert {"tenant_id", "project_id", "site_id"}.isdisjoint(payload)
+
+
+@pytest.mark.parametrize("delegated", [False, True])
+def test_coordinator_preserves_frozen_owner_when_reconfigured(tmp_path, delegated):
+    from contextlib import ExitStack
+
+    bus = RuntimeBus(EventBus())
+    config = PracticeConfig(
+        robot_id="arm", data_root=str(tmp_path), sources=SourceConfig(agent=False, runtime=True),
+        publish_to_event_bus=False, mock=True, **OWNER,
+    )
+    rec = PracticeRecorder(bus, data_root=tmp_path) if delegated else None
+    coord = PracticeCoordinator(config, runtime_bus=bus, recorder=rec)
+    with ExitStack() as stack:
+        for component in (rec, coord):
+            if component:
+                component.initialize()
+                stack.callback(component.stop)
+                component.start()
+        pid = coord.session.practice_id
+        config.site_id = "changed"
+    layout = PracticeLayout(tmp_path)
+    scope, rows = read_session(layout.session_dir(pid))
+    assert rows
+    for record in [scope, *rows, layout.recorded_practice(pid)]:
+        assert {k: record.get(k) for k in OWNER} == OWNER
