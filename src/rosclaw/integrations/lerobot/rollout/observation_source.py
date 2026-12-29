@@ -96,6 +96,7 @@ class BodyObservationSource(ObservationSource):
         contract: ObservationContract | dict[str, Any] | None = None,
         body_joint_names: list[str] | None = None,
     ):
+        self.robot_id = robot_id
         self.interface = SenseInterface(
             robot_id=robot_id,
             collector=collector,
@@ -111,27 +112,22 @@ class BodyObservationSource(ObservationSource):
 
     def get_observation(self, step_index: int) -> dict[str, Any] | None:
         state = self.interface.get_body_state()
-        joint_positions: list[float] = []
+        if state.robot_id != self.robot_id:
+            raise ValueError("Observation belongs to a different robot")
         names = self.contract.get_state_names() if self.contract else None
-        if not names:
-            names = self.body_joint_names
-        if names:
-            for name in names:
-                joint = state.joints.get(name, {})
-                if isinstance(joint, dict):
-                    pos = joint.get("position_rad", 0.0)
-                else:
-                    pos = getattr(joint, "position_rad", 0.0) or 0.0
-                joint_positions.append(float(pos))
-        else:
-            for joint in state.joints.values():
-                if isinstance(joint, dict):
-                    pos = joint.get("position_rad", 0.0)
-                else:
-                    pos = getattr(joint, "position_rad", 0.0) or 0.0
-                joint_positions.append(float(pos))
+        names = names or self.body_joint_names or list(state.joints)
+        if not names or any(not isinstance(n, str) or not n.strip() for n in names) or len(set(names)) != len(names):
+            raise ValueError("Missing or ambiguous joint names")
+        joint_positions: list[float] = []
+        for name in names:
+            joint = state.joints.get(name)
+            pos = joint.get("position_rad") if isinstance(joint, dict) else getattr(joint, "position_rad", None)
+            if not isinstance(pos, (int, float)) or isinstance(pos, bool) or not abs(pos) <= 3.4028234e38:
+                raise ValueError(f"Missing or invalid position for joint {name!r}")
+            joint_positions.append(float(pos))
         observation: dict[str, Any] = {
             "observation.state": joint_positions,
+            "state_names": list(names),
             "task": "",
         }
         # Forward local monotonic evidence supplied by the producer. BodyState's

@@ -2,9 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rosclaw.body.action_mapping.schema import BodyActionSpace
+
+if TYPE_CHECKING:
+    from rosclaw.body.schema import EffectiveBody
+
+
+def resolve_mapping_body(body_id: str | None) -> EffectiveBody:
+    """Pin the requested instance at resolution time, without switching the workspace."""
+    from rosclaw.body.registry import BodyRegistryError
+    from rosclaw.body.resolver import BodyResolver
+
+    if body_id is not None and not body_id.strip():
+        raise BodyRegistryError("Empty body ID")
+    requested = None if body_id == "current" else body_id
+    body = BodyResolver(body_id=requested).get_effective_body()
+    if requested is not None and body.body_instance_id.lower() != requested.strip().lower():
+        raise BodyRegistryError(f"Body instance does not match {body_id!r}")
+    return body
 
 
 def resolve_body_action_space(

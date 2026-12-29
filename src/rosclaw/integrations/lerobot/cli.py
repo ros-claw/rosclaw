@@ -1469,16 +1469,9 @@ def cmd_lerobot_policy_warmup(args: argparse.Namespace) -> int:
 
 def _resolve_effective_body_for_mapping(body_id: str | None) -> Any:
     """Load the effective body model for mapping CLI commands."""
-    from rosclaw.body.resolver import BodyResolver
+    from rosclaw.body.action_mapping.resolver import resolve_mapping_body
 
-    resolver = BodyResolver()
-    if body_id and body_id != "current":
-        # Fall back to current if the requested body is not resolvable.
-        try:
-            return resolver.get_effective_body(body_id=body_id)
-        except Exception:  # noqa: BLE001
-            return resolver.get_effective_body()
-    return resolver.get_effective_body()
+    return resolve_mapping_body(body_id)
 
 
 def _parse_policy_space_from_args(args: argparse.Namespace) -> ActionSpace:

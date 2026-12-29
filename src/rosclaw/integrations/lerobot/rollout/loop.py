@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,7 @@ from rosclaw.body.action_mapping import (
     validate_action_mapping,
     validate_mapped_action,
 )
-from rosclaw.body.resolver import BodyResolver
+from rosclaw.body.action_mapping.resolver import resolve_mapping_body as _load_body
 from rosclaw.integrations.lerobot.action_adapter import adapt_action_to_proposal
 from rosclaw.integrations.lerobot.contracts import (
     ObservationContract,
@@ -116,7 +116,20 @@ def run_proposal_only_loop(config: RolloutConfig) -> RolloutResult:
 
 def run_shadow_loop(config: RolloutConfig) -> RolloutResult:
     """Run a shadow rollout using live body observations without executing."""
+    if config.execute or config.mode != RolloutMode.SHADOW:
+        return _failed_result(
+            config.mode, RolloutStopReason.RUNTIME_FAILURE, "Shadow mode requires a non-executing rollout"
+        )
+    try:
+        body = _selected_body(config)
+        names = resolve_body_action_space(body).joint_names
+    except (RuntimeError, ValueError, OSError) as exc:
+        return _failed_result(config.mode, RolloutStopReason.INCOMPATIBLE_MAPPING, str(exc))
+    # Keep one resolution across source acquisition and policy mapping. A workspace
+    # switch in between must not change the body bound to these observations.
+    config = replace(config, body_override=body)
     source: ObservationSource = BodyObservationSource(
+        body_joint_names=names,
         robot_id=config.robot_id,
         collector=config.collector,
         scenario=config.scenario,
@@ -134,6 +147,17 @@ def _failed_result(mode: RolloutMode, reason: RolloutStopReason, message: str) -
         stop_reason=reason,
         errors=[message],
     )
+
+
+def _selected_body(config: RolloutConfig) -> Any:
+    if config.body_override is None:
+        return _load_body(config.body_id)
+    if config.body_id not in (None, "current") and (
+        str(getattr(config.body_override, "body_instance_id", "")).lower()
+        != str(config.body_id).strip().lower()
+    ):
+        raise ValueError("Selected body conflicts with the supplied instance")
+    return config.body_override
 
 
 def _run_loop(config: RolloutConfig, source: ObservationSource) -> RolloutResult:
@@ -156,7 +180,7 @@ def _run_loop(config: RolloutConfig, source: ObservationSource) -> RolloutResult
     mapping = None
     mapping_report: dict[str, Any] = {"blocked": False, "block_reasons": []}
     if config.mode == RolloutMode.SHADOW:
-        body = config.body_override if config.body_override is not None else _load_body(config.body_id)
+        body = _selected_body(config)
         body_space = resolve_body_action_space(body)
 
     contract = _resolve_contract(config.observation_contract)
@@ -357,14 +381,29 @@ def _run_step(
     contract: ObservationContract | None,
     policy_metadata: dict[str, Any],
     mapping: Any,
-    body_space: BodyActionSpace,
+    body_space: BodyActionSpace | None,
     recorder: RolloutRecorder,
     metrics: RolloutMetrics,
     session_id: str,
     step_index: int,
     parent_event_id: str | None,
 ) -> dict[str, Any] | None:
-    raw_observation = source.get_observation(step_index)
+    try:
+        raw_observation = source.get_observation(step_index)
+    except ValueError as exc:
+        metrics.observation_validation_failures += 1
+        message = str(exc)
+        recorder.record_observation_failed(
+            {"session_id": session_id, "features": {}},
+            {"status": "blocked", "errors": [{"message": message}]},
+            parent_event_id=parent_event_id,
+            frame_id=str(step_index),
+        )
+        return {
+            "stop": True,
+            "reason": RolloutStopReason.OBSERVATION_REQUIRED_MISSING,
+            "errors": [message],
+        }
     if raw_observation is None:
         return None
 
@@ -483,6 +522,12 @@ def _run_step(
 
     sandbox: dict[str, Any] = {}
     if config.run_sandbox_preflight and mapping is not None and mapped is not None:
+        if body_space is None:
+            return {
+                "stop": True,
+                "reason": RolloutStopReason.INCOMPATIBLE_MAPPING,
+                "errors": ["Mapped action has no body action space"],
+            }
         with StepTimer() as sandbox_timer:
             sandbox = run_sandbox_preflight(
                 mapped,
@@ -538,11 +583,6 @@ def _run_step(
         "sandbox": sandbox,
         "step_event_id": step_event_id,
     }
-
-
-def _load_body(body_id: str | None) -> Any:
-    resolver = BodyResolver()
-    return resolver.get_effective_body()
 
 
 def _resolve_contract(contract: ObservationContract | dict[str, Any] | None) -> ObservationContract | None:

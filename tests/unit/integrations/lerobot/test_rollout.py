@@ -52,7 +52,7 @@ def mock_body() -> Any:
     )()
 
 
-def _make_runtime_manager_mock() -> MagicMock:
+def _make_runtime_manager_mock(names: list[str] | None = None) -> MagicMock:
     runtime = MagicMock()
     runtime.start.return_value = type("State", (), {"state": "ready", "error": None})()
 
@@ -64,7 +64,7 @@ def _make_runtime_manager_mock() -> MagicMock:
                     "output_features": {
                         "action": {
                             "shape": [3],
-                            "names": ["j1", "j2", "j3"],
+                            "names": names or ["j1", "j2", "j3"],
                             "unit": "rad",
                             "representation": "joint_position",
                         }
@@ -474,3 +474,31 @@ def test_temporal_run_step_rejects_then_recovers(
     # Recovery must not mutate or relabel the earlier failure evidence.
     assert failed_report["status"] == "blocked"
     assert failed_snapshot["captured_at_monotonic_ns"] == invalid_capture
+
+
+@pytest.mark.parametrize("joint_name", ["left_knee", "absent_joint"])
+def test_shadow_uses_selected_joint_order_and_never_infers_missing_input(tmp_path, mock_body, joint_name):
+    from rosclaw.integrations.lerobot.rollout.loop import run_shadow_loop
+
+    mock_body.joints = dict(zip(
+        [joint_name, "left_ankle", "left_hip_pitch"], mock_body.joints.values(), strict=True
+    ))
+    config = RolloutConfig(
+        mode=RolloutMode.SHADOW, policy_path="mock/policy",
+        body_id="mock_body", body_override=mock_body, collector="mock",
+        steps=1, control_hz=0.0, run_sandbox_preflight=False,
+        trace_path=tmp_path / "shadow.jsonl",
+    )
+    runtime = _make_runtime_manager_mock(list(mock_body.joints))
+    with patch(
+        "rosclaw.integrations.lerobot.rollout.loop.PersistentRuntimeManager", return_value=runtime
+    ):
+        result = run_shadow_loop(config)
+    calls = [c.args[1] for c in runtime.call.call_args_list if c.args[0] == "INFER"]
+    if joint_name == "absent_joint":
+        assert result.stop_reason == RolloutStopReason.OBSERVATION_REQUIRED_MISSING, result.errors
+        assert not calls
+        assert result.metrics["observation_validation_failures"] == 1
+    else:
+        assert len(calls) == 1, result.errors
+        assert calls[0]["observation"]["observation.state"] == [0.5, -0.2, 0.1]
