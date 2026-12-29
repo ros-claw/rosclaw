@@ -17,6 +17,7 @@ construction: one call = one step = one command.
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from rosclaw.integrations.lerobot.execution.permit import PermitError, PermitMan
 from rosclaw.integrations.lerobot.execution.schema import (
     ActionExecutionRequest,
     ActionExecutionResult,
+    ExecutionPermit,
 )
 from rosclaw.integrations.lerobot.execution.state import ExecutionState
 from rosclaw.integrations.lerobot.execution.watchdog import (
@@ -95,8 +97,47 @@ class SingleStepExecutor:
         force_limit_g: float,
         observation_timestamp_ns: int,
         settle_ms: float = 0.0,
+        body_id: str | None = None,
     ) -> ActionExecutionResult:
         """Execute one mapped candidate.  Never sends more than one command."""
+        if not self.arming.step_slot.acquire(blocking=False):
+            return self._result(
+                status="blocked", error_code="step_busy", message="Previous step still in progress"
+            )
+        try:
+            return self._run_step(
+                permit_id=permit_id,
+                proposal_id=proposal_id,
+                names=names,
+                values=values,
+                representation=representation,
+                units=units,
+                hashes=hashes,
+                speed=speed,
+                force_limit_g=force_limit_g,
+                observation_timestamp_ns=observation_timestamp_ns,
+                settle_ms=settle_ms,
+                body_id=body_id,
+            )
+        finally:
+            self.arming.step_slot.release()
+
+    def _run_step(
+        self,
+        *,
+        permit_id: str,
+        proposal_id: str,
+        names: list[str],
+        values: list[float],
+        representation: str,
+        units: str,
+        hashes: dict[str, str],
+        speed: int,
+        force_limit_g: float,
+        observation_timestamp_ns: int,
+        settle_ms: float = 0.0,
+        body_id: str | None = None,
+    ) -> ActionExecutionResult:
         transport = getattr(self.executor, "transport", None)
         transport_mode = str(getattr(transport, "execution_mode", "UNKNOWN")).upper()
         # Mode must match the transport exactly: FIXTURE drives only synthetic
@@ -124,6 +165,34 @@ class SingleStepExecutor:
                 message=f"state {self.arming.machine.state.value} cannot execute",
             )
 
+        if not permit_id or permit_id != self.arming.armed_permit_id:
+            return self._result(
+                status="blocked", error_code="permit_not_armed", message="Permit is not armed"
+            )
+        if names != self.profile.action_order or len(set(names)) != len(names):
+            return self._result(
+                status="blocked",
+                error_code="actuator_order_mismatch",
+                message="Names must match the exact actuator order",
+            )
+
+        low, high = self.profile.position_range
+        if (
+            not isinstance(values, list)
+            or len(values) != self.profile.actuator_count
+            or any(type(v) not in (int, float) or not low <= v <= high for v in values)
+            or type(speed) is not int
+            or speed < 0
+            or type(force_limit_g) not in (int, float)
+            or not 0 <= force_limit_g < math.inf
+            or type(settle_ms) not in (int, float)
+            or not 0 <= settle_ms <= self.verifier.position_timeout_ms
+            or not isinstance(hashes, dict)
+        ):
+            return self._result(
+                status="blocked", error_code="invalid_step", message="Invalid step arguments"
+            )
+
         # 2. Watchdog: transport + abort before doing anything.
         try:
             self.watchdog.check_abort()
@@ -132,19 +201,26 @@ class SingleStepExecutor:
             return self._fault_result(trip, proposal_id)
 
         # 3. Permit validation (hashes, representation, unit, expiry).
-        try:
-            permit = self.permit_manager.validate(
+        bound_body = self.arming_permit_body(hashes) if body_id is None else body_id
+
+        def validated_permit() -> ExecutionPermit:
+            if self.arming.armed_permit_id != permit_id:
+                raise PermitError("permit_not_armed: authority changed during the step")
+            return self.permit_manager.validate(
                 permit_id,
-                body_id=self.arming_permit_body(hashes),
-                policy_contract_hash=hashes["policy_contract_hash"],
-                body_hash=hashes["body_hash"],
-                calibration_hash=hashes["calibration_hash"],
-                mapping_hash=hashes["mapping_hash"],
-                transport_profile_hash=hashes["transport_profile_hash"],
+                body_id=bound_body,
+                policy_contract_hash=hashes.get("policy_contract_hash", ""),
+                body_hash=hashes.get("body_hash", ""),
+                calibration_hash=hashes.get("calibration_hash", ""),
+                mapping_hash=hashes.get("mapping_hash", ""),
+                transport_profile_hash=hashes.get("transport_profile_hash", ""),
                 representation=representation,
                 units=units,
                 execution_mode=self.execution_mode.value,
             )
+
+        try:
+            permit = validated_permit()
         except PermitError as exc:
             self._emit("execution.step.blocked", {"reason": str(exc), "proposal_id": proposal_id})
             return self._result(
@@ -154,8 +230,21 @@ class SingleStepExecutor:
             )
 
         # 4. Freshness: observation → command must fit the age budget.
-        age_ms = (time.monotonic_ns() - observation_timestamp_ns) / 1e6
-        if age_ms > self.max_action_age_ms:
+        now = time.monotonic_ns()
+        if (
+            type(observation_timestamp_ns) is not int
+            or not 0 < observation_timestamp_ns <= now
+            or not math.isfinite(self.max_action_age_ms)
+            or self.max_action_age_ms <= 0
+        ):
+            return self._result(
+                status="blocked",
+                error_code="invalid_observation_time",
+                message="Expected a local nonfuture monotonic capture time and a positive age budget",
+            )
+        deadline = observation_timestamp_ns + int(self.max_action_age_ms * 1e6)
+        age_ms = (now - observation_timestamp_ns) / 1e6
+        if now >= deadline:
             self._emit(
                 "execution.step.blocked",
                 {"reason": "stale_action", "age_ms": age_ms, "proposal_id": proposal_id},
@@ -178,7 +267,7 @@ class SingleStepExecutor:
             values=[float(v) for v in values],
             speed=min(int(speed), permit.max_speed),
             force_limit_g=min(float(force_limit_g), permit.max_force_g),
-            valid_until_monotonic_ns=time.monotonic_ns() + int(self.max_action_age_ms * 1e6),
+            valid_until_monotonic_ns=min(deadline, permit.expires_at_monotonic_ns),
         )
         self._emit(
             "execution.command.requested",
@@ -198,17 +287,42 @@ class SingleStepExecutor:
         calibration = getattr(self.verifier, "calibration", None)
         if calibration is not None:
             hold_tolerance = [5.0] * len(self.profile.action_order)
-        self.arming.machine.transition(ExecutionState.EXECUTING_STEP, proposal_id)
+
+        def check_authority() -> None:
+            self.watchdog.check_abort()
+            if validated_permit() is not permit:
+                raise PermitError("permit_not_armed: permit replaced during the step")
+
         try:
+            check_authority()
+            with self.arming.state_lock:
+                if self.arming.armed_permit_id != permit_id:
+                    raise PermitError("permit_not_armed: step interrupted")
+                self.arming.machine.transition(ExecutionState.EXECUTING_STEP, proposal_id)
             acknowledged, feedback = self.executor.execute_step(
                 request,
                 settle_ms=settle_ms,
                 max_step_delta_raw=permit.max_step_delta_raw,
                 hold_tolerance_raw=hold_tolerance,
+                check_authority=check_authority,
+            )
+        except WatchdogTrip as trip:
+            return self._fault_result(trip, proposal_id)
+        except PermitError as exc:
+            with self.arming.state_lock:
+                if self.arming.machine.state is ExecutionState.EXECUTING_STEP:
+                    self.arming.fault(ExecutionState.FAULT, str(exc))
+            self._emit("execution.step.blocked", {"reason": str(exc), "proposal_id": proposal_id})
+            return self._result(
+                status="blocked", error_code=str(exc).split(":", 1)[0], message=str(exc)
             )
         except ExecutorSafetyError as exc:
-            self.arming.machine.transition(ExecutionState.VERIFYING_FEEDBACK, "safety refusal")
-            self.arming.machine.transition(ExecutionState.ARMED, "resume armed")
+            with self.arming.state_lock:
+                if self.arming.armed_permit_id == permit_id:
+                    self.arming.machine.transition(
+                        ExecutionState.VERIFYING_FEEDBACK, "safety refusal"
+                    )
+                    self.arming.machine.transition(ExecutionState.ARMED, "resume armed")
             self._emit("execution.step.blocked", {"reason": str(exc), "proposal_id": proposal_id})
             return self._result(
                 status="blocked",
@@ -216,7 +330,7 @@ class SingleStepExecutor:
                 message=str(exc),
             )
         except ExecutorCommunicationError as exc:
-            return self._communication_lost(exc, proposal_id)
+            return self._communication_lost(exc, proposal_id, permit_id)
 
         self.commands_executed += 1
         if self.execution_mode is ExecutionMode.FIXTURE:
@@ -241,7 +355,9 @@ class SingleStepExecutor:
 
         # 7. Verify transport feedback. In the currently allowed path this is
         # synthetic fixture feedback, as recorded on the result envelope.
-        self.arming.machine.transition(ExecutionState.VERIFYING_FEEDBACK, "feedback")
+        with self.arming.state_lock:
+            if self.arming.machine.state is ExecutionState.EXECUTING_STEP:
+                self.arming.machine.transition(ExecutionState.VERIFYING_FEEDBACK, "feedback")
         verification = self.verifier.verify(
             target=request.values,
             feedback=feedback,
@@ -269,12 +385,38 @@ class SingleStepExecutor:
             for i in range(len(request.values))
         ]
         delivery_supported = acknowledged or delivery == "DELIVERY_INFERRED"
-        ok = self.verifier.is_step_ok(verification) and delivery_supported
+        # An interrupt after a write cannot erase the dispatch. Preserve its
+        # ACK and observations, but do not re-arm or certify a revoked step.
+        interrupted = None
+        try:
+            check_authority()
+        except (WatchdogTrip, PermitError) as exc:
+            interrupted = str(exc).split(":", 1)[0]
+            verification.details.append(str(exc))
+        verified = self.verifier.is_step_ok(verification) and delivery_supported
+        with self.arming.state_lock:
+            if (
+                self.arming.armed_permit_id != permit_id
+                or self.permit_manager.get(permit_id) is not permit
+            ):
+                interrupted = interrupted or "permit_not_armed"
+            ok = not interrupted and verified
+            if ok:
+                self.arming.machine.transition(ExecutionState.HOLD, "step ok")
+                self.arming.machine.transition(ExecutionState.ARMED, "resume armed")
+            elif self.arming.armed_permit_id == permit_id:
+                self.arming.fault(
+                    ExecutionState.OPERATOR_ABORT
+                    if interrupted == "operator_abort"
+                    else ExecutionState.FAULT,
+                    f"feedback verification failed: {verification.details}",
+                )
         result = self._result(
             status="completed" if ok else "fault",
             command_sent=True,
             command_acknowledged=acknowledged,
             command_delivery=delivery,
+            error_code=interrupted,
             target=list(request.values),
             actual=[float(p) for p in feedback.position],
             position_error=position_error,
@@ -286,18 +428,13 @@ class SingleStepExecutor:
             message="; ".join(verification.details),
         )
         if ok:
-            self.arming.machine.transition(ExecutionState.HOLD, "step ok")
-            self.arming.machine.transition(ExecutionState.ARMED, "resume armed")
             self._emit(
                 "execution.step.completed",
                 {"proposal_id": proposal_id, "result": result.to_dict()},
             )
         else:
-            self.arming.fault(
-                ExecutionState.FAULT,
-                f"feedback verification failed: {verification.details}",
-            )
-            self.permit_manager.revoke(permit_id, "feedback_verification_failed")
+            if not self.permit_manager.is_revoked(permit_id):
+                self.permit_manager.revoke(permit_id, interrupted or "feedback_verification_failed")
             self._emit(
                 "execution.step.blocked",
                 {"proposal_id": proposal_id, "verification": verification.to_dict()},
@@ -351,18 +488,20 @@ class SingleStepExecutor:
         )
 
     def _communication_lost(
-        self, exc: ExecutorCommunicationError, proposal_id: str
+        self, exc: ExecutorCommunicationError, proposal_id: str, permit_id: str
     ) -> ActionExecutionResult:
-        permit_id = self.arming.armed_permit_id
-        self.arming.fault(ExecutionState.COMMUNICATION_LOST, str(exc))
-        if permit_id:
+        with self.arming.state_lock:
+            stopping = self.arming.armed_permit_id != permit_id
+            if not stopping:
+                self.arming.fault(ExecutionState.COMMUNICATION_LOST, str(exc))
+        if not self.permit_manager.is_revoked(permit_id):
             self.permit_manager.revoke(permit_id, "communication_lost")
         self._emit(
             "execution.communication_lost",
             {"proposal_id": proposal_id, "reason": str(exc)},
         )
-        # Best-effort emergency stop.
-        self.executor.emergency_stop()
+        if not stopping:
+            self.executor.emergency_stop()
         # A fault after dispatch is not "never sent": carry the driver's
         # dispatch/acknowledge state into the result so the receipt and the
         # trace can distinguish command-sent-observation-lost (TRACE-03).
@@ -378,12 +517,24 @@ class SingleStepExecutor:
             error_code="communication_lost",
             message=str(exc),
             command_sent=command_sent,
-            command_acknowledged=getattr(exc, "driver_acknowledged", False),
+            command_acknowledged=exc.driver_acknowledged,
+            command_delivery=(
+                self._command_delivery(exc.driver_acknowledged)
+                if command_sent
+                else "NOT_DISPATCHED"
+            ),
         )
 
     def emergency_stop(self) -> bool:
-        acknowledged = self.executor.emergency_stop()
-        self.arming.fault(ExecutionState.ESTOP, "software emergency stop")
+        # Fence an in-flight worker before waiting for a slow port or audit.
+        with self.arming.state_lock:
+            permit_id = self.arming.armed_permit_id
+            self.arming.fault(ExecutionState.ESTOP, "software emergency stop")
+        try:
+            acknowledged = self.executor.emergency_stop()
+        finally:
+            if permit_id:
+                self.permit_manager.revoke(permit_id, "emergency_stop")
         self._emit(
             "execution.estop",
             {

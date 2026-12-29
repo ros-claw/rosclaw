@@ -11,7 +11,7 @@ Implements the P5 feedback doctrine (plan §8.5):
 from __future__ import annotations
 
 from rosclaw.body.rh56.calibration import RH56Calibration
-from rosclaw.body.rh56.transport import RH56Feedback
+from rosclaw.body.rh56.transport import RH56Feedback, TransportIOError, validate_feedback
 from rosclaw.body.rh56.transport_profile import TransportProfile
 from rosclaw.integrations.lerobot.execution.schema import FeedbackVerification
 
@@ -58,6 +58,16 @@ class FeedbackVerifier:
     ) -> FeedbackVerification:
         details: list[str] = []
         names = list(self.profile.action_order)
+        try:
+            validate_feedback(feedback, len(names))
+        except TransportIOError as exc:
+            return FeedbackVerification(
+                position_reached=False,
+                force_safe=False,
+                temperature_safe=False,
+                fault_free=False,
+                details=[str(exc)],
+            )
 
         # Position reached within per-actuator calibrated tolerance.
         position_reached = True

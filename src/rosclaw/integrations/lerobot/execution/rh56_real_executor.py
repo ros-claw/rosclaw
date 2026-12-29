@@ -44,6 +44,7 @@ from rosclaw.kernel.contracts import (
     ActionExecutionResult,
     ActionState,
     EvidenceLevel,
+    ExecutionMode,
 )
 
 CAPABILITY_ID = "rh56.single_step"
@@ -68,6 +69,15 @@ class RH56RealStepExecutor:
         self._step = step_executor
 
     def __call__(self, action: ActionEnvelope) -> ActionExecutionResult:
+        if (
+            action.execution_mode is not ExecutionMode.REAL
+            or self._step.execution_mode is not ExecutionMode.REAL
+        ):
+            return ActionExecutionResult(
+                final_state=ActionState.BLOCKED,
+                evidence_level=EvidenceLevel.REQUESTED,
+                errors=[{"code": "EXECUTION_MODE_MISMATCH", "message": "REAL executor required"}],
+            )
         args = dict(action.arguments)
         missing = [k for k in _REQUIRED_ARGUMENTS if k not in args]
         if missing:
@@ -83,17 +93,18 @@ class RH56RealStepExecutor:
             )
 
         result = self._step.execute_candidate(
-            permit_id=str(args["permit_id"]),
+            permit_id=args["permit_id"],
             proposal_id=str(args.get("proposal_id") or action.action_id),
-            names=[str(n) for n in args["names"]],
-            values=[float(v) for v in args["values"]],
+            names=args["names"],
+            values=args["values"],
             representation=str(args["representation"]),
             units=str(args["units"]),
-            hashes={str(k): str(v) for k, v in dict(args["hashes"]).items()},
-            speed=int(args["speed"]),
-            force_limit_g=float(args["force_limit_g"]),
-            observation_timestamp_ns=int(args["observation_timestamp_ns"]),
-            settle_ms=float(args.get("settle_ms", 0.0)),
+            hashes=args["hashes"],
+            speed=args["speed"],
+            force_limit_g=args["force_limit_g"],
+            observation_timestamp_ns=args["observation_timestamp_ns"],
+            body_id=action.body_id,
+            settle_ms=args.get("settle_ms", 0.0),
         )
         return self._to_kernel_result(result)
 
@@ -103,7 +114,7 @@ class RH56RealStepExecutor:
     def _to_kernel_result(result: StepResult) -> ActionExecutionResult:
         verification = result.verification.to_dict()
         observations: list[dict[str, Any]] = []
-        if result.command_sent:
+        if result.command_sent and result.actual:
             observations.append(
                 {
                     "position": list(result.actual),
@@ -151,7 +162,7 @@ class RH56RealStepExecutor:
             evidence_level=(
                 EvidenceLevel.DISPATCH_CONFIRMED if result.command_sent else EvidenceLevel.REQUESTED
             ),
-            dispatch_result={"accepted": bool(result.command_sent)},
+            dispatch_result={"accepted": result.command_sent, "command_sent": result.command_sent},
             driver_ack=(RH56RealStepExecutor._driver_ack(result) if result.command_sent else None),
             observations=observations,
             verification_result=verification if result.command_sent else None,

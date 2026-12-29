@@ -204,8 +204,10 @@ def test_lost_protocol_ack_can_complete_only_as_delivery_inferred() -> None:
     _, transport, _, permit, _, executor, events = _stack()
     original_write = transport.write_position
 
-    def _lose_ack(positions, *, speed, force_limit):
-        assert original_write(positions, speed=speed, force_limit=force_limit)
+    def _lose_ack(positions, *, speed, force_limit, before_write):
+        assert original_write(
+            positions, speed=speed, force_limit=force_limit, before_write=before_write
+        )
         transport.last_command_delivery = CommandDelivery.DELIVERY_INFERRED
         return False
 

@@ -13,9 +13,14 @@ conditions raises :class:`WatchdogTrip` and must drive the executor into
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, NoReturn
 
-from rosclaw.body.rh56.transport import RH56Transport, TransportIOError
+from rosclaw.body.rh56.transport import (
+    RH56Feedback,
+    RH56Transport,
+    TransportIOError,
+    validate_feedback,
+)
 
 
 class WatchdogTrip(RuntimeError):  # noqa: N818 - public protocol term
@@ -59,18 +64,19 @@ class ExecutionWatchdog:
         if not transport.is_connected():
             self._trip("serial_disconnect", "transport reports disconnected")
 
-    def read_feedback(self, transport: RH56Transport):
-        """Read transport feedback, converting I/O errors into WatchdogTrip."""
+    def read_feedback(self, transport: RH56Transport) -> RH56Feedback:
+        """Read one complete, contemporaneous transport sample."""
         try:
+            started = time.monotonic_ns()
             feedback = transport.read_state()
+            validate_feedback(feedback, 6, since_ns=started, max_age_ms=self.max_observation_age_ms)
         except TransportIOError as exc:
-            self._trip("serial_io_error", str(exc))
-        age_ms = max(0, (time.monotonic_ns() - feedback.timestamp_monotonic_ns) / 1e6)
-        if age_ms > self.max_observation_age_ms:
-            self._trip(
-                "stale_observation",
-                f"feedback age {age_ms:.1f} ms > {self.max_observation_age_ms} ms",
+            code = (
+                "stale_observation"
+                if str(exc).startswith("stale_observation:")
+                else "serial_io_error"
             )
+            self._trip(code, str(exc))
         return feedback
 
     # ------------------------------------------------------------------
@@ -84,7 +90,7 @@ class ExecutionWatchdog:
 
     # ------------------------------------------------------------------
 
-    def _trip(self, code: str, message: str) -> None:
+    def _trip(self, code: str, message: str) -> NoReturn:
         self.trips.append(code)
         raise WatchdogTrip(code, message)
 

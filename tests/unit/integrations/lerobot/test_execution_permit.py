@@ -154,3 +154,57 @@ def test_valid_permit_roundtrip() -> None:
     validated = _validate(pm, permit.permit_id)
     assert validated.permit_id == permit.permit_id
     assert validated.max_step_delta_raw == 30.0
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("max_step_delta_raw", float("nan")),
+        ("max_step_delta_raw", float("inf")),
+        ("max_speed", -10),
+        ("max_speed", True),
+        ("max_force_g", -1),
+        ("max_force_g", float("nan")),
+        ("operator_armed", "false"),
+        ("physical_estop_confirmed", "false"),
+        ("expires_in_sec", -1),
+        ("expires_in_sec", float("nan")),
+    ],
+)
+def test_permit_invalid_input_is_not_coerced(field, value):
+    with pytest.raises(PermitError):
+        _issue(PermitManager(), **{field: value})
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("expires_at", "invalid"),
+        ("expires_at", "2099-01-01T00:00:00"),
+        ("expires_at_monotonic_ns", float("nan")),
+        ("max_step_delta_raw", float("nan")),
+        ("operator_armed", False),
+        ("physical_estop_confirmed", "true"),
+    ],
+)
+def test_malformed_persisted_permit_cannot_authorize(tmp_path, field, value):
+    pm = PermitManager()
+    permit = _issue(pm)
+    setattr(permit, field, value)
+    with pytest.raises(PermitError):
+        _validate(pm, permit.permit_id)
+
+
+def test_saved_permit_cannot_be_loaded_as_a_different_permit(tmp_path):
+    from rosclaw.integrations.lerobot.execution.permit import load_permit_into_manager
+
+    pm = PermitManager()
+    first = _issue(pm)
+    second = _issue(pm)
+    path = save_permit(first, tmp_path)
+    other = save_permit(second, tmp_path)
+    path.write_bytes(other.read_bytes())
+    restored = PermitManager()
+    with pytest.raises(PermitError):
+        load_permit_into_manager(first.permit_id, tmp_path, restored)
+    assert restored.get(first.permit_id) is restored.get(second.permit_id) is None

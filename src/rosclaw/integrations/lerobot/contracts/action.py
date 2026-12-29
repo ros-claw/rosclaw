@@ -246,7 +246,7 @@ def _source_priority(source: SemanticSource) -> int:
 
 
 def _merge_sources(*sources: SemanticSource) -> SemanticSource:
-    best = "unknown"
+    best: SemanticSource = "unknown"
     for source in sources:
         if _source_priority(source) > _source_priority(best):
             best = source

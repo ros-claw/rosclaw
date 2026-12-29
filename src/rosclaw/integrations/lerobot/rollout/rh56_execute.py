@@ -205,7 +205,6 @@ def run_rh56_execute(
         loop_start = time.monotonic()
 
         for step_index in range(steps):
-            obs_ns = time.monotonic_ns()
             try:
                 raw_observation = source.get_observation(step_index)
             except TransportIOError as exc:
@@ -296,7 +295,7 @@ def run_rh56_execute(
                 hashes=hashes,
                 speed=speed,
                 force_limit_g=force_limit_g,
-                observation_timestamp_ns=obs_ns,
+                observation_timestamp_ns=raw_observation["captured_at_monotonic_ns"],
                 settle_ms=settle_ms,
             )
             report.record_result(exec_result)

@@ -16,6 +16,8 @@ from __future__ import annotations
 import struct
 import time
 
+import pytest
+
 from rosclaw.body.execution.rh56_executor import RH56Executor
 from rosclaw.body.rh56 import modbus
 from rosclaw.body.rh56.transport import MockModbusTransport, SerialModbusTransport
@@ -460,3 +462,448 @@ def test_setpoint_hysteresis_does_not_apply_beyond_tolerance() -> None:
     )
     assert result.status == "completed", result.message
     assert device.registers[modbus.Register.ANGLE_SET][5] == 940
+
+
+def _gateway_receipt(step, permit, **updates):
+    gateway = ActionGateway()
+    gateway.register_executor(CAPABILITY_ID, ExecutionMode.REAL, RH56RealStepExecutor(step))
+    return gateway.submit(_envelope(permit.permit_id, [990.0] * 6, **updates))
+
+
+@pytest.mark.parametrize("stage", ["initial", "feedback", "speed", "force", "flush", "unchanged"])
+def test_observation_deadline_precedes_each_serial_write(monkeypatch, stage):
+    step, permit, transport = _armed_stack()
+    device = transport._ser._device
+    captured = time.monotonic_ns()
+    now = captured + 285_000_000
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+    writes = []
+    original = device.handle
+    reset = transport._ser.reset_input_buffer
+
+    def expire():
+        nonlocal now
+        now = captured + 301_000_000
+
+    def handle(request):
+        address = int.from_bytes(request[2:4], "big")
+        if request[1] == 0x10:
+            writes.append(address)
+        result = original(request)
+        if address == {
+            "feedback": modbus.Register.TEMP,
+            "speed": modbus.Register.SPEED_SET,
+            "force": modbus.Register.FORCE_SET,
+        }.get(stage):
+            expire()
+        return result
+
+    def flush():
+        if stage == "flush" and len(writes) == 2:
+            expire()
+        reset()
+
+    monkeypatch.setattr(device, "handle", handle)
+    monkeypatch.setattr(transport._ser, "reset_input_buffer", flush)
+    if stage == "initial":
+        expire()
+    receipt = _gateway_receipt(step, permit, arguments={"observation_timestamp_ns": captured})
+    ordered = [modbus.Register.SPEED_SET, modbus.Register.FORCE_SET, modbus.Register.ANGLE_SET]
+    count = {"initial": 0, "feedback": 0, "speed": 1, "force": 2, "flush": 2, "unchanged": 3}[stage]
+    assert writes == ordered[:count]
+    if stage == "unchanged":
+        assert receipt.final_state is ActionState.COMPLETED
+        assert step.commands_executed == 1
+    else:
+        assert receipt.final_state is ActionState.BLOCKED
+        assert receipt.errors[0]["code"] == "stale_action"
+        assert step.commands_executed == 0
+
+
+@pytest.mark.parametrize(
+    "update", ["future", "text", "body", "order", "duplicate", "permit", "fixture"]
+)
+def test_rh56_gateway_refuses_unbound_step(update):
+    if update == "fixture":
+        mock = MockModbusTransport(_profile())
+        mock.connect()
+        step, permit, _ = _armed_stack(mode=ExecutionMode.FIXTURE, transport=mock)
+    else:
+        step, permit, _ = _armed_stack()
+    args = {}
+    if update == "future":
+        args["observation_timestamp_ns"] = time.monotonic_ns() + 5_000_000_000
+    elif update == "text":
+        args["observation_timestamp_ns"] = str(time.monotonic_ns())
+    elif update in {"order", "duplicate"}:
+        names = step.profile.action_order
+        args["names"] = names[::-1] if update == "order" else [names[0]] * 6
+    elif update == "permit":
+        other = step.permit_manager.issue(
+            body_id=permit.body_id, **HASHES, operator_armed=True, physical_estop_confirmed=True
+        )
+        args["permit_id"] = other.permit_id
+    body_id = "different-body" if update == "body" else permit.body_id
+    receipt = _gateway_receipt(step, permit, body_id=body_id, arguments=args)
+    assert receipt.final_state is ActionState.BLOCKED
+    assert step.commands_executed == 0
+    assert not receipt.verified
+
+
+@pytest.mark.parametrize("change", ["revoke", "abort", "expire", "disarm"])
+def test_serial_writes_recheck_authority_after_slow_io(monkeypatch, change):
+    step, permit, transport = _armed_stack()
+    device = transport._ser._device
+    original = device.handle
+    writes = []
+
+    def handle(request):
+        address = int.from_bytes(request[2:4], "big")
+        if request[1] == 0x10:
+            writes.append(address)
+        if address == modbus.Register.SPEED_SET:
+            if change == "revoke":
+                step.permit_manager.revoke(permit.permit_id, "cancel")
+            elif change == "expire":
+                monkeypatch.setattr(
+                    time, "monotonic_ns", lambda: permit.expires_at_monotonic_ns + 1
+                )
+            elif change == "abort":
+                step.watchdog.request_abort()
+            else:
+                step.arming.disarm()
+        return original(request)
+
+    monkeypatch.setattr(device, "handle", handle)
+    receipt = _gateway_receipt(step, permit)
+    assert writes == [modbus.Register.SPEED_SET]
+    assert receipt.final_state in (ActionState.BLOCKED, ActionState.FAILED)
+    assert step.commands_executed == 0
+    assert not step.arming.machine.can_execute
+
+
+@pytest.mark.parametrize("failed", [modbus.Register.SPEED_SET, modbus.Register.FORCE_SET])
+def test_no_inferred_delivery_when_control_write_failed_before_angle(monkeypatch, failed):
+    step, permit, transport = _armed_stack()
+    device = transport._ser._device
+    original = device.handle
+    writes = []
+
+    def handle(request):
+        address = int.from_bytes(request[2:4], "big")
+        if request[1] == 0x10:
+            writes.append((address, list(struct.unpack(">6H", request[7:19]))))
+            if address == failed:
+                raise OSError("control write failed")
+        return original(request)
+
+    monkeypatch.setattr(device, "handle", handle)
+    gateway = ActionGateway()
+    gateway.register_executor(CAPABILITY_ID, ExecutionMode.REAL, RH56RealStepExecutor(step))
+    receipt = gateway.submit(_envelope(permit.permit_id, [1000.0] * 6))
+    assert receipt.final_state is ActionState.FAILED
+    assert not receipt.verified
+    assert step.commands_executed == 0
+    register = modbus.Register
+    # Communication loss requests stop independently. A zero-speed hold at
+    # the observed position must not count as delivery of the failed step.
+    attempts = [(register.SPEED_SET, [100] * 6)]
+    if failed == register.FORCE_SET:
+        attempts.append((register.FORCE_SET, [100] * 6))
+    stop = [(register.SPEED_SET, [0] * 6)]
+    if failed != register.SPEED_SET:
+        stop.append((register.ANGLE_SET, [1000] * 6))
+    assert writes == attempts + stop
+    assert not step.arming.machine.can_execute
+
+
+def test_lost_angle_ack_nearby_unchanged_position_is_not_delivery(monkeypatch):
+    step, permit, transport = _armed_stack()
+    device = transport._ser._device
+    original = device.handle
+    attempts = []
+
+    def drop_angle(request):
+        if request[1] == 0x10 and int.from_bytes(request[2:4], "big") == modbus.Register.ANGLE_SET:
+            attempts.append(request)
+            return b""
+        return original(request)
+
+    monkeypatch.setattr(device, "handle", drop_angle)
+    receipt = _gateway_receipt(step, permit)
+    assert receipt.final_state is ActionState.FAILED
+    assert not receipt.verified
+    assert receipt.driver_ack["delivery"] == "UNCERTAIN"
+    assert len(attempts) == 1
+    assert step.commands_executed == 1
+    assert step.permit_manager.is_revoked(permit.permit_id)
+
+
+@pytest.mark.parametrize("case", ["bad_count", "bad_address", "bad_quantity"])
+def test_mismatched_response_does_not_progress_to_angle(monkeypatch, case):
+    step, permit, transport = _armed_stack()
+    device = transport._ser._device
+    original = device.handle
+    writes = []
+
+    def handle(request):
+        address = int.from_bytes(request[2:4], "big")
+        if request[1] == 0x10:
+            writes.append(address)
+        if case == "bad_count" and address == modbus.Register.ANGLE_ACT:
+            frame = bytes([request[0], 3, 9]) + b"\x03\xe8" * 4 + b"\x03"
+        elif case != "bad_count" and address == modbus.Register.SPEED_SET:
+            address = address + 2 if case == "bad_address" else address
+            count = 5 if case == "bad_quantity" else 6
+            frame = struct.pack(">BBHH", request[0], request[1], address, count)
+        else:
+            return original(request)
+        return frame + struct.pack("<H", modbus.crc16_modbus(frame))
+
+    monkeypatch.setattr(device, "handle", handle)
+    receipt = _gateway_receipt(step, permit)
+    assert receipt.final_state is ActionState.FAILED
+    assert step.permit_manager.is_revoked(permit.permit_id)
+    assert modbus.Register.ANGLE_SET not in writes
+    assert step.commands_executed == 0
+
+
+def test_estop_during_io_prevents_the_original_step(monkeypatch):
+    step, permit, transport = _armed_stack()
+    device = transport._ser._device
+    original = device.handle
+    writes = []
+
+    def handle(request):
+        address = int.from_bytes(request[2:4], "big")
+        if request[1] == 0x10:
+            writes.append((address, list(struct.unpack(">6H", request[7:19]))))
+        return original(request)
+
+    def intercept(direction, frame):
+        if direction == "rx" and len(writes) == 1:
+            transport._trace_hook = None
+            assert step.emergency_stop()
+
+    monkeypatch.setattr(device, "handle", handle)
+    monkeypatch.setattr(transport, "_trace_hook", intercept)
+    receipt = _gateway_receipt(step, permit)
+    assert receipt.final_state in (ActionState.BLOCKED, ActionState.FAILED)
+    assert not receipt.verified
+    assert writes == [
+        (modbus.Register.SPEED_SET, [100] * 6),
+        (modbus.Register.SPEED_SET, [0] * 6),
+        (modbus.Register.ANGLE_SET, [1000] * 6),
+    ]
+    assert step.arming.machine.state.value == "ESTOP"
+    assert step.permit_manager.is_revoked(permit.permit_id)
+    assert step.commands_executed == 0
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "invalid",
+        "future",
+        "missing_force",
+        "missing_status",
+        "bad_temp",
+        "short",
+        "late",
+        "not_finite",
+        "old",
+    ],
+)
+def test_unusable_feedback_cannot_certify_an_rh56_step(monkeypatch, phase, fault):
+    step, permit, transport = _armed_stack()
+    original = transport.read_state
+    captured = time.monotonic_ns()
+    calls = []
+
+    def sample():
+        state = original()
+        calls.append(state)
+        if len(calls) == (1 if phase == "before" else 2):
+            if fault == "invalid":
+                state.ok = False
+            elif fault == "future":
+                state.timestamp_monotonic_ns += 2_000_000_000
+            elif fault == "missing_force":
+                state.force_g = []
+            elif fault == "missing_status":
+                state.status_bits.pop()
+            elif fault == "bad_temp":
+                state.temperature_c[-1] = float("nan")
+            elif fault == "not_finite":
+                state.position[0] = float("nan")
+            elif fault == "short":
+                state.position.pop()
+            elif fault == "late":
+                state.timestamp_monotonic_ns -= 1_000_000_000
+            elif fault == "old":
+                state.timestamp_monotonic_ns = captured
+        return state
+
+    monkeypatch.setattr(transport, "read_state", sample)
+    receipt = _gateway_receipt(step, permit)
+    assert receipt.final_state is ActionState.FAILED
+    assert not receipt.verified
+    assert step.permit_manager.is_revoked(permit.permit_id)
+    assert not step.arming.machine.can_execute
+    sent = phase == "after"
+    assert step.commands_executed == int(sent)
+    assert receipt.dispatch_result["accepted"] is sent
+    assert receipt.observations == []
+    if sent:
+        assert receipt.driver_ack["delivery"] == "PROTOCOL_ACKNOWLEDGED"
+        assert receipt.driver_ack["acknowledged"]
+        assert receipt.evidence_level is EvidenceLevel.DISPATCH_CONFIRMED
+    else:
+        assert receipt.driver_ack is None
+    assert receipt.errors[0]["code"] == "communication_lost"
+
+
+@pytest.mark.parametrize("case", ["excess_delta", "short", "out_of_range"])
+def test_invalid_hold_setpoint_is_rejected_even_when_the_post_read_is_good(monkeypatch, case):
+    step, permit, transport = _armed_stack(calibration=_calibration())
+    read = transport.read_angle_setpoints
+
+    def setpoints():
+        if case == "excess_delta":
+            # A held target cannot jump beyond the step limit.
+            return [300] * 6
+        if case == "short":
+            return [1000] * 5
+        return [1001] * 6
+
+    monkeypatch.setattr(transport, "read_angle_setpoints", setpoints)
+    gateway = ActionGateway()
+    gateway.register_executor(CAPABILITY_ID, ExecutionMode.REAL, RH56RealStepExecutor(step))
+    receipt = gateway.submit(_envelope(permit.permit_id, [1000.0] * 6))
+    assert receipt.final_state in (ActionState.FAILED, ActionState.BLOCKED)
+    assert not receipt.verified
+    assert step.commands_executed == 0
+    assert read() == [1000] * 6
+
+
+@pytest.mark.parametrize("change", ["estop", "disarm", "abort", "revoke"])
+@pytest.mark.parametrize("phase", ["after_send", "after_verify"])
+def test_late_feedback_must_preserve_dispatch_and_cannot_rearm(change, phase):
+    step, permit, _transport = _armed_stack()
+    trigger = "execution.command.sent" if phase == "after_send" else "execution.feedback.verified"
+    seen = []
+
+    def interrupt(event, payload):
+        seen.append(event)
+        if event != trigger:
+            return
+        if change == "estop":
+            step.emergency_stop()
+        elif change == "disarm":
+            step.arming.disarm()
+        elif change == "revoke":
+            step.permit_manager.revoke(permit.permit_id, "review revoked")
+        else:
+            step.watchdog.request_abort()
+
+    step._event_sink = interrupt
+    receipt = _gateway_receipt(step, permit)
+    assert trigger in seen and "execution.step.completed" not in seen
+    assert receipt.final_state is ActionState.FAILED
+    assert not receipt.verified
+    assert step.commands_executed == 1
+    assert receipt.dispatch_result["command_sent"] is True
+    assert receipt.driver_ack["acknowledged"] is True
+    assert receipt.observations[0]["position"] == [990.0] * 6
+    assert not step.arming.machine.can_execute
+    if change == "estop":
+        assert step.arming.machine.state.value == "ESTOP"
+    if change == "disarm":
+        assert step.arming.machine.state.value == "DISARMED"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("speed", True),
+        ("speed", 0.8),
+        ("speed", -5),
+        ("force_limit_g", False),
+        ("force_limit_g", "50"),
+        ("settle_ms", -0.01),
+        ("values", ["990"] * 6),
+        ("values", [1001.0] * 6),
+        ("values", [1000.0] * 5 + [True]),
+    ],
+)
+def test_malformed_step_arguments_do_not_reach_transport(field, value):
+    step, permit, _transport = _armed_stack()
+    receipt = _gateway_receipt(step, permit, arguments={field: value})
+    assert receipt.final_state is ActionState.BLOCKED
+    assert step.commands_executed == 0
+    assert receipt.errors[0]["code"] == "invalid_step"
+
+
+def test_operator_abort_is_checked_before_step_transition():
+    step, permit, transport = _armed_stack()
+
+    def interrupt(event, payload):
+        if event == "execution.command.requested":
+            step.emergency_stop()
+
+    step._event_sink = interrupt
+    receipt = _gateway_receipt(step, permit)
+    assert receipt.final_state is ActionState.BLOCKED
+    assert receipt.errors[0]["code"] == "permit_not_armed"
+    assert step.commands_executed == 0
+    assert step.arming.machine.state.value == "ESTOP"
+    assert transport.read_angle_setpoints() == [1000] * 6
+
+
+def test_stop_and_rearm_cannot_race_a_pending_serial_result(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from rosclaw.body.rh56.transport import TransportIOError
+    from rosclaw.integrations.lerobot.execution.arming import ArmingError
+
+    step, permit, transport = _armed_stack()
+    entered, release = threading.Event(), threading.Event()
+    original = transport.read_state
+    calls = []
+
+    def delayed_feedback():
+        calls.append(1)
+        if len(calls) == 2:
+            entered.set()
+            assert release.wait(5)
+            raise TransportIOError("post-command feedback unavailable")
+        return original()
+
+    monkeypatch.setattr(transport, "read_state", delayed_feedback)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(_gateway_receipt, step, permit)
+        try:
+            assert entered.wait(2)
+            assert pool.submit(step.emergency_stop).result(timeout=2)
+            assert step.permit_manager.is_revoked(permit.permit_id)
+            assert step.arming.machine.state.value == "ESTOP"
+            step.arming.disarm()
+            step.arming.begin_preflight()
+            step.arming.mark_shadow_validated(**HASHES)
+            other = step.permit_manager.issue(
+                body_id=permit.body_id, **HASHES, operator_armed=True, physical_estop_confirmed=True
+            )
+            with pytest.raises(ArmingError, match="in progress"):
+                step.arming.arm(other.permit_id)
+        finally:
+            release.set()
+        failed = future.result(timeout=2)
+    assert failed.final_state is ActionState.FAILED
+    assert failed.dispatch_result["command_sent"] is True
+    assert failed.driver_ack["acknowledged"] is True
+    assert not step.permit_manager.is_revoked(other.permit_id)
+    assert step.arming.machine.state.value == "SHADOW_VALIDATED"
+    step.arming.arm(other.permit_id)
+    assert _gateway_receipt(step, other).final_state is ActionState.COMPLETED

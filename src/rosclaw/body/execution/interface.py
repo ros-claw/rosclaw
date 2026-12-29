@@ -14,6 +14,7 @@ must:
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol
 
 from rosclaw.body.rh56.transport import RH56Feedback
@@ -61,6 +62,7 @@ class BodyExecutor(Protocol):
         settle_ms: float = 0.0,
         max_step_delta_raw: float | None = None,
         hold_tolerance_raw: list[float] | None = None,
+        check_authority: Callable[[], None] | None = None,
     ) -> tuple[bool, RH56Feedback]:
         """Send one transport step and return ``(acknowledged, feedback)``.
 
@@ -81,4 +83,7 @@ class BodyExecutor(Protocol):
 
 def request_is_stale(request: ActionExecutionRequest) -> bool:
     """True when the request's validity deadline has passed."""
-    return time.monotonic_ns() > request.valid_until_monotonic_ns
+    return (
+        type(request.valid_until_monotonic_ns) is not int
+        or time.monotonic_ns() >= request.valid_until_monotonic_ns
+    )

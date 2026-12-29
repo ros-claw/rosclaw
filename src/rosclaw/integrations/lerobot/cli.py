@@ -1960,6 +1960,7 @@ def cmd_lerobot_rollout_execute(args: argparse.Namespace) -> int:
         restore_shadow_registry,
     )
     from rosclaw.integrations.lerobot.execution.permit import (
+        PermitError,
         PermitManager,
         load_permit_into_manager,
     )
@@ -1974,7 +1975,11 @@ def cmd_lerobot_rollout_execute(args: argparse.Namespace) -> int:
 
     registry_dir = _rh56_registry_dir()
     pm = PermitManager(store_dir=registry_dir / "permits")
-    permit = load_permit_into_manager(args.permit, registry_dir / "permits", pm)
+    try:
+        permit = load_permit_into_manager(args.permit, registry_dir / "permits", pm)
+    except PermitError as exc:
+        print(f"[rosclaw-lerobot] execute refused: {exc}")
+        return 1
     if permit is None:
         print(f"[rosclaw-lerobot] execute refused: permit {args.permit} not found or revoked")
         return 1

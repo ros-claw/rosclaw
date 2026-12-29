@@ -270,6 +270,7 @@ def validate_observation_snapshot(
             else:
                 missing_optional.append(key)
             continue
+        assert captured is not None  # All invalid capture times were handled above.
         age_ms = (now_monotonic_ns - captured) / 1e6
         age_ms_by_feature[key] = age_ms
         if age_ms > expected.max_age_ms:

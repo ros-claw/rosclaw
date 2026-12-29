@@ -15,17 +15,30 @@ the following invalidates it immediately:
 
 from __future__ import annotations
 
+import math
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from rosclaw.integrations.lerobot.execution.schema import ExecutionPermit
+from rosclaw.integrations.lerobot.execution.schema import EXECUTION_PERMIT_SCHEMA, ExecutionPermit
 
 
 class PermitError(ValueError):
     """Permit issuance/validation failure; message starts with a code."""
+
+
+def _check_limits(delta: float, speed: int, force: float) -> None:
+    if (
+        type(speed) is not int
+        or speed < 0
+        or type(delta) not in (int, float)
+        or not 0 < delta < math.inf
+        or type(force) not in (int, float)
+        or not 0 <= force < math.inf
+    ):
+        raise PermitError("permit_invalid_limits: expected finite step, speed and force limits")
 
 
 class PermitManager:
@@ -61,9 +74,9 @@ class PermitManager:
         mode = str(execution_mode).upper()
         if mode not in {"FIXTURE", "REAL"}:
             raise PermitError(f"permit_invalid_mode: unsupported execution mode {mode!r}")
-        if mode == "REAL" and not operator_armed:
+        if mode == "REAL" and operator_armed is not True:
             raise PermitError("permit_not_armed: operator_armed is required")
-        if mode == "REAL" and not physical_estop_confirmed:
+        if mode == "REAL" and physical_estop_confirmed is not True:
             raise PermitError("permit_estop_unconfirmed: physical estop must be confirmed")
         if calibration_status is not None and calibration_status != "validated":
             raise PermitError(
@@ -76,18 +89,19 @@ class PermitManager:
             ("mapping_hash", mapping_hash),
             ("transport_profile_hash", transport_profile_hash),
         ):
-            if not value:
+            if not isinstance(value, str) or not value.strip():
                 raise PermitError(f"permit_missing_hash: {name} is required")
-        if max_step_delta_raw <= 0:
-            raise PermitError("permit_invalid_limits: max_step_delta_raw must be positive")
+        _check_limits(max_step_delta_raw, max_speed, max_force_g)
+        if type(expires_in_sec) not in (int, float) or not 0 < expires_in_sec < math.inf:
+            raise PermitError("permit_invalid_limits: expected a positive finite lifetime")
 
         now = time.monotonic_ns()
-        expires_mono = now + int(expires_in_sec * 1e9)
-        expires_at = (
-            (datetime.now(UTC) + timedelta(seconds=expires_in_sec))
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
+        try:
+            expires_mono = now + int(expires_in_sec * 1e9)
+            deadline = datetime.now(UTC) + timedelta(seconds=expires_in_sec)
+        except OverflowError as exc:
+            raise PermitError("permit_invalid_limits: lifetime out of range") from exc
+        expires_at = deadline.isoformat().replace("+00:00", "Z")
         permit = ExecutionPermit(
             permit_id=f"permit_{uuid.uuid4().hex[:12]}",
             body_id=body_id,
@@ -150,13 +164,28 @@ class PermitManager:
         if permit is None:
             reason = self._revoked.get(permit_id, "unknown_or_expired")
             raise PermitError(f"permit_revoked: {permit_id} ({reason})")
-        if time.monotonic_ns() > permit.expires_at_monotonic_ns:
+        if (
+            permit.permit_id != permit_id
+            or permit.execution_mode not in {"FIXTURE", "REAL"}
+            or (
+                permit.execution_mode == "REAL"
+                and (
+                    permit.operator_armed is not True or permit.physical_estop_confirmed is not True
+                )
+            )
+        ):
+            raise PermitError("permit_invalid: inconsistent permit identity or approval")
+        _check_limits(permit.max_step_delta_raw, permit.max_speed, permit.max_force_g)
+        if (
+            type(permit.expires_at_monotonic_ns) is not int
+            or time.monotonic_ns() >= permit.expires_at_monotonic_ns
+        ):
             self.revoke(permit_id, "expired")
             raise PermitError(f"permit_expired: {permit_id}")
         # Wall-clock check as well: a persisted permit's monotonic deadline is
         # meaningless after a reboot, so expiry is enforced in both domains.
         wall_expiry = _parse_iso(permit.expires_at)
-        if wall_expiry is not None and datetime.now(UTC) > wall_expiry:
+        if wall_expiry is None or wall_expiry.tzinfo is None or datetime.now(UTC) >= wall_expiry:
             self.revoke(permit_id, "expired_wall_clock")
             raise PermitError(f"permit_expired: {permit_id} (wall clock)")
         if permit.body_id != body_id:
@@ -222,11 +251,18 @@ def load_permit(permit_id: str, directory: str | Path) -> ExecutionPermit | None
     path = Path(directory).expanduser() / f"{permit_id}.json"
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
-    data.pop("schema_version", None)
-    data.pop("trust_level", None)
-    data.pop("usable_for_real_execution", None)
-    return ExecutionPermit(**data)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("permit_id") != permit_id:
+            raise ValueError("permit identity mismatch")
+        data.pop("trust_level", None)
+        data.pop("usable_for_real_execution", None)
+        permit = ExecutionPermit(**data)
+        if permit.schema_version != EXECUTION_PERMIT_SCHEMA:
+            raise ValueError("unexpected permit schema")
+        return permit
+    except (TypeError, ValueError) as exc:
+        raise PermitError("permit_invalid: malformed local permit or identity mismatch") from exc
 
 
 def load_permit_into_manager(
@@ -240,7 +276,8 @@ def load_permit_into_manager(
     exists** — revocation survives process restarts.
     """
     directory = Path(directory).expanduser()
-    if (directory / f"{permit_id}.revoked.json").exists():
+    if manager.is_revoked(permit_id) or (directory / f"{permit_id}.revoked.json").exists():
+        manager._permits.pop(permit_id, None)
         manager._revoked[permit_id] = "revoked(persisted)"
         return None
     permit = load_permit(permit_id, directory)
@@ -250,7 +287,7 @@ def load_permit_into_manager(
 
 
 def _parse_iso(value: str) -> datetime | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     try:
         return datetime.fromisoformat(value.replace("Z", "+00:00"))

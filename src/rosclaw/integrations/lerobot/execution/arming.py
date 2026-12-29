@@ -13,6 +13,7 @@ the full sequence again — there is no automatic recovery.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,10 @@ class ArmingController:
     """Drive the execution state machine through the arming sequence."""
 
     def __init__(self, permit_manager: PermitManager | None = None):
+        # Only step owners and new arming attempts contend for the step slot.
+        # Stops never acquire it. State transitions never hold the state lock over I/O.
+        self.step_slot = threading.Lock()
+        self.state_lock = threading.RLock()
         self.machine = ExecutionStateMachine()
         self.permit_manager = permit_manager or PermitManager()
         self._shadow_validated_hashes: set[tuple[str, ...]] = set()
@@ -86,39 +91,46 @@ class ArmingController:
 
     def arm(self, permit_id: str) -> ExecutionState:
         """Arm for execution with an issued permit."""
-        if self.machine.state == ExecutionState.DISARMED:
-            raise ArmingError("arming_sequence_violation: must pass preflight first")
-        permit = self.permit_manager.get(permit_id)
-        if permit is None:
-            raise ArmingError(f"arming_permit_invalid: {permit_id}")
-        if not self.shadow_validated_for(
-            policy_contract_hash=permit.policy_contract_hash,
-            body_hash=permit.body_hash,
-            calibration_hash=permit.calibration_hash,
-            mapping_hash=permit.mapping_hash,
-            transport_profile_hash=permit.transport_profile_hash,
-        ):
-            raise ArmingError("arming_shadow_not_validated: shadow gate required for this hash set")
-        if self.machine.state != ExecutionState.SHADOW_VALIDATED:
-            raise ArmingError(
-                f"arming_sequence_violation: state is {self.machine.state.value}, "
-                "expected SHADOW_VALIDATED"
-            )
-        self._armed_permit_id = permit_id
-        return self.machine.transition(ExecutionState.ARMED, f"armed with {permit_id}")
+        with self.state_lock:
+            if self.step_slot.locked():
+                raise ArmingError("arming_sequence_violation: previous step still in progress")
+            if self.machine.state == ExecutionState.DISARMED:
+                raise ArmingError("arming_sequence_violation: must pass preflight first")
+            permit = self.permit_manager.get(permit_id)
+            if permit is None:
+                raise ArmingError(f"arming_permit_invalid: {permit_id}")
+            if not self.shadow_validated_for(
+                policy_contract_hash=permit.policy_contract_hash,
+                body_hash=permit.body_hash,
+                calibration_hash=permit.calibration_hash,
+                mapping_hash=permit.mapping_hash,
+                transport_profile_hash=permit.transport_profile_hash,
+            ):
+                raise ArmingError(
+                    "arming_shadow_not_validated: shadow gate required for this hash set"
+                )
+            if self.machine.state != ExecutionState.SHADOW_VALIDATED:
+                raise ArmingError(
+                    f"arming_sequence_violation: state is {self.machine.state.value}, "
+                    "expected SHADOW_VALIDATED"
+                )
+            self._armed_permit_id = permit_id
+            return self.machine.transition(ExecutionState.ARMED, f"armed with {permit_id}")
 
     @property
     def armed_permit_id(self) -> str | None:
         return self._armed_permit_id
 
     def disarm(self, reason: str = "operator") -> ExecutionState:
-        self._armed_permit_id = None
-        return self.machine.disarm(reason)
+        with self.state_lock:
+            self._armed_permit_id = None
+            return self.machine.disarm(reason)
 
     def fault(self, state: ExecutionState, reason: str) -> ExecutionState:
         """Enter a fault state and drop the armed permit reference."""
-        self._armed_permit_id = None
-        return self.machine.fault(state, reason)
+        with self.state_lock:
+            self._armed_permit_id = None
+            return self.machine.fault(state, reason)
 
     def status(self) -> dict[str, Any]:
         return {

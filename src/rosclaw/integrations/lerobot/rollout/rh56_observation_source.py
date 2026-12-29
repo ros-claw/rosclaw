@@ -7,10 +7,9 @@ feedback channels required by the P5 shadow evidence list (plan §6.3).
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
-from rosclaw.body.rh56.transport import RH56Transport, TransportIOError
+from rosclaw.body.rh56.transport import RH56Transport, TransportIOError, validate_feedback
 from rosclaw.body.rh56.transport_profile import TransportProfile
 from rosclaw.integrations.lerobot.rollout.observation_source import ObservationSource
 
@@ -55,6 +54,7 @@ class RH56ObservationSource(ObservationSource):
     def get_observation(self, step_index: int) -> dict[str, Any] | None:
         try:
             feedback = self.transport.read_state()
+            age_ms = validate_feedback(feedback, len(self.profile.action_order))
         except TransportIOError:
             self.read_failure_count += 1
             if not self.transport.is_connected():
@@ -62,7 +62,6 @@ class RH56ObservationSource(ObservationSource):
             raise
 
         self.read_count += 1
-        age_ms = max(0, (time.monotonic_ns() - feedback.timestamp_monotonic_ns) / 1e6)
         return {
             "observation.state": [float(p) for p in feedback.position],
             "observation.force": list(feedback.force_g),

@@ -411,7 +411,7 @@ def _run_step(
     # With a contract, reject unknown/future source capture before adaptation
     # or INFER. Receipt time records arrival only; it cannot establish freshness.
     # Each step validates its own snapshot, so a later valid source can recover.
-    validation_report = {"status": "ok", "errors": []}
+    validation_report: dict[str, Any] = {"status": "ok", "errors": []}
     if contract is not None:
         validation = validate_observation_snapshot(contract, snapshot)
         validation_report = validation.to_dict()

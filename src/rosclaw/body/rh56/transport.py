@@ -25,6 +25,7 @@ import os
 import termios
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -67,6 +68,32 @@ class RH56Feedback:
         )
 
 
+def validate_feedback(
+    feedback: RH56Feedback, count: int, *, since_ns: int = 0, max_age_ms: float = 300.0
+) -> float:
+    """Require a complete sample from the requested read in the local monotonic clock."""
+    if not isinstance(feedback, RH56Feedback) or feedback.ok is not True or feedback.error:
+        raise TransportIOError("invalid_feedback: failed read")
+    stamp = feedback.timestamp_monotonic_ns
+    now = time.monotonic_ns()
+    if type(stamp) is not int or not max(since_ns, 1) <= stamp <= now:
+        raise TransportIOError("invalid_feedback_time: sample outside the read window")
+    age_ms = (now - stamp) / 1e6
+    if not math.isfinite(max_age_ms) or age_ms > max_age_ms:
+        raise TransportIOError(f"stale_observation: feedback age {age_ms:.1f} ms")
+    for name in ("position", "force_g", "current_ma", "temperature_c", "status_bits"):
+        values = getattr(feedback, name)
+        if (
+            not isinstance(values, list)
+            or len(values) != count
+            or any(type(v) not in (int, float) or not -65535 <= v <= 65535 for v in values)
+        ):
+            raise TransportIOError(f"invalid_feedback: incomplete or invalid {name}")
+    if any(type(v) is not int or v < 0 for v in feedback.status_bits):
+        raise TransportIOError("invalid_feedback: status must be unsigned integers")
+    return age_ms
+
+
 class RH56Transport(Protocol):
     """Minimal transport contract for RH56 backends."""
 
@@ -90,6 +117,7 @@ class RH56Transport(Protocol):
         *,
         speed: int,
         force_limit: int,
+        before_write: Callable[[], None] | None = None,
     ) -> bool:
         """Send one position command.  Returns True when acknowledged."""
 
@@ -246,7 +274,14 @@ class MockModbusTransport:
             timestamp_monotonic_ns=time.monotonic_ns(),
         )
 
-    def write_position(self, positions: list[int], *, speed: int, force_limit: int) -> bool:
+    def write_position(
+        self,
+        positions: list[int],
+        *,
+        speed: int,
+        force_limit: int,
+        before_write: Callable[[], None] | None = None,
+    ) -> bool:
         if not self._connected:
             raise TransportIOError("serial_timeout: transport not connected")
         if len(positions) != self._count:
@@ -256,6 +291,8 @@ class MockModbusTransport:
         if self._estopped:
             return False
         lo, hi = self.profile.position_range
+        if before_write is not None:
+            before_write()
         self._target = [float(max(lo, min(hi, int(p)))) for p in positions]
         self._speed = int(speed)
         self._force_limit = int(force_limit)
@@ -334,7 +371,7 @@ class SerialModbusTransport:
         self._ser: Any | None = existing_serial
         self._owns_serial = existing_serial is None
         self._connected = False
-        self._last_command_delivery = CommandDelivery.ACKNOWLEDGED
+        self._last_command_delivery = CommandDelivery.UNCERTAIN
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -414,11 +451,14 @@ class SerialModbusTransport:
             with contextlib.suppress(Exception):
                 self._trace_hook(direction, data)
 
-    def _write(self, data: bytes) -> None:
-        self._emit_trace("tx", data)
+    def _write(self, data: bytes, before_write: Callable[[], None] | None) -> None:
+        # Check after the port lock and input flush, immediately before serial I/O.
+        if before_write is not None:
+            before_write()
         with self._io_guard("write"):
             self._ser.write(data)
             self._ser.flush()
+        self._emit_trace("tx", data)
 
     def _read_exact(self, n: int, timeout_s: float) -> bytes:
         deadline = time.monotonic() + timeout_s
@@ -437,7 +477,14 @@ class SerialModbusTransport:
             self._emit_trace("rx", buf)
         return buf
 
-    def _transact(self, request: bytes, *, is_read: bool, timeout_s: float | None = None) -> bytes:
+    def _transact(
+        self,
+        request: bytes,
+        *,
+        is_read: bool,
+        timeout_s: float | None = None,
+        before_write: Callable[[], None] | None = None,
+    ) -> bytes:
         """One request/response cycle: flush stale bytes, write, two-stage read."""
         timeout_s = timeout_s or self._READ_TIMEOUT_S
         with self._lock:
@@ -445,7 +492,7 @@ class SerialModbusTransport:
                 raise TransportIOError("serial_timeout: transport not connected")
             with self._io_guard("flush"):
                 self._ser.reset_input_buffer()
-            self._write(request)
+            self._write(request, before_write)
             header = self._read_exact(3, timeout_s)
             if len(header) < 3:
                 raise TransportIOError(f"serial_timeout: no response within {timeout_s}s")
@@ -454,9 +501,9 @@ class SerialModbusTransport:
                 rest = self._read_exact(2, timeout_s)
                 frame = header + rest
                 self._emit_trace("rx", b"")
-                from rosclaw.body.rh56.modbus import ModbusExceptionError
-
-                raise ModbusExceptionError(header[1] & 0x7F, header[2])
+                raise TransportIOError(
+                    f"modbus_exception: function={header[1] & 0x7F}, code={header[2]}"
+                )
             byte_count = header[2] if is_read else 5
             rest_len = byte_count + 2 if is_read else 5  # payload + crc
             rest = self._read_exact(rest_len, timeout_s)
@@ -474,16 +521,35 @@ class SerialModbusTransport:
             modbus.build_read_holding_registers(self._slave_id, start_addr, quantity),
             is_read=True,
         )
-        return modbus.parse_read_response(frame, self._slave_id)
+        if frame[2] != quantity * 2:
+            raise TransportIOError("register_count_mismatch: incomplete feedback")
+        try:
+            result = modbus.parse_read_response(frame, self._slave_id)
+        except RuntimeError as exc:
+            raise TransportIOError(str(exc)) from exc
+        return result
 
-    def _write_registers(self, start_addr: int, values: list[int]) -> None:
+    def _write_registers(
+        self,
+        start_addr: int,
+        values: list[int],
+        before_write: Callable[[], None] | None = None,
+    ) -> None:
         from rosclaw.body.rh56 import modbus
 
         frame = self._transact(
             modbus.build_write_multiple_registers(self._slave_id, start_addr, values),
             is_read=False,
+            before_write=before_write,
         )
-        modbus.check_response_header(frame, self._slave_id, 0x10)
+        try:
+            modbus.check_response_header(frame, self._slave_id, 0x10)
+        except RuntimeError as exc:
+            raise TransportIOError(str(exc)) from exc
+        if int.from_bytes(frame[2:4], "big") != start_addr or int.from_bytes(
+            frame[4:6], "big"
+        ) != len(values):
+            raise TransportIOError("modbus_write_ack_mismatch: unexpected register or count")
 
     # ------------------------------------------------------------------
     # transport contract
@@ -493,6 +559,7 @@ class SerialModbusTransport:
 
         if not self.is_connected():
             raise TransportIOError("serial_timeout: transport not connected")
+        captured = time.monotonic_ns()
         positions = self._read_registers(Register.ANGLE_ACT, 6)
         forces = self._read_registers(Register.FORCE_ACT, 6)
         currents = self._read_registers(Register.CURRENT, 6)
@@ -511,7 +578,7 @@ class SerialModbusTransport:
             current_ma=[float(to_signed_16(v)) for v in currents],
             status_bits=[int(v) for v in statuses],
             temperature_c=[float(v) for v in temps],
-            timestamp_monotonic_ns=time.monotonic_ns(),
+            timestamp_monotonic_ns=captured,
         )
 
     def _read_grouped(self, start_addr: int, profile_key: str) -> list[int]:
@@ -547,6 +614,7 @@ class SerialModbusTransport:
         *,
         speed: int,
         force_limit: int,
+        before_write: Callable[[], None] | None = None,
     ) -> bool:
         """Send one position command with read-before-retry delivery semantics.
 
@@ -575,20 +643,35 @@ class SerialModbusTransport:
         speed = max(0, min(SPEED_MAX, int(speed)))
         force_limit = max(0, min(FORCE_MAX, int(force_limit)))
 
+        position_attempted = False
+        self._last_command_delivery = CommandDelivery.UNCERTAIN
+
+        def before_angle() -> None:
+            nonlocal position_attempted
+            if before_write is not None:
+                before_write()
+            position_attempted = True
+
         try:
-            self._write_registers(Register.SPEED_SET, [speed] * 6)
-            self._write_registers(Register.FORCE_SET, [force_limit] * 6)
-            self._write_registers(Register.ANGLE_SET, clamped)
-        except (TransportIOError, RuntimeError) as exc:
+            self._write_registers(Register.SPEED_SET, [speed] * 6, before_write)
+            self._write_registers(Register.FORCE_SET, [force_limit] * 6, before_write)
+            self._write_registers(Register.ANGLE_SET, clamped, before_angle)
+        except TransportIOError as exc:
             logger.warning("write_position uncertain (write path failed): %s", exc)
-            return self._classify_uncertain_write(clamped)
+            # A failure while setting speed/force says nothing about delivery
+            # of a target that never even reached the serial write boundary.
+            if position_attempted:
+                return self._classify_uncertain_write(clamped)
+            if before_write is not None:
+                raise TransportIOError("control_write_failed: position not dispatched") from exc
+            return False
 
         # Read-back verify: ACK received, confirm the setpoint actually landed.
         try:
             setpoints = self._read_registers(Register.ANGLE_SET, 6)
-        except (TransportIOError, RuntimeError) as exc:
+        except TransportIOError as exc:
             logger.warning("write_position read-back failed: %s", exc)
-            return self._classify_uncertain_write(clamped)
+            return False
         if [int(v) for v in setpoints] == clamped:
             self._last_command_delivery = CommandDelivery.ACKNOWLEDGED
             return True
@@ -603,11 +686,15 @@ class SerialModbusTransport:
     def _classify_uncertain_write(self, target: list[int]) -> bool:
         """Read-before-retry classification (never blindly re-send)."""
         try:
+            # A small commanded delta can lie entirely inside the position
+            # tolerance. Require the exact target register as well as feedback.
+            if self.read_angle_setpoints() != target:
+                return False
             state = self.read_state()
         except TransportIOError:
             self._last_command_delivery = CommandDelivery.UNCERTAIN
             return False
-        if all(
+        if state.ok and all(
             abs(actual - want) <= self._DELIVERY_TOLERANCE
             for actual, want in zip(state.position, target, strict=True)
         ):
