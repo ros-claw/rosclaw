@@ -1618,29 +1618,34 @@ class TestSandboxCheck:
 
 
 # ---------------------------------------------------------------------------
-# _generate_trajectory
+# Cartesian planning must be explicit even for a test fixture.
 # ---------------------------------------------------------------------------
 
 
 class TestGenerateTrajectory:
-    def test_generate_from_target_pose(self, fresh_runtime):
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_cartesian_target_delegates_to_planner(self, fresh_runtime, nested):
         rt = fresh_runtime
-        result = rt._generate_trajectory({"target_pose": [0.5, 0.2, 0.1]})
-        assert len(result) == 11  # steps + 1
-        assert result[0] == [0.0, 0.0, 0.0]
-        assert result[-1] == [0.5, 0.2, 0.1]
+        rt.initialize()
+        _install_explicit_safe_fixture(rt)
+        target = [0.5, 0.2, 0.1]
+        arguments = {"target_pose": target}
+        action = {"parameters": arguments} if nested else arguments
+        planned = [[0.1 * i] * 6 for i in range(11)]
+        requested = {"position_m": target}
+        rt._sandbox.plan_reach.return_value = requested, planned
+        verdict, commands, goal = rt._preview_plan({"skill_name": "reach", **action})
+        rt._sandbox.plan_reach.assert_called_once_with("target_pose", target, None, solve=True)
+        assert goal == requested and verdict["decision"] == "ALLOW"
+        assert len(commands) == 11 and commands == planned and commands is not planned
+        assert commands[0] == [0.0] * 6 and commands[-1] == [1.0] * 6
 
-    def test_generate_from_target_in_parameters(self, fresh_runtime):
+    def test_no_default_joint_path(self, fresh_runtime):
         rt = fresh_runtime
-        result = rt._generate_trajectory({"parameters": {"target_pose": [0.5, 0.2, 0.1]}})
-        assert len(result) == 11
-        assert result[-1] == [0.5, 0.2, 0.1]
-
-    def test_generate_default(self, fresh_runtime):
-        rt = fresh_runtime
-        result = rt._generate_trajectory({})
-        assert len(result) == 5
-        assert len(result[0]) == 6
+        rt.initialize()
+        _install_explicit_safe_fixture(rt)
+        verdict, commands, goal = rt._preview_plan({})
+        assert verdict["decision"] == "BLOCK" and goal is None and commands == []
 
 
 # ---------------------------------------------------------------------------
@@ -1863,10 +1868,9 @@ class TestExecute:
         mock_sandbox.has_physics = True
         mock_sandbox.validate_trajectory = MagicMock(return_value={"is_safe": True})
         mock_sandbox.simulate_step = MagicMock(
-            return_value={
-                "qpos": [0.05, 0, 0, 0, 0, 0],
-                "time": 0.01,
-            }
+            side_effect=[
+                {"qpos": [0.05, 0, 0, 0, 0, 0], "time": when} for when in (0.01, 0.02)
+            ]
         )
         mock_sandbox._world_id = "test_world"
         rt._sandbox = mock_sandbox
@@ -1924,19 +1928,19 @@ class TestExecute:
         assert result["status"] == "error"
         rt.stop()
 
-    def test_execute_generates_trajectory_when_empty(self, fresh_runtime):
+    def test_execute_requires_explicit_trajectory_even_for_a_fixture(self, fresh_runtime):
         rt = fresh_runtime
         rt.initialize()
         rt.start()
         _install_explicit_safe_fixture(rt)
-        result = rt.execute(
-            {
-                "instruction": "pick cup",
-                "skill_name": "pick",
-            }
-        )
-        assert result["status"] == "ok"
-        assert "trajectory" in result
+        request = {"instruction": "pick cup", "skill_name": "pick"}
+        failure = rt.execute(request)
+        assert failure["status"] == "blocked" and "trajectory" not in failure
+        rt._sandbox.validate_trajectory.assert_not_called()
+        commands = [[0.1 * i] * 6 for i in range(5)]
+        result = rt.execute({**request, "trajectory": commands})
+        assert result["status"] == "ok" and result["evidence_domain"] == "FIXTURE"
+        assert result["trajectory"] == commands and "final_position" not in result
         rt.stop()
 
     def test_execute_critic_reward_success(self, fresh_runtime):

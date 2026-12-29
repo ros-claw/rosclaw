@@ -76,3 +76,27 @@ rosclaw sandbox validate-evidence REQUEST.json SCENARIO.json
 作为 `world_digest`。worker 在私有命名空间中加载固定模型，执行有界 CPU rollout，
 再用新会话严格回放。结果的 `details.rollout` 包含物理步数、碰撞、跟踪状态以及回放报告，
 其中的轨迹文件散列在 worker 内核对。轨迹验证结果的适用域为 `SIMULATION`。
+
+## 用 Python 预演一条轨迹
+
+已初始化的 UR5e Runtime 可以通过可选的 MuJoCo 插件预演到达动作。
+
+```python
+result = runtime.execute({
+    "robot_id": "ur5e",
+    "execution_mode": "SIMULATION",
+    "type": "reach",
+    "parameters": {"target": [0.4, 0.0, 0.3]},
+})
+reached = (
+    result["status"] == "ok"
+    and result.get("verified_property") == "cartesian_reach"
+    and result["goal"]["reached"] is True
+)
+```
+
+- `target` 为模型世界坐标系中的 XYZ（米）。可选的 `orientation` 为 XYZW 单位四元数，默认工具朝下。也可单独传入 `target_pose`，依次给出 XYZ 和绕固定轴的滚转、俯仰、偏航角（弧度）。
+- 可以直接传入非空的顶层 `trajectory`（关节位置序列）。同时声明到达目标时，插件用该轨迹的末态做正运动学检查。UR5e 的 `attachment_site` 位置误差须在 8 mm 内，方向误差须在 0.02 rad 内。
+- 只有物体标签和关节轨迹时，`verified_property=joint_trajectory` 仅说明轨迹通过了检查。抓取物体是否成功仍需另外的观测。导航目标无法交给这个关节控制后端。
+- `validation.simulation_receipt` 记录仿真事实，`validation.replay_report` 记录回放核验。回放失败或未达到目标都会阻止成功判定。完整采样保存在回放目录的 `trajectory_states.json`，返回的 `trajectory_data` 只保留有限样本和末态。
+- 此接口不签发权限，显式 REAL 或 SHADOW 请求会被拒绝。FIXTURE 仅供测试，缺少轨迹时不会自动生成演示动作。真实动作须通过 daemon 的受控执行入口。

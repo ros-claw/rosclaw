@@ -8,7 +8,10 @@ through the Runtime's module registry.
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
+from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +42,7 @@ class SandboxRuntimeAdapter(LifecycleMixin):
         runtime: Any | None = None,
     ):
         super().__init__()
+        self._rollout_lock = threading.RLock()
         self._config = config
         self._event_bus = event_bus
         self._e_urdf_model = e_urdf_model
@@ -109,19 +113,30 @@ class SandboxRuntimeAdapter(LifecycleMixin):
 
     def _do_start(self) -> None:
         if self._sandbox_service:
-            self._sandbox_service.reset()
+            with self._rollout_lock:
+                self._sandbox_service.reset()
             logger.info("Sandbox reset")
 
     def _do_stop(self) -> None:
         if self._sandbox_service:
-            self._sandbox_service.close()
+            with self._rollout_lock:
+                self._sandbox_service.close()
             logger.info("Sandbox closed")
+
+    def plan_reach(
+        self, name: str, target: Any, orientation: Any, *, solve: bool,
+    ) -> tuple[dict[str, Any], list[list[float]]]:
+        if not self.has_physics or not hasattr(self._sandbox_service, "plan_reach"):
+            raise ValueError("CARTESIAN_PLANNER_UNAVAILABLE")
+        return self._sandbox_service.plan_reach(name, target, orientation, solve=solve)
 
     def validate_trajectory(
         self,
         trajectory: list[list[float]],
         safety_level: str = "MODERATE",
         event_context: dict[str, Any] | None = None,
+        *,
+        goal: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Trace one digital-twin trajectory validation."""
 
@@ -139,7 +154,7 @@ class SandboxRuntimeAdapter(LifecycleMixin):
             robot_id=self._robot_id or None,
         ) as span:
             span.set_input({"trajectory": trajectory})
-            result = self._validate_trajectory(trajectory, safety_level, event_context)
+            result = self._validate_trajectory(trajectory, safety_level, event_context, goal=goal)
             span.set_output(result)
             if not result.get("is_safe", False):
                 reason = str(result.get("reason", "unsafe"))
@@ -158,6 +173,8 @@ class SandboxRuntimeAdapter(LifecycleMixin):
         trajectory: list[list[float]],
         safety_level: str = "MODERATE",
         event_context: dict[str, Any] | None = None,
+        *,
+        goal: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run a full interpolated CPU MuJoCo trajectory rollout."""
         if self._sandbox_service is None:
@@ -202,14 +219,25 @@ class SandboxRuntimeAdapter(LifecycleMixin):
                 ScenarioSpec,
                 create_trajectory_backend,
             )
-            from rosclaw.sandbox.backends.fingerprints import file_hash
+            from rosclaw.sandbox.backends.fingerprints import canonical_hash, file_hash
+            from rosclaw.sandbox.preview import replay_verified, verified_states
 
+            if (
+                event_context is not None and "preview_hash" in event_context
+                and (
+                    event_context.get("profile_id") != self._robot_id
+                    or canonical_hash({"trajectory": trajectory, "goal": goal}) != event_context["preview_hash"]
+                )
+            ):
+                raise ValueError("PREVIEW_CHANGED_AFTER_GATE")
             model_hash = file_hash(self.model_path)
             scenario_metadata: dict[str, Any] = {}
+            if goal is not None:
+                scenario_metadata["goal"] = deepcopy(goal)
             if self._sandbox_context_adapter is not None:
                 try:
                     enriched = self._sandbox_context_adapter.apply(
-                        {"type": "joint_trajectory", "waypoints": trajectory}
+                        {"type": "joint_trajectory", "waypoints": deepcopy(trajectory)}
                     )
                     snapshot = enriched.get("body_sense_snapshot")
                     if isinstance(snapshot, dict):
@@ -236,45 +264,98 @@ class SandboxRuntimeAdapter(LifecycleMixin):
             )
             backend = create_trajectory_backend(self._sandbox_service)
             artifact_dir = self._artifact_root / scenario_id
-            receipt = backend.rollout(
-                RolloutRequest(
-                    scenario=scenario,
-                    trajectory=trajectory,
-                    max_joint_delta_rad=float(
-                        self._config.get("trajectory_max_joint_delta_rad", 0.005)
-                    ),
-                    max_joint_velocity_radps=float(
-                        self._config.get("trajectory_max_joint_velocity_radps", 3.15)
-                    ),
-                    max_steps=int(self._config.get("trajectory_max_steps", 250_000)),
-                    artifact_dir=artifact_dir,
-                )
+            request = RolloutRequest(
+                scenario=scenario,
+                trajectory=deepcopy(trajectory),
+                max_joint_delta_rad=float(self._config.get("trajectory_max_joint_delta_rad", 0.005)),
+                max_joint_velocity_radps=float(self._config.get("trajectory_max_joint_velocity_radps", 3.15)),
+                max_steps=int(self._config.get("trajectory_max_steps", 250_000)),
+                # A single Cartesian target needs time to settle under gravity.
+                settle_steps=600 if goal is not None and len(trajectory) == 1 else 100,
+                artifact_dir=artifact_dir,
             )
-            replay_report = backend.replay(receipt, strict=True)
+            # Bind the complete input before the backend sees the mutable coordinates.
+            expected = asdict(request)
+            expected.pop("artifact_dir")
+            expected_hash = canonical_hash(expected)
+            report: dict[str, Any] = {}
+            extras: dict[str, Any] = {}
+            with self._rollout_lock:
+                receipt = backend.rollout(request)
+                rollout = receipt.to_dict()
+                try:
+                    report = backend.replay(receipt, strict=True).to_dict()
+                except Exception as exc:
+                    extras["verification_error"] = str(exc)
+            allowed = rollout["is_safe"] is True
+            reason = rollout["reason"]
+            violations = list(rollout["violations"])
+            evidence = rollout
+            if allowed:
+                try:
+                    # Replay may attach its report, never change the underlying facts.
+                    checked = receipt.to_dict()
+                    if (
+                        rollout["physics_executed"] is not True
+                        or rollout["evidence_domain"] != "SIMULATION"
+                        or not replay_verified(report) or checked["replay_report"] != report
+                        or any(
+                            checked[key] != value for key, value in rollout.items()
+                            if key not in {"replay_report", "data_quality", "valid_for_promotion"}
+                        )
+                        or canonical_hash(rollout["request"]) != expected_hash
+                        or rollout["action_hash"] != expected_hash
+                        or rollout["scenario_hash"] != canonical_hash(expected["scenario"])
+                        or any(
+                            rollout[key] != expected["scenario"][key]
+                            for key in ("scenario_id", "seed", "model_hash", "body_snapshot_hash")
+                        )
+                    ):
+                        raise ValueError("UNVERIFIED_ROLLOUT")
+                    if event_context and event_context.get("recovery_owner") == "runtime.closed_loop":
+                        extras["observations"] = verified_states(artifact_dir, receipt)
+                    evidence = checked
+                    if goal is not None:
+                        measurement = self._sandbox_service.observe_reach(
+                            deepcopy(goal), list(rollout["final_qpos"]),
+                        )
+                        extras["goal"] = measurement
+                        if measurement.get("requested") != goal or measurement.get("reached") is not True:
+                            allowed, reason = False, "CARTESIAN_TARGET_MISSED"
+                except Exception as exc:
+                    allowed, reason = False, "UNVERIFIED_ROLLOUT"
+                    extras.setdefault("verification_error", str(exc))
+                if not allowed:
+                    extras.pop("observations", None)
+                    violations.append(reason)
             replay_id = (artifact_dir / "simulation_receipt.json").as_uri()
             if self._event_bus:
                 from rosclaw.core.event_bus import Event, EventPriority
 
                 topic = (
-                    "firewall.action_blocked" if not receipt.is_safe else "firewall.action_allowed"
+                    "firewall.action_blocked" if not allowed else "firewall.action_allowed"
                 )
                 self._event_bus.publish(
                     Event(
                         topic=topic,
                         payload={
                             **(event_context or {}),
-                            "robot_id": self._robot_id,
+                            "robot_id": (event_context or {}).get("robot_id", self._robot_id)
+                            if event_context and "preview_hash" in event_context else self._robot_id,
+                            "profile_id": self._robot_id,
                             "world_id": self._world_id,
                             "action": {"type": "joint_trajectory", "waypoints": trajectory},
-                            "reason": receipt.reason,
-                            "risk_score": 0.0 if receipt.is_safe else 1.0,
-                            "violations": receipt.violations,
+                            "reason": reason,
+                            "risk_score": 0.0 if allowed else 1.0,
+                            "violations": violations,
                             "replay_id": replay_id,
                             "safety_level": safety_level,
-                            "decision": "ALLOW" if receipt.is_safe else "BLOCK",
-                            "physics_executed": receipt.physics_executed,
-                            "evidence_domain": receipt.evidence_domain,
-                            "simulation_receipt": receipt.to_dict(),
+                            "decision": "ALLOW" if allowed else "BLOCK",
+                            "physical_actuation": False,
+                            "valid_for_promotion": allowed and evidence["valid_for_promotion"],
+                            "physics_executed": evidence["physics_executed"],
+                            "evidence_domain": evidence["evidence_domain"],
+                            "simulation_receipt": deepcopy(evidence),
                         },
                         source="sandbox.firewall",
                         priority=EventPriority.HIGH,
@@ -282,21 +363,22 @@ class SandboxRuntimeAdapter(LifecycleMixin):
                 )
 
             result = {
-                "is_safe": receipt.is_safe,
+                **extras,
+                "is_safe": allowed,
                 "validation_type": "PhysicsTrajectoryValidation",
-                "simulation_executed": receipt.physics_executed,
-                "physics_executed": receipt.physics_executed,
-                "evidence_domain": receipt.evidence_domain,
-                "valid_for_promotion": receipt.valid_for_promotion,
-                "risk_score": 0.0 if receipt.is_safe else 1.0,
-                "predicted_collision": bool(receipt.collision_pairs),
-                "reason": receipt.reason,
-                "violations": receipt.violations,
-                "collision_pairs": receipt.collision_pairs,
-                "metrics": receipt.metrics,
+                "simulation_executed": evidence["physics_executed"],
+                "physics_executed": evidence["physics_executed"],
+                "evidence_domain": evidence["evidence_domain"],
+                "valid_for_promotion": allowed and evidence["valid_for_promotion"],
+                "risk_score": 0.0 if allowed else 1.0,
+                "predicted_collision": bool(evidence["collision_pairs"]),
+                "reason": reason,
+                "violations": violations,
+                "collision_pairs": evidence["collision_pairs"],
+                "metrics": evidence["metrics"],
                 "replay_id": replay_id,
-                "simulation_receipt": receipt.to_dict(),
-                "replay_report": replay_report.to_dict(),
+                "simulation_receipt": evidence,
+                "replay_report": report,
                 "event_published": self._event_bus is not None,
             }
             return result
@@ -323,13 +405,15 @@ class SandboxRuntimeAdapter(LifecycleMixin):
         if self._sandbox_service is None:
             return {}
         if hasattr(self._sandbox_service, "step"):
-            state = self._sandbox_service.step(joint_positions)
+            with self._rollout_lock:
+                state = self._sandbox_service.step(joint_positions)
             return state or {}
         return {}
 
     def execute_action(self, action: Any) -> Any:
         """Execute one sandbox ActionEnvelope and return gateway-ready evidence."""
-        return self._executor_registry.execute(self._sandbox_service, action)
+        with self._rollout_lock:
+            return self._executor_registry.execute(self._sandbox_service, action)
 
     @property
     def supported_capabilities(self) -> tuple[str, ...]:
@@ -350,11 +434,13 @@ class SandboxRuntimeAdapter(LifecycleMixin):
         if self._sandbox_service is None:
             return {}
         if hasattr(self._sandbox_service, "get_observation"):
-            obs = self._sandbox_service.get_observation(normalize=normalize)
+            with self._rollout_lock:
+                obs = self._sandbox_service.get_observation(normalize=normalize)
             return obs or {}
         # Fallback to legacy get_state
         if hasattr(self._sandbox_service, "get_state"):
-            state = self._sandbox_service.get_state()
+            with self._rollout_lock:
+                state = self._sandbox_service.get_state()
             return state or {}
         return {}
 

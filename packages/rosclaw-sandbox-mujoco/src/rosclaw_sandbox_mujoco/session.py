@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -198,6 +199,80 @@ class MujocoSession(Sandbox):
         """Cleanup (no-op for in-memory MuJoCo)."""
         self._model = None
         self._data = None
+
+    def _reach_model(self):
+        """Keep IK and measurement off the shared rollout state."""
+        import mujoco
+
+        from .rollout import _model_layout_error
+
+        model = self._model
+        if (
+            self._robot_id not in ("ur5e", "sim_ur5e", "universal_robots_ur5e")
+            or model is None or _model_layout_error(model) or model.nu != 6
+        ):
+            raise ValueError("UNSUPPORTED_REACH_MODEL")
+        site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "attachment_site")
+        if site < 0:
+            raise ValueError("END_EFFECTOR_SITE_MISSING")
+        return model, mujoco.MjData(model), site
+
+    def plan_reach(
+        self, name: str, target: Any, orientation: Any, *, solve: bool,
+    ) -> tuple[dict[str, Any], list[list[float]]]:
+        from rosclaw.sandbox.episode import _static_policy
+        from rosclaw.sandbox.preview import _vector
+        from rosclaw.sim.trajectory import (
+            _ik_waypoints_6d,
+            _tool_down_orientation,
+            _workspace_check,
+        )
+
+        if name == "target_pose" and isinstance(target, list) and len(target) == 6:
+            if orientation is not None:
+                raise ValueError("AMBIGUOUS_REACH_ORIENTATION")
+            x, y, z, roll, pitch, yaw = _vector(target, 6)
+            # Extrinsic roll, pitch, yaw in radians, with xyzw quaternion order.
+            cr, cp, cy = (math.cos(v / 2) for v in (roll, pitch, yaw))
+            sr, sp, sy = (math.sin(v / 2) for v in (roll, pitch, yaw))
+            orientation = [
+                sr * cp * cy - cr * sp * sy, cr * sp * cy + sr * cp * sy,
+                cr * cp * sy - sr * sp * cy, cr * cp * cy + sr * sp * sy,
+            ]
+            target = [x, y, z]
+        position = _vector(target, 3)
+        quat = _tool_down_orientation([0, 0, 1]) if orientation is None else _vector(orientation, 4)
+        if not math.isclose(math.hypot(*quat), 1.0, abs_tol=1e-6):
+            raise ValueError("INVALID_ORIENTATION")
+        decision = _static_policy(position, self.world_metadata)
+        if not decision["allowed"]:
+            raise ValueError(decision["reason"])
+        _workspace_check(dict(zip("xyz", position, strict=True)))
+        model, data, site = self._reach_model()
+        goal = {"position_m": position, "orientation_xyzw": quat, "tool_frame": "attachment_site"}
+        return goal, _ik_waypoints_6d(model, data, [goal], site) if solve else []
+
+    def observe_reach(self, goal: dict[str, Any], qpos: list[float]) -> dict[str, Any]:
+        import mujoco
+
+        from rosclaw.sim.trajectory import _mat_to_quat_xyzw
+
+        model, data, site = self._reach_model()
+        data.qpos[:] = qpos
+        mujoco.mj_forward(model, data)
+        position = data.site_xpos[site].tolist()
+        quat = _mat_to_quat_xyzw(data.site_xmat[site].reshape(3, 3).tolist())
+        dot = abs(sum(a * b for a, b in zip(quat, goal["orientation_xyzw"], strict=True)))
+        if not math.isfinite(dot):
+            raise ValueError("INVALID_MEASURED_ORIENTATION")
+        angle = 2 * math.acos(min(1.0, dot))
+        distance = math.dist(position, goal["position_m"])
+        return {
+            "requested": goal, "position_m": position, "orientation_xyzw": quat,
+            "position_error_m": distance, "orientation_error_rad": angle,
+            "position_tolerance_m": 0.008, "orientation_tolerance_rad": 0.02,
+            "reached": distance <= 0.008 and angle <= 0.02,
+        }
 
     def step(self, joint_positions: list[float]) -> dict[str, Any] | None:
         """Step physics with given joint positions (position control).

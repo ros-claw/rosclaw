@@ -232,6 +232,8 @@ class Runtime(LifecycleMixin):
         self._e_urdf: Any | None = None
         self._robot_profile: Any | None = None
         self._sandbox: Any | None = None
+        self._preview_robot_id = self.config.robot_id
+        self._preview_profile_id = self.config.robot_id
         self._episode_recorder: Any | None = None
         self._sandbox_practice_bridge: Any | None = None
         self._seekdb_bridge: Any | None = None
@@ -839,6 +841,9 @@ class Runtime(LifecycleMixin):
                 profile = RobotRegistry().get(robot_id)
                 if profile is not None:
                     robot_id = profile.robot_id
+            # The registry may map an instance alias to a distinct profile ID.
+            self._preview_robot_id = self.config.robot_id
+            self._preview_profile_id = robot_id
             self._sandbox = SandboxRuntimeAdapter(
                 config={
                     "engine": self.config.sandbox_engine,
@@ -2707,6 +2712,8 @@ class Runtime(LifecycleMixin):
             {"decision": "ALLOW" | "BLOCK", "reason": str, "violations": list}
         """
         if self._firewall is None:
+            if self.config.enable_firewall:
+                return {"decision": "BLOCK", "reason": "FIREWALL_UNAVAILABLE", "violations": []}
             return {"decision": "ALLOW", "reason": "firewall_disabled", "violations": []}
         try:
             from rosclaw.firewall.validator import ValidationRequest
@@ -2720,7 +2727,7 @@ class Runtime(LifecycleMixin):
                 metadata=action,
             )
             response = self._firewall.validate(request)
-            if response.is_safe:
+            if response.is_safe is True:
                 return {"decision": "ALLOW", "reason": "safe", "violations": []}
             return {
                 "decision": "BLOCK",
@@ -2733,25 +2740,40 @@ class Runtime(LifecycleMixin):
         except Exception as e:
             return {"decision": "BLOCK", "reason": str(e), "violations": []}
 
+    def _preview_plan(
+        self, action: dict[str, Any],
+    ) -> tuple[dict[str, Any], list[list[float]], dict[str, Any] | None]:
+        from rosclaw.sandbox.preview import prepare_preview, preview_action, snapshot
+
+        try:
+            commands, goal = prepare_preview(action, self._sandbox)
+            candidate = {**preview_action(action), "trajectory": snapshot(commands)}
+            verdict = self.sandbox_check(candidate)
+            if snapshot(candidate["trajectory"]) != commands:
+                raise ValueError("FIREWALL_CHANGED_TRAJECTORY")
+            return verdict, commands, goal
+        except Exception as exc:
+            reason = str(exc) or "INVALID_ACTION"
+            return {
+                "decision": "BLOCK", "reason": reason, "violations": [reason],
+                "validation": {"is_safe": False, "reason": reason, "physics_executed": False},
+            }, [], None
+
     def _trace_trajectory_execution(
         self,
-        action: dict[str, Any],
+        commands: list[list[float]],
+        goal: dict[str, Any] | None,
         sandbox_result: dict[str, Any],
         execution_context: dict[str, Any],
     ) -> tuple[dict[str, Any], list[dict[str, Any]], bool]:
-        """Apply a validated trajectory in the digital twin, never to hardware."""
+        """Report only the observations of the candidate checked by both gates."""
+        from rosclaw.sandbox.preview import preview_observations, validate_preview
 
-        initially_blocked = sandbox_result.get("decision") == "BLOCK"
-        has_sandbox_validator = self._sandbox is not None and hasattr(
-            self._sandbox, "validate_trajectory"
-        )
-        has_real_physics = bool(
-            has_sandbox_validator and getattr(self._sandbox, "has_physics", False)
-        )
+        initially_blocked = sandbox_result.get("decision") != "ALLOW"
+        has_real_physics = getattr(self._sandbox, "has_physics", None) is True
         mode = (
-            "blocked_before_actuation"
-            if initially_blocked
-            else ("digital_twin_physics" if has_real_physics else "simulation_fallback")
+            "blocked_before_actuation" if initially_blocked
+            else ("digital_twin_physics" if has_real_physics else "fixture")
         )
         with self._tracer.start_span(
             "robot.simulate_trajectory",
@@ -2765,108 +2787,47 @@ class Runtime(LifecycleMixin):
             },
             robot_id=self.config.robot_id,
         ) as span:
-            span.set_input(
-                {
-                    "trajectory": action.get("trajectory", []),
-                    "sandbox_decision": sandbox_result,
-                }
-            )
+            span.set_input({"trajectory": commands, "goal": goal, "sandbox_decision": sandbox_result})
             trajectory_data: list[dict[str, Any]] = []
-            is_blocked = initially_blocked
-            if is_blocked:
-                result = {
-                    "status": "blocked",
-                    "decision": "BLOCK",
-                    "reason": sandbox_result.get("reason", "firewall"),
-                    "violations": sandbox_result.get("violations", []),
-                    "source": "firewall",
-                }
-            elif has_sandbox_validator:
-                try:
-                    raw_trajectory = action.get("trajectory", [])
-                    if not raw_trajectory:
-                        raw_trajectory = self._generate_trajectory(action)
-
-                    try:
-                        validation = self._sandbox.validate_trajectory(
-                            raw_trajectory,
-                            event_context={
-                                **execution_context,
-                                "recovery_owner": "runtime.closed_loop",
-                            },
-                        )
-                    except TypeError as exc:
-                        # Preserve compatibility with third-party sandbox
-                        # adapters that implement the older one-argument API.
-                        if "event_context" not in str(exc):
-                            raise
-                        validation = self._sandbox.validate_trajectory(raw_trajectory)
-                    dt = 0.01
-                    for index, waypoint in enumerate(raw_trajectory):
-                        if has_real_physics:
-                            state = self._sandbox.simulate_step(waypoint)
-                            if state:
-                                joint_positions = state.get("qpos", waypoint)[: len(waypoint)]
-                                timestamp = state.get("time", index * dt)
-                            else:
-                                joint_positions = waypoint
-                                timestamp = index * dt
-                        else:
-                            joint_positions = waypoint
-                            timestamp = index * dt
-                        trajectory_data.append(
-                            {
-                                "timestamp": timestamp,
-                                "joint_positions": joint_positions,
-                                "phase": (
-                                    "approach"
-                                    if index < len(raw_trajectory) * 0.3
-                                    else (
-                                        "grasp" if index < len(raw_trajectory) * 0.6 else "retract"
-                                    )
-                                ),
-                            }
-                        )
-
-                    if validation.get("is_safe", True):
-                        result = {
-                            "status": "ok",
-                            "trajectory": raw_trajectory,
-                            "trajectory_data": trajectory_data,
-                            "validation": validation,
-                            "final_position": raw_trajectory[-1] if raw_trajectory else [],
-                            "source": "sandbox",
-                        }
-                    else:
-                        result = {
-                            "status": "blocked",
-                            "decision": "BLOCK",
-                            "reason": validation.get("reason", "unsafe"),
-                            "violations": validation.get("violations", []),
-                            "validation": validation,
-                            "source": "sandbox",
-                        }
-                        is_blocked = True
-                except Exception as exc:  # noqa: BLE001 - captured in execution result
-                    result = {"status": "error", "error": str(exc), "source": "sandbox"}
-            else:
-                raw_trajectory = self._generate_trajectory(action)
-                for index, waypoint in enumerate(raw_trajectory):
-                    trajectory_data.append(
-                        {
-                            "timestamp": index * 0.01,
-                            "joint_positions": waypoint,
-                            "phase": "mock",
-                        }
+            result: dict[str, Any] = {
+                "physical_actuation": False, "valid_for_promotion": False,
+                "evidence_domain": execution_context["evidence_domain"],
+                "source": "firewall" if initially_blocked else "sandbox",
+            }
+            try:
+                if initially_blocked:
+                    validation = sandbox_result.get("validation", sandbox_result)
+                elif has_real_physics != (result["evidence_domain"] == "SIMULATION"):
+                    raise ValueError("PREVIEW_DOMAIN_CHANGED")
+                elif not callable(getattr(self._sandbox, "validate_trajectory", None)):
+                    raise ValueError("SANDBOX_VALIDATION_UNAVAILABLE")
+                else:
+                    validation = validate_preview(self._sandbox, commands, execution_context, goal)
+                result["validation"] = validation
+                if goal is not None and "goal" in validation:
+                    result["goal"] = validation["goal"]
+                if initially_blocked or validation.get("is_safe") is not True:
+                    result.update(
+                        status="blocked", decision="BLOCK",
+                        reason=validation.get("reason", "unsafe"),
+                        violations=validation.get("violations", []),
                     )
-                result = {
-                    "status": "ok",
-                    "trajectory": raw_trajectory,
-                    "trajectory_data": trajectory_data,
-                    "source": "fallback",
-                    "note": "No sandbox physics -- mock trajectory used",
-                }
-
+                else:
+                    trajectory_data = preview_observations(self._sandbox, commands, validation)
+                    result.update(status="ok", trajectory=commands, trajectory_data=trajectory_data)
+                    if has_real_physics:
+                        result["final_position"] = trajectory_data[-1]["joint_positions"]
+                        result["verified_property"] = (
+                            "cartesian_reach" if goal is not None else "joint_trajectory"
+                        )
+            except Exception as exc:
+                reason = str(exc) or "SIMULATION_VALIDATION_FAILED"
+                result.update(status="error", decision="BLOCK", reason=reason, error=reason)
+                if "validation" in result:
+                    result["validation"] = {
+                        **result["validation"], "is_safe": False, "verification_error": reason,
+                    }
+            is_blocked = result["status"] != "ok"
             span.set_output(result)
             if result.get("status") == "blocked":
                 span.set_status("BLOCKED", result.get("reason"))
@@ -3029,9 +2990,11 @@ class Runtime(LifecycleMixin):
             return reward, status
 
     def execute(self, action: dict[str, Any]) -> dict[str, Any]:
-        """Execute one mission under a root Agent span."""
+        """Preview one mission in simulation only, without granting execution authority."""
 
-        traced_action = dict(action)
+        from rosclaw.sandbox.preview import preview_action
+
+        traced_action = preview_action(action)
         traced_action.setdefault("request_id", str(uuid.uuid4())[:8])
         with self._tracer.start_span(
             "runtime.execute",
@@ -3063,9 +3026,9 @@ class Runtime(LifecycleMixin):
 
         1. Publish ``skill.execution.start``
         2. Query provider for action plan (capability_invoke)
-        3. Sandbox firewall check
+        3. Prepare one simulation candidate and check its joint coordinates
         4. Publish ``provider.inference.completed``
-        5. Generate real joint trajectory via sandbox physics
+        5. Verify simulation results against the checked trajectory
         6. Publish ``sandbox.episode.started`` + ``sandbox.action.allowed``
         7. Publish ``skill.execution.complete``
         8. Critic evaluation
@@ -3075,11 +3038,28 @@ class Runtime(LifecycleMixin):
 
         Returns execution result dict.
         """
-        import uuid
+        from rosclaw.sandbox.preview import preview_action, preview_scope
 
+        domain = "SIMULATION" if getattr(self._sandbox, "has_physics", None) is True else "FIXTURE"
+        provenance = {
+            "evidence_domain": domain,
+            "physical_actuation": False,
+            "valid_for_promotion": False,
+        }
+        if self.config.robot_id != self._preview_robot_id or not preview_scope(
+            action, self._preview_robot_id, domain,
+        ):
+            return {
+                **provenance,
+                "request_id": action.get("request_id"),
+                "status": "blocked",
+                "decision": "BLOCK",
+                "reason": "PREVIEW_SCOPE_MISMATCH",
+            }
+        announced = preview_action(action)
         request_id = action.get("request_id", str(uuid.uuid4())[:8])
         instruction = action.get("instruction", "")
-        skill_name = action.get("skill_name", "unknown")
+        skill_name = action.get("skill_name", action.get("type", "unknown"))
         t0 = time.time()
         episode_id = f"ep_{int(t0)}_{uuid.uuid4().hex[:6]}"
 
@@ -3088,13 +3068,14 @@ class Runtime(LifecycleMixin):
             Event(
                 topic="skill.execution.start",
                 payload={
+                    **provenance,
                     "episode_id": episode_id,
                     "request_id": request_id,
                     "skill_name": skill_name,
                     "instruction": instruction,
-                    "parameters": action.get("parameters", {}),
+                    "parameters": announced.get("parameters", {}),
                     "robot_id": self.config.robot_id,
-                    "agent_request": action,
+                    "agent_request": announced,
                 },
                 source="runtime",
                 priority=EventPriority.HIGH,
@@ -3106,7 +3087,7 @@ class Runtime(LifecycleMixin):
         provider_result: dict[str, Any] = {}
         try:
             capability = action.get("capability", f"skill.{skill_name}")
-            provider_inputs = action.get("parameters", {})
+            provider_inputs = preview_action(action).get("parameters", {})
             provider_result = self.capability_invoke(
                 capability,
                 provider_inputs,
@@ -3128,15 +3109,15 @@ class Runtime(LifecycleMixin):
             provider_result=provider_result,
         )
 
-        # 3. Sandbox firewall check
-        sandbox_result = self.sandbox_check(action)
-        is_blocked = sandbox_result.get("decision") == "BLOCK"
+        # 3. Prepare one candidate before the firewall. Never regenerate after approval.
+        sandbox_result, commands, goal = self._preview_plan(action)
 
         # 4. provider.inference.completed
         self.event_bus.publish(
             Event(
                 topic="rosclaw.provider.inference.completed",
                 payload={
+                    **provenance,
                     "episode_id": episode_id,
                     "request_id": request_id,
                     "capability": action.get("capability", ""),
@@ -3153,15 +3134,21 @@ class Runtime(LifecycleMixin):
         # ROBOT_ACTION span states physical_actuation=False so a simulated
         # validation run can never be mistaken for a hardware command.
         result, trajectory_data, is_blocked = self._trace_trajectory_execution(
-            action,
+            commands,
+            goal,
             sandbox_result,
             {
+                **provenance,
+                "profile_id": self._preview_profile_id,
+                "robot_id": self._preview_robot_id,
                 "episode_id": episode_id,
                 "request_id": request_id,
                 "task_id": action.get("task_id", request_id),
                 "skill_id": skill_name,
             },
         )
+        if "verified_property" in result:
+            provenance["verified_property"] = result["verified_property"]
         self._trace_execution_state(result, trajectory_data)
 
         duration = time.time() - t0
@@ -3194,14 +3181,16 @@ class Runtime(LifecycleMixin):
                 sandbox_failure_type = "firewall_blocked"
 
             validation = result.get("validation")
-            failure_event_already_published = bool(
-                isinstance(validation, dict) and validation.get("event_published")
+            failure_event_already_published = (
+                isinstance(validation, dict) and validation.get("is_safe") is False
+                and validation.get("event_published") is True
             )
             if not failure_event_already_published:
                 self.event_bus.publish(
                     Event(
                         topic="firewall.action_blocked",
                         payload={
+                            **provenance,
                             "episode_id": episode_id,
                             "request_id": request_id,
                             "task_id": action.get("task_id", request_id),
@@ -3241,6 +3230,7 @@ class Runtime(LifecycleMixin):
                     Event(
                         topic="rosclaw.how.recovery_hint.generated",
                         payload={
+                            **provenance,
                             "episode_id": episode_id,
                             "failure_id": episode_id,
                             "request_id": request_id,
@@ -3262,6 +3252,7 @@ class Runtime(LifecycleMixin):
                 Event(
                     topic="rosclaw.sandbox.episode.started",
                     payload={
+                        **provenance,
                         "episode_id": episode_id,
                         "request_id": request_id,
                         "world_id": getattr(self._sandbox, "_world_id", "empty")
@@ -3277,6 +3268,7 @@ class Runtime(LifecycleMixin):
                 Event(
                     topic="rosclaw.sandbox.action.allowed",
                     payload={
+                        **provenance,
                         "episode_id": episode_id,
                         "request_id": request_id,
                         "risk_score": sandbox_result.get("risk_score", 0.0),
@@ -3291,6 +3283,7 @@ class Runtime(LifecycleMixin):
             Event(
                 topic="skill.execution.complete",
                 payload={
+                    **provenance,
                     "episode_id": episode_id,
                     "request_id": request_id,
                     "skill_name": skill_name,
@@ -3319,6 +3312,7 @@ class Runtime(LifecycleMixin):
             Event(
                 topic="rosclaw.critic.success.detected",
                 payload={
+                    **provenance,
                     "episode_id": episode_id,
                     "request_id": request_id,
                     "reward": critic_reward,
@@ -3337,6 +3331,7 @@ class Runtime(LifecycleMixin):
             Event(
                 topic=final_event_topic,
                 payload={
+                    **provenance,
                     "episode_id": episode_id,
                     "event_type": "success" if result.get("status") == "ok" else "failure",
                     "correlation_id": request_id,
@@ -3413,7 +3408,8 @@ class Runtime(LifecycleMixin):
                             "trajectory_waypoints": len(trajectory_data),
                             "sandbox_blocked": is_blocked,
                             "provider": provider_result.get("provider", ""),
-                            "validation": sandbox_result,
+                            "validation": result.get("validation", sandbox_result),
+                            **provenance,
                             "decision_summary": decision_summary,
                             "grounding_evidence_refs": grounding_refs,
                             "retrieved_experience_ids": retrieved_experience_ids,
@@ -3447,6 +3443,7 @@ class Runtime(LifecycleMixin):
                     knowledge_context if isinstance(knowledge_context, dict) else None
                 )
                 usage_context = {
+                    **provenance,
                     "episode_id": episode_id,
                     "request_id": request_id,
                     "trace_id": request_id,
@@ -3476,6 +3473,7 @@ class Runtime(LifecycleMixin):
             Event(
                 topic="rosclaw.dashboard.trace.updated",
                 payload={
+                    **provenance,
                     "episode_id": episode_id,
                     "request_id": request_id,
                     "robot_id": self.config.robot_id,
@@ -3493,30 +3491,6 @@ class Runtime(LifecycleMixin):
         result.setdefault("request_id", request_id)
         result.setdefault("decision_summary", decision_summary)
         return result
-
-    def _generate_trajectory(self, action: dict[str, Any]) -> list[list[float]]:
-        """Generate a joint trajectory from action parameters."""
-        target = (
-            action.get("target_pose")
-            or action.get("target")
-            or action.get("parameters", {}).get("target_pose")
-        )
-        if target and isinstance(target, list):
-            steps = 10
-            start = [0.0] * len(target)
-            trajectory = []
-            for i in range(steps + 1):
-                t = i / steps
-                waypoint = [start[j] + (target[j] - start[j]) * t for j in range(len(target))]
-                trajectory.append(waypoint)
-            return trajectory
-        return [
-            [0.0, -1.57, 1.57, 0.0, 0.0, 0.0],
-            [0.1, -1.4, 1.4, 0.0, 0.1, 0.0],
-            [0.2, -1.2, 1.2, 0.0, 0.2, 0.0],
-            [0.3, -1.0, 1.0, 0.0, 0.3, 0.0],
-            [0.4, -0.8, 0.8, 0.0, 0.4, 0.0],
-        ]
 
     def get_status(self) -> dict:
         """Get comprehensive runtime status."""
