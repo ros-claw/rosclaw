@@ -30,6 +30,9 @@ on:
       - "tests/embedding/test_minilm_padding.py"
       - "src/rosclaw/memory/seekdb_client.py"
       - "src/rosclaw/memory/runtime_retrieval/**"
+      - "src/rosclaw/memory/retrieval.py"
+      - "src/rosclaw/memory/models.py"
+      - "tests/memory/v2/runtime_retrieval/**"
       - "src/rosclaw/memory/physical_cli.py"
       - "src/rosclaw/contracts/observation.py"
       - "src/rosclaw/sense/collectors/file_replay_collector.py"
@@ -134,6 +137,7 @@ jobs:
           ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
         run: |
           python -m pytest -q -o addopts="" \
+            tests/memory/v2/runtime_retrieval/test_integration_engine.py::test_scoped_shortlist_on_server \
             tests/storage/test_seekdb_native.py::test_server_mode_native_retrieval \
             tests/embedding/test_minilm_padding.py::test_minilm_cpu_padding_equivalence \
             tests/how/test_rule_efficacy.py::test_record_outcome_atomic_mysql \
@@ -141,9 +145,14 @@ jobs:
           python - <<'PY'
           import os, xml.etree.ElementTree as ET
           cases = ET.parse(os.environ["RUNNER_TEMP"] + "/native-server.xml").findall(".//testcase")
-          expected = {"test_server_mode_native_retrieval", "test_record_outcome_atomic_mysql", "test_minilm_cpu_padding_equivalence"}
-          if {case.get("name") for case in cases} != expected or any(case.find("skipped") is not None for case in cases):
-              raise SystemExit("All server and embedding checks must run")
+          expected = {
+              "test_server_mode_native_retrieval", "test_scoped_shortlist_on_server",
+              "test_record_outcome_atomic_mysql", "test_minilm_cpu_padding_equivalence",
+          }
+          if len(cases) != len(expected) or {case.get("name") for case in cases} != expected or any(
+              case.find(tag) is not None for case in cases for tag in ("skipped", "failure", "error")
+          ):
+              raise SystemExit("All server and embedding checks must pass exactly once")
           PY
 
       - name: W2R smoke + small benchmark on the real server

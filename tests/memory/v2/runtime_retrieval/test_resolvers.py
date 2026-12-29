@@ -117,7 +117,20 @@ class FakeNativeStore:
 
     def _filtered(self, table: str, filters: dict | None, limit: int) -> list[dict]:
         def match(row: dict) -> bool:
-            return all(row.get(key) == value for key, value in (filters or {}).items())
+            for key, value in (filters or {}).items():
+                actual = row.get(key)
+                if not isinstance(value, dict):
+                    if actual != value:
+                        return False
+                elif set(value) == {"$in"}:
+                    if actual not in value["$in"]:
+                        return False
+                elif set(value) == {"$gte", "$lte"}:
+                    if actual is None or not value["$gte"] <= actual <= value["$lte"]:
+                        return False
+                else:
+                    raise AssertionError(f"unhandled filter on {key}")
+            return True
 
         return [dict(row) for row in self.collections.get(table, []) if match(row)][:limit]
 

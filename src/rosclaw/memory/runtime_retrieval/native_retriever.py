@@ -155,6 +155,15 @@ class VersionedNativeRetriever:
         """Returns ``(candidates, notes)``; notes disclose mode/cross-body/reranker."""
         text = query.text or ""
         filters = {"status": "active", **query.filters()}
+        # Exclude irrelevant observations before either BM25 or KNN consumes
+        # its window. The source and final read still enforce all constraints.
+        if kinds := list(dict.fromkeys(query.memory_types)):
+            filters["memory_type"] = kinds[0] if len(kinds) == 1 else {"$in": kinds}
+        if query.time_range is not None:
+            start, end = query.time_range
+            filters["event_time"] = {"$gte": start, "$lte": end}
+        if query.minimum_confidence > 0:
+            filters["confidence"] = {"$gte": query.minimum_confidence, "$lte": 1}
         limit = max(1, query.limit)
         # The intervention path scans a wider pool so recovery-bearing
         # memories reach the actionability re-ranking below even when the

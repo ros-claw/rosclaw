@@ -288,3 +288,76 @@ def test_real_bm25_cannot_use_a_conflicting_instance_or_description(active_colle
     assert lookup("rh56_left_01 middle joint_not_reached") == [base["id"]]
     for text in ("RH56_LEFT_02中指未到位", "rh56_right_01 middle joint_not_reached"):
         assert not lookup(text)
+
+
+def test_scoped_shortlist_on_embedded_engine(active_collection, monkeypatch):
+    client, _ = active_collection
+    _check_shortlists(client, monkeypatch)
+
+
+@pytest.mark.integration
+def test_scoped_shortlist_on_server(disposable_seekdb_database, monkeypatch):
+    from rosclaw.storage.seekdb_native import SeekDBServerStore
+
+    port, database = disposable_seekdb_database
+    store = SeekDBServerStore(
+        host="127.0.0.1", port=port, user="root", password="", database=database, provision=True,
+    )
+    store.connect()
+    try:
+        _check_shortlists(store, monkeypatch)
+    finally:
+        store.disconnect()
+
+
+def _check_shortlists(client, monkeypatch):
+    """Many exact lexical/vector decoys must not occupy a narrow typed search."""
+    base = {
+        "status": "active", "robot_id": "rack", "title": "thermal", "document": "thermal",
+        "memory_type": "failure", "event_time": 20, "confidence": 0.8,
+    }
+    exclude = [
+        {"memory_type": "episodic"}, {"confidence": 0.1}, {"event_time": 19}, {"event_time": 22},
+    ]
+    rows = [{**base, "id": f"irrelevant-{i}", **exclude[i % 4]} for i in range(100)]
+    rows += [
+        {**base, "id": "current", "document": "thermal drift under load"},
+        {**base, "id": "measurement", "memory_type": "body", "event_time": 21,
+         "document": "thermal measurement"},
+    ]
+    manager = VersionedCollectionManager(client, FakeProvider(FAKE_PROFILE))
+    manager.build("memory_items", rows, analyzer="ik")
+    manager.activate("memory_items", analyzer="ik")
+    for provider in (True, False):
+        with monkeypatch.context() as patch:
+            _check_scoped_requests(client, provider, patch)
+
+
+def _check_scoped_requests(client, provider, monkeypatch):
+    resolver = EmbeddingProviderResolver(
+        provider_factory=lambda *args, **kwargs: FakeProvider(FAKE_PROFILE, fail=not provider),
+        profiles={FAKE_PROFILE.profile_id: FAKE_PROFILE},
+    )
+    name = "hybrid_search" if provider else "fulltext_search"
+    search = getattr(client, name)
+    received = []
+
+    def observe(*args, **kwargs):
+        ranked = search(*args, **kwargs)
+        received.append([row["id"] for row in ranked])
+        return ranked
+
+    monkeypatch.setattr(client, name, observe)
+    facade = build_retrieval_facade(native_store=client, provider_resolver=resolver)
+    for types, expected in [
+        (["failure"], {"current"}), (["failure", "body"], {"current", "measurement"}),
+        (["body"], {"measurement"}), (["semantic"], set()),
+    ]:
+        query = MemoryQuery(
+            text="thermal", robot_id="rack", memory_types=types, time_range=(20, 21),
+            minimum_confidence=0.8, limit=2,
+        )
+        response = facade.retrieve(query)
+        assert response.retrieval_mode == (hybrid_mode_for(FAKE_PROFILE.profile_id) if provider else MODE_ACTIVE_BM25)
+        assert set(received[-1]) == expected
+        assert {item.memory_id for item in response.candidates} == expected

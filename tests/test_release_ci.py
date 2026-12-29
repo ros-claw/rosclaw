@@ -308,6 +308,9 @@ def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
     paths = spec.get("on", spec.get(True))["pull_request"]["paths"]
     assert {
         "src/rosclaw/memory/runtime_retrieval/**",
+        "src/rosclaw/memory/retrieval.py",
+        "src/rosclaw/memory/models.py",
+        "tests/memory/v2/runtime_retrieval/**",
         "src/rosclaw/daemon/service.py",
         "src/rosclaw/contracts/observation.py",
         "src/rosclaw/memory/physical_cli.py",
@@ -320,6 +323,9 @@ def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
         "src/rosclaw/contracts/common.py", "src/rosclaw/memory/repository.py", "tests/practice/**",
     } <= set(paths)
     steps = spec["jobs"]["gate-h1-server"]["steps"]
+    (native,) = (s["run"] for s in steps if "native-server.xml" in s.get("run", ""))
+    assert "test_integration_engine.py::test_scoped_shortlist_on_server" in native
+    assert '"test_scoped_shortlist_on_server"' in native
     (run,) = (s["run"] for s in steps if "exact-sql.xml" in s.get("run", ""))
     assert "tests/integration/seekdb/test_fact_roles.py" in run
     assert "junit_family=legacy" in run
