@@ -14,7 +14,12 @@ returned by the search backend.
 
 The 100 synthetic queries include 95 with annotated evidence and five decoys.
 Use `answerable_hit@5` for the fraction of positive queries with at least one
-labeled result in the first five. Use `decoy_empty_rate` to measure abstention.
+labeled result in the first five. Use `answerable_label_recall@5` for the mean
+fraction of distinct positive labels found in the first five per positive
+query. This includes unreachable labels in the denominator. Some labels
+are alternative answers. A task requiring several specific pieces of
+evidence needs the separate `all_required` check. Use `decoy_empty_rate`
+to measure abstention.
 The historical `recall@k` key measures a binary hit per query, with credit on
 a decoy only for an empty result. Older reports gave every decoy credit even
 when it returned irrelevant memories. Report the two groups separately.
@@ -139,3 +144,30 @@ reports and miss unfamiliar phrasing. For example, a record saying "no
 frames" may describe a real fault. A match alone cannot prove causality.
 HOW requires reranking before automatic patch selection. An unavailable
 required reranker leaves candidates inspectable and blocks automatic use.
+
+## Frozen physical history (C24)
+
+Use the separately retained C24 offline evidence directory and an installed
+wheel with MCAP. No product database, model service or device is used.
+
+    python -IB benchmarks/memory/physical_history.py \
+      --corpus "$EVIDENCE/T10/c24-offline" --source-root "$EVIDENCE" \
+      --output c24-replay.json
+
+The runner verifies the frozen input manifest and the original installed
+report by SHA-256. It scores the same 60 labels for the historical output, the
+old fixture rows read verbatim, and synthetic rows with current identifiers
+and recording metadata. Only the scorer translates identifiers. The files
+under the input directory stay unchanged. The two damaged controls retain
+their invalid digests. These fixture rows lack authenticated ledger provenance
+and must never enter the production import path.
+
+Inspect per-expert and per-group positive coverage, MRR, false hits on
+negative queries, ordering, compatibility and the safety checks separately.
+Eight additional diagnostic controls distinguish a fresh bound observation
+from replay, diagnostics, invalid age, unknown or missing source, stale data
+and binding loss. These controls are outside the 60-label denominator.
+A missing original remains unverified even if a copy of its payload exists
+inside the fixture. Exit 1 preserves the report for mismatches or incomplete
+source checks. Exit 2 indicates an input or output error. The report never
+qualifies a release.

@@ -113,3 +113,23 @@ def test_label_audit_rejects_missing_unknown_and_duplicate_keys():
     ]:
         with pytest.raises(ValueError):
             audit_labels(rows, queries, grades)
+
+
+def test_distinct_coverage_is_separate_from_any_hit_and_decoy_abstention():
+    from benchmarks.memory.evaluate import label_recall_at_k
+
+    relevant = {"a": 2, "b": 1, "c": 2, "unrelated": 0}
+    assert label_recall_at_k(["c", "c", "unrelated", "a", "z", "b"], relevant, 5) == 2 / 3
+    assert label_recall_at_k([], relevant, 5) == 0
+    assert label_recall_at_k(["z"], {}, 5) is None
+    assert recall_at_k(["c", "c"], relevant, 5) == 1
+
+    row = {"latency_ms": 1, "expected_robot": None, "rr": 1, "stale": 0}
+    row.update(dict.fromkeys(["recall@1", "recall@5", "recall@10", "ndcg@5", "precision@5"], 1))
+    partial = {**row, "answerable": True, "label_recall@5": 2 / 3}
+    decoy = {**row, "answerable": False, "label_recall@5": None}
+    scores = aggregate([partial, decoy])
+    assert scores["answerable_hit@5"] == 1
+    assert scores["answerable_label_recall@5"] == 0.6667
+    assert aggregate([decoy])["answerable_label_recall@5"] is None
+    assert aggregate([partial, {**row, "answerable": True}])["answerable_label_recall@5"] is None

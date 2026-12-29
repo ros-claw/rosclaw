@@ -50,6 +50,14 @@ def recall_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> floa
     return float(any(relevant.get(rid, 0) >= 1 for rid in top))
 
 
+def label_recall_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float | None:
+    """Fraction of distinct positive labels retrieved. Empty gold is scored separately."""
+    if k <= 0:
+        raise ValueError("positive cutoff required")
+    gold = {key for key, grade in relevant.items() if grade > 0}
+    return len(gold.intersection(ranked_ids[:k])) / len(gold) if gold else None
+
+
 def reciprocal_rank(ranked_ids: list[str], relevant: dict[str, int]) -> float:
     if not any(g > 0 for g in relevant.values()):
         return 1.0 if not ranked_ids else 0.0
@@ -151,11 +159,15 @@ def aggregate(per_query: list[dict[str, Any]]) -> dict[str, Any]:
     leakages = [q["leakage"] for q in per_query if q["expected_robot"]]
     positive = [q for q in per_query if q["answerable"]]
     negative = [q for q in per_query if not q["answerable"]]
+    coverage = [q["label_recall@5"] for q in positive if q.get("label_recall@5") is not None]
     return {
         "queries": len(per_query),
         "answerable_queries": len(positive),
         "answerable_hit@5": (
             round(sum(q["recall@5"] for q in positive) / len(positive), 4) if positive else None
+        ),
+        "answerable_label_recall@5": (
+            round(sum(coverage) / len(positive), 4) if positive and len(coverage) == len(positive) else None
         ),
         "decoy_queries": len(negative),
         "decoy_empty_rate": (
