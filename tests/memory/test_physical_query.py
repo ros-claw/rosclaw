@@ -1319,3 +1319,76 @@ def test_body_comparison_agrees_across_domains_without_granting_execution(
     assert direct["compatibility"] == hit["compatibility"] == expected
     assert direct["historical_body_state"]["usable_for_real_execution"] is False
     assert hit["usable_for_real_execution"] is report["authorization_granted"] is False
+
+
+@pytest.mark.parametrize(
+    "change,expected",
+    [
+        ({"body_id": "limo-b"}, "BODY_MISMATCH"),
+        ({"body_id": ""}, "CURRENT_BODY_UNAVAILABLE"),
+        ({"evidence_domain": "HARDWARE"}, "DOMAIN_MISMATCH"),
+        ({"scope_id": "site-b"}, "CURRENT_BODY_SCOPE_MISMATCH"),
+    ],
+)
+@pytest.mark.parametrize("found", [True, False])
+def test_direct_body_projection_respects_all_bindings_before_returning_state(change, expected, found):
+    facts = Facts()
+    if not found:
+        facts.read_receipt_facts = lambda _: []
+    live = _live(body_snapshot_hash="revision-old", source="sensor:private-b", **change)
+    direct = build_retrieval_facade().compare_body_history(
+        facts, trusted_scope_id="site-a", body_id="limo-a", action_id="navigation-1",
+        evidence_domain="FIXTURE", live_body_state=live,
+    )
+    assert direct["compatibility"] == (expected if found else "HISTORY_UNAVAILABLE")
+    assert direct["current_body_state"] is None
+    assert "private-b" not in json.dumps(direct)
+    assert (direct["historical_body_state"] is not None) == found
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"age_ms": {"private-field": "age"}},
+        {"source": ["private-field"]},
+        {"daemon_instance_id": {"private-field": "other"}},
+        {"is_stale": ["private-field"]},
+        {"binding_current": {"private-field": True}},
+        {"body_snapshot_hash": {"private-field": "revision"}},
+        {"observation_state": {"private-field": "live"}},
+    ],
+)
+def test_current_body_projection_never_exports_nested_private_values(change):
+    facts = Facts()
+    live = _live(
+        source="sensor:camera", scope_id="site-a", age_ms=0, is_stale=False, binding_current=True,
+        raw={"private-field": 17}, body_snapshot_hash="revision-old",
+    )
+    live.update(change)
+    direct = build_retrieval_facade().compare_body_history(
+        facts, trusted_scope_id="site-a", body_id="limo-a", action_id="navigation-1",
+        evidence_domain="FIXTURE", live_body_state=live,
+    )
+    routed = _retrieve(_query(compare_current_body=True), facts, current_body=lambda: live)
+    assert direct["current_body_state"] == routed["current_body"]
+    assert "private-field" not in json.dumps([direct, routed])
+    assert direct["compatibility"] != "MATCH" and routed["hits"][0]["compatibility"] != "MATCH"
+
+
+def test_current_body_comparison_returns_a_public_snapshot_on_both_routes():
+    live = _live(
+        source="sensor:camera", age_ms=0, is_stale=False, binding_current=True, scope_id="site-a",
+        body_snapshot_hash="revision-old", raw={"private": 17}, password="private", authorization_granted=True,
+    )
+    facts = Facts()
+    direct = build_retrieval_facade().compare_body_history(
+        facts, trusted_scope_id="site-a", body_id="limo-a", action_id="navigation-1",
+        evidence_domain="FIXTURE", live_body_state=live,
+    )
+    routed = _retrieve(_query(compare_current_body=True), facts, current_body=lambda: live)
+    live.update(scope_id="different", source="private")
+    assert direct["current_body_state"] == routed["current_body"]
+    assert "private" not in json.dumps([direct, routed])
+    assert direct["current_body_state"]["observation_comparable"] is True
+    assert "authorization_granted" not in direct["current_body_state"]
+    assert direct["compatibility"] == routed["hits"][0]["compatibility"] == "MATCH"

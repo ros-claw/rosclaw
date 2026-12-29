@@ -72,19 +72,25 @@ REQUIRED = {
 
 
 def _check_body_comparison(case: ET.Element) -> None:
-    """Direct, action-ID and episode routes must agree for each feed condition."""
+    """Check direct, action-ID and episode routes, including their omission reasons."""
     expected = {
         "same": "MATCH",
         "foreign": "CURRENT_BODY_SCOPE_MISMATCH",
         "unscoped": "CURRENT_OBSERVATION_UNAVAILABLE",
         "unknown_origin": "CURRENT_OBSERVATION_UNAVAILABLE",
         "detached": "CURRENT_OBSERVATION_UNAVAILABLE",
+        "invalid_age": "CURRENT_OBSERVATION_UNAVAILABLE",
     }
     props = case.findall("properties/property")
     values = {p.get("name"): p.get("value") for p in props}
-    if len(props) != len(values) or values != {
-        name: ",".join([verdict] * 3) for name, verdict in expected.items()
-    }:
+    required = {name: ",".join([verdict] * 3) for name, verdict in expected.items()}
+    required["foreign_body"] = (
+        "BODY_MISMATCH,CURRENT_BODY_SCOPE_MISMATCH,CURRENT_BODY_SCOPE_MISMATCH"
+    )
+    required["foreign_domain"] = (
+        "DOMAIN_MISMATCH,CURRENT_BODY_DOMAIN_NOT_ALLOWED,CURRENT_BODY_DOMAIN_NOT_ALLOWED"
+    )
+    if len(props) != len(values) or values != required:
         raise ValueError("missing or inconsistent body comparison evidence")
 
 

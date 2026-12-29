@@ -168,8 +168,17 @@ def _passing_engine_report():
                 "unscoped": "CURRENT_OBSERVATION_UNAVAILABLE",
                 "unknown_origin": "CURRENT_OBSERVATION_UNAVAILABLE",
                 "detached": "CURRENT_OBSERVATION_UNAVAILABLE",
+                "invalid_age": "CURRENT_OBSERVATION_UNAVAILABLE",
             }.items():
                 ET.SubElement(props, "property", name=key, value=",".join([expected] * 3))
+            ET.SubElement(
+                props, "property", name="foreign_body",
+                value="BODY_MISMATCH,CURRENT_BODY_SCOPE_MISMATCH,CURRENT_BODY_SCOPE_MISMATCH",
+            )
+            ET.SubElement(
+                props, "property", name="foreign_domain",
+                value="DOMAIN_MISMATCH,CURRENT_BODY_DOMAIN_NOT_ALLOWED,CURRENT_BODY_DOMAIN_NOT_ALLOWED",
+            )
         if name == "test_candidate_authority_isolation":
             props = ET.SubElement(case, "properties")
             common = (
@@ -501,7 +510,8 @@ def test_seekdb_gate_requires_role_isolation_evidence(tmp_path, field, bad):
 
 
 @pytest.mark.parametrize(
-    "defect", ["missing", "duplicate", "foreign-match", "unbound", "missing-route"]
+    "defect", ["missing", "duplicate", "foreign-match", "unbound", "missing-route",
+               "foreign_body", "foreign_domain", "invalid_age"]
 )
 def test_seekdb_gate_requires_scope_comparisons(tmp_path, defect):
     import xml.etree.ElementTree as ET
@@ -518,6 +528,8 @@ def test_seekdb_gate_requires_scope_comparisons(tmp_path, defect):
         props.remove(foreign)
     elif defect == "duplicate":
         props.append(deepcopy(foreign))
+    elif defect in ("foreign_body", "foreign_domain", "invalid_age"):
+        props.remove(props.find(f"property[@name='{defect}']"))
     elif defect == "foreign-match":
         foreign.set("value", "CURRENT_BODY_SCOPE_MISMATCH,MATCH,CURRENT_BODY_SCOPE_MISMATCH")
     elif defect == "unbound":

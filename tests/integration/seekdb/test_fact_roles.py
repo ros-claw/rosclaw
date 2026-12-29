@@ -349,6 +349,9 @@ def test_current_body_against_scoped_seekdb(roles, monkeypatch, record_property)
         ("unscoped", None, "file_replay:odom", True, unavailable),
         ("unknown_origin", "Lab", "file_replay:unknown", True, unavailable),
         ("detached", "Lab", "file_replay:odom", False, unavailable),
+        ("foreign_body", "Lab", "file_replay:neighbour", True, "BODY_MISMATCH"),
+        ("foreign_domain", "Lab", "file_replay:outside", True, "DOMAIN_MISMATCH"),
+        ("invalid_age", "Lab", "file_replay:odom", True, unavailable),
     )
     try:
         ids = {}
@@ -371,6 +374,18 @@ def test_current_body_against_scoped_seekdb(roles, monkeypatch, record_property)
             inventory["observation"]["source"] = source
             inventory["body"]["binding_current"] = bound
             current = _read_current_body(timeout_sec=1)
+            current["raw"] = {"private": "private-sample"}
+            if name == "foreign_body":
+                current["body_id"] = "neighbour"
+            elif name == "foreign_domain":
+                current["evidence_domain"] = "FIXTURE"
+            elif name == "invalid_age":
+                current["age_ms"] = {"nested": "private-sample"}
+            omitted = {
+                "foreign_body": mismatch,
+                "foreign_domain": "CURRENT_BODY_DOMAIN_NOT_ALLOWED",
+                "foreign": mismatch,
+            }.get(name)
             direct = facade.compare_body_history(
                 read, trusted_scope_id="Lab", live_body_state=current, **identity
             )
@@ -378,7 +393,7 @@ def test_current_body_against_scoped_seekdb(roles, monkeypatch, record_property)
             history = direct["historical_body_state"]
             assert history["evidence"]["evidence_id"] == ids["Lab"]
             assert history["usable_for_real_execution"] is False
-            assert (direct["current_body_state"] is None) == (expected == mismatch)
+            assert (direct["current_body_state"] is None) == bool(omitted)
             verdicts = [direct["compatibility"]]
             for selector in ({"action_id": "turn"}, {"episode_search": {}}):
                 query = PhysicalMemoryQuery.model_validate(
@@ -399,8 +414,10 @@ def test_current_body_against_scoped_seekdb(roles, monkeypatch, record_property)
                 assert hit["evidence"]["evidence_id"] == ids["Lab"]
                 assert hit["historical"] is True
                 assert result["authorization_granted"] is hit["usable_for_real_execution"] is False
-                if expected == mismatch:
-                    assert result["expert_status"]["body"] == mismatch
+                assert "private-sample" not in json.dumps([direct, result])
+                assert direct["current_body_state"] == result["current_body"]
+                if omitted:
+                    assert result["expert_status"]["body"] == omitted
                     assert result["current_body"] is None
                     assert "compatibility" not in hit
                     assert source not in json.dumps([result, direct])

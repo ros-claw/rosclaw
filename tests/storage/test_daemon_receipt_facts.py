@@ -184,7 +184,10 @@ def test_body_expert_compares_historical_receipt_to_fresh_state(
     )
     assert report["status"] == "FOUND"
     assert report["compatibility"] == expected
-    assert report["current_body_state"]["body_snapshot_hash"] == live_revision
+    if expected in {"BODY_MISMATCH", "DOMAIN_MISMATCH"}:
+        assert report["current_body_state"] is None
+    else:
+        assert report["current_body_state"]["body_snapshot_hash"] == live_revision
     assert report["historical_body_state"]["body_snapshot_hash"] == "body-old"
     assert report["historical_body_state"]["usable_for_real_execution"] is False
 

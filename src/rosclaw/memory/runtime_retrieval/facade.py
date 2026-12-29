@@ -46,6 +46,7 @@ from .physical import (
     PhysicalMemoryQuery,
     body_in_scope,
     comparable_observation,
+    project_current_body,
     receipt_match,
     retrieve_physical,
 )
@@ -194,13 +195,17 @@ class MemoryRetrievalFacade:
             evidence_domain=evidence_domain,
             expected_fact_sha256=expected_fact_sha256,
         )
+        current = project_current_body(
+            live_body_state,
+            body_id=body_id,
+            trusted_scope_id=trusted_scope_id,
+            allowed_domains=(history["evidence_domain"],),
+        )
         result = {
             "schema_version": "rosclaw.memory-body-history.v1",
             "expert": "body",
             "status": history["status"],
-            "current_body_state": (
-                live_body_state if body_in_scope(live_body_state, trusted_scope_id) else None
-            ),
+            "current_body_state": current.get("value"),
             "historical_body_state": None,
             "compatibility": "HISTORY_UNAVAILABLE",
         }
@@ -208,9 +213,18 @@ class MemoryRetrievalFacade:
             return result
 
         revision = history["value"].get("body_snapshot_hash")
+        compatibility = current["status"]
+        if compatibility == "FOUND":
+            compatibility = self.body_history_compatibility(history, current["value"])
+        elif compatibility == "CURRENT_BODY_DOMAIN_NOT_ALLOWED":
+            compatibility = "DOMAIN_MISMATCH"
+        elif compatibility == "CURRENT_BODY_SCOPE_MISMATCH" and body_in_scope(
+            live_body_state, trusted_scope_id
+        ):
+            compatibility = "BODY_MISMATCH"
         return {
             **result,
-            "compatibility": self.body_history_compatibility(history, live_body_state),
+            "compatibility": compatibility,
             "historical_body_state": {
                 "body_id": body_id,
                 "body_snapshot_hash": revision if isinstance(revision, str) else None,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, wait
 from copy import deepcopy
 from dataclasses import dataclass
@@ -56,15 +56,15 @@ logger = logging.getLogger(__name__)
 _READ_SLOTS = BoundedSemaphore(4)
 _RESERVED_SLOTS = {"body": BoundedSemaphore(2), "powercontext": BoundedSemaphore(2)}
 _LIVE_FIELDS = {
-    "body_id",
-    "body_snapshot_hash",
-    "evidence_domain",
-    "observation_state",
-    "age_ms",
-    "is_stale",
-    "binding_current",
-    "source",
-    "daemon_instance_id",
+    "body_id": str,
+    "body_snapshot_hash": str,
+    "evidence_domain": str,
+    "observation_state": str,
+    "age_ms": int,
+    "is_stale": bool,
+    "binding_current": bool,
+    "source": str,
+    "daemon_instance_id": str,
 }
 
 
@@ -450,22 +450,46 @@ def body_in_scope(value: dict[str, Any], trusted_scope_id: str) -> bool:
     return "scope_id" not in value or value["scope_id"] == trusted_scope_id
 
 
+def project_current_body(
+    value: dict[str, Any],
+    *,
+    body_id: str,
+    trusted_scope_id: str,
+    allowed_domains: Sequence[str],
+) -> dict[str, Any]:
+    """Expose only the requested body's public scalar fields on either read path."""
+    if not isinstance(value, dict) or not value.get("body_id"):
+        return {"status": "CURRENT_BODY_UNAVAILABLE"}
+    if value["body_id"] != body_id or not body_in_scope(value, trusted_scope_id):
+        return {"status": "CURRENT_BODY_SCOPE_MISMATCH"}
+    domain = value.get("evidence_domain")
+    if domain not in (None, "UNKNOWN") and domain not in allowed_domains:
+        return {"status": "CURRENT_BODY_DOMAIN_NOT_ALLOWED"}
+    body: dict[str, Any] = {}
+    valid = value.get("observation_comparable", True) is True
+    for key, expected in _LIVE_FIELDS.items():
+        if key not in value:
+            continue
+        field = value[key]
+        if field is None or type(field) is expected or (expected is str and isinstance(field, str)):
+            body[key] = field
+        else:
+            valid = False
+    body["observation_comparable"] = valid and comparable_observation(body)
+    return {"status": "FOUND", "value": body}
+
+
 def _load_current_body(
     query: PhysicalMemoryQuery,
     trusted_scope_id: str,
     current_body: Callable[[], dict[str, Any]] | None,
 ) -> dict[str, Any]:
-    value = current_body() if current_body is not None else {}
-    if not value.get("body_id"):
-        return {"status": "CURRENT_BODY_UNAVAILABLE"}
-    if value["body_id"] != query.body_id or not body_in_scope(value, trusted_scope_id):
-        return {"status": "CURRENT_BODY_SCOPE_MISMATCH"}
-    domain = value.get("evidence_domain") or "UNKNOWN"
-    if domain != "UNKNOWN" and domain not in query.allowed_domains:
-        return {"status": "CURRENT_BODY_DOMAIN_NOT_ALLOWED"}
-    body = {k: v for k, v in value.items() if k in _LIVE_FIELDS}
-    body["observation_comparable"] = comparable_observation(value)
-    return {"status": "FOUND", "value": body}
+    return project_current_body(
+        current_body() if current_body is not None else {},
+        body_id=query.body_id,
+        trusted_scope_id=trusted_scope_id,
+        allowed_domains=query.allowed_domains,
+    )
 
 
 def receipt_match(
