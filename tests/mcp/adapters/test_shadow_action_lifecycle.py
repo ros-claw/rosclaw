@@ -1042,3 +1042,109 @@ async def test_refused_heartbeat_is_not_a_terminal_receipt(shadow_boundary, monk
     finally:
         released.set()
         await facade.aclose()
+
+
+@pytest.mark.parametrize("shutdown", [
+    "eof", "SIGINT", "SIGTERM", "partial", "inflight", "busy_stdout", "read_resume", "busy_eof", "reader_gone",
+])
+async def test_stdio_disconnect_retires_action_without_waiting_for_stdin(
+    shadow_boundary, tmp_path, shutdown,
+):
+    """Model a host which signals its child while still holding both pipes."""
+    import json
+    import signal
+
+    _, client, released, dispatched = shadow_boundary
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "rosclaw.entrypoint", "mcp", "serve",
+        "--project", str(tmp_path), "--robot-id", "fixture", "--tool-profile", "compat",
+        env={
+            **os.environ,
+            "ROSCLAW_HOME": str(tmp_path / "workspace"),
+            "ROSCLAW_DAEMON_SOCKET": str(client.socket_path),
+        },
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        limit=1024 * 1024,
+    )
+
+    async def send(method, params, request_id=None, *, read_reply=True):
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if request_id is not None:
+            msg["id"] = request_id
+        proc.stdin.write((json.dumps(msg) + "\n").encode())
+        await proc.stdin.drain()
+        if request_id is not None and read_reply:
+            async with asyncio.timeout(20):
+                while True:
+                    data = await proc.stdout.readline()
+                    assert data, proc.returncode
+                    reply = json.loads(data)
+                    if reply.get("id") == request_id:
+                        assert "error" not in reply, reply
+                        return reply["result"]
+
+    try:
+        await send("initialize", {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": {"name": "local-test", "version": "1"},
+        }, 1)
+        await send("notifications/initialized", {})
+        action_id = f"stdio-{shutdown.lower()}"
+        waiting = shutdown == "inflight"
+        result = await send("tools/call", {"name": "request_action", "arguments": {
+            "capability_id": "fixture.shadow", "body_snapshot_hash": "sha256:fixture",
+            "action_id": action_id, "arguments": {}, "wait_timeout_sec": 10 if waiting else 0.02,
+        }}, 2, read_reply=not waiting)
+        async with asyncio.timeout(5):
+            while not dispatched:
+                await asyncio.sleep(0.01)
+        if waiting:
+            ticket = client.get_action_status(action_id)
+        else:
+            assert not result.get("isError"), result
+            ticket = result["structuredContent"]["data"]
+        if shutdown in {"busy_stdout", "busy_eof", "read_resume"}:
+            # Host stops reading after a burst of discovery calls. The child
+            # must not postpone the stop behind a blocked write.
+            proc.stdout._transport.pause_reading()
+            try:
+                for i in range(8):
+                    await send("tools/list", {}, i + 3, read_reply=False)
+                await asyncio.sleep(0.5)
+                if shutdown == "read_resume":
+                    proc.stdout._transport.resume_reading()
+                    async with asyncio.timeout(5):
+                        responses = [json.loads(await proc.stdout.readline()) for _ in range(8)]
+                        assert sorted(r["id"] for r in responses) == list(range(3, 11))
+                        assert all(len(r["result"]["tools"]) > 10 for r in responses)
+            finally:
+                if shutdown == "read_resume":
+                    proc.stdout._transport.resume_reading()
+        assert ticket["action_id"] == action_id, ticket
+        assert not released.is_set() and dispatched == [action_id]
+        if shutdown == "reader_gone":
+            proc.stdout._transport.close()
+            await send("tools/list", {}, 4, read_reply=False)
+        elif shutdown in {"eof", "busy_eof"}:
+            proc.stdin.close()
+        else:
+            if shutdown == "partial":
+                proc.stdin.write(b'{"jsonrpc":')
+                await proc.stdin.drain()
+            proc.send_signal(signal.SIGINT if shutdown == "SIGINT" else signal.SIGTERM)
+        assert await asyncio.to_thread(released.wait, 2), "no stop before EOF or lease expiry"
+        async with asyncio.timeout(5):
+            while proc.returncode is None:
+                await asyncio.sleep(0.02)
+        assert proc.returncode == 0
+        assert client.get_session(ticket["session_id"])["session"]["state"] == "CLOSED"
+        terminal = await asyncio.to_thread(client.wait_for_action, action_id, timeout_sec=2)
+        assert terminal["receipt"]["final_state"] == "ORPHANED"
+        assert dispatched == [action_id]
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+        proc.stdin.close()
+        proc.stdout._transport.resume_reading()
+        await proc.stdout.read()
+        await proc.wait()

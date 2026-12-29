@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+from anyio import CancelScope
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, InputRequiredResult, TextContent, Tool, ToolAnnotations
@@ -41,6 +42,11 @@ def _discovery_schema(schema: dict[str, Any], name: str) -> dict[str, Any]:
 
 class _RosclawMCP(MCPServer):
     compact_discovery = False
+
+    async def run_stdio_async(self) -> None:
+        from rosclaw.mcp.stdio import serve_host
+
+        await serve_host(self._lowlevel_server, super().run_stdio_async)
 
     async def list_tools(self) -> list[Tool]:
         tools = await super().list_tools()
@@ -168,8 +174,6 @@ def build_server(
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer):
-        from anyio import CancelScope
-
         try:
             yield session
         finally:
