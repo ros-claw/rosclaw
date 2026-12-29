@@ -100,7 +100,7 @@ class SenseRuntime(LifecycleMixin):
         if collector_type == "file_replay":
             return FileReplayCollector(
                 replay_path=self.config.replay_path,
-                robot_id=self.robot_id,
+                robot_id=None if self.robot_id == SenseConfig.robot_id else self.robot_id,
             )
         if collector_type == "ros2":
             return ROS2Collector(

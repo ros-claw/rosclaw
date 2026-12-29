@@ -61,6 +61,22 @@ replay as `STATE_PROVENANCE_UNAVAILABLE`, even if transport freshness is good.
 A nonempty replay remains `REPLAY` / `RECORDED` and cannot be used for REAL
 execution.
 
+### Local JSONL replay
+
+Use one closed regular file with one BodyState JSON object per nonblank
+line. A line can contain up to 1 MiB before its newline. A configured robot
+ID must exactly match the row. With the default unbound replay configuration
+each row must supply its own valid robot ID. The reader preserves the original
+clock, including zero. It rejects duplicate keys, non-finite numbers, invalid
+sensor types, missing identity and nested replay provenance.
+
+Repeated collect() calls read the current step. Call step() to advance.
+An invalid or oversized line yields an unavailable sample for that step.
+Blank lines are ignored and the last step wraps to the first. Reopen the
+collector to switch recordings. It refuses symlinks, pipes and changes to
+the active file identity, metadata or current row. This check detects changes
+during local playback and does not authenticate a recording's origin.
+
 ## Mock Scenarios
 
 | Scenario | Description |
