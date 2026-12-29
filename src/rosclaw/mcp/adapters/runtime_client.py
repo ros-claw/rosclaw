@@ -628,8 +628,7 @@ class RuntimeClient:
         try:
             workspace = self._body_workspace()
             manager = BodyRegistryManager(workspace)
-            bodies = manager.list_bodies()
-            stats = manager.stats()
+            bodies, stats = manager.inventory()
             return {
                 "mode": "live",
                 "workspace": str(workspace),
@@ -647,6 +646,7 @@ class RuntimeClient:
         try:
             workspace = self._body_workspace()
             manager = BodyRegistryManager(workspace)
+            revision = manager.revision()
             entry = manager.get_body(body_id)
             if entry is None:
                 self._unavailable(
@@ -656,6 +656,10 @@ class RuntimeClient:
                 )
             resolver = BodyResolver(workspace, body_id=body_id)
             effective = resolver.get_effective_body(recompile_if_stale=False)
+            if manager.revision() != revision:
+                self._unavailable(
+                    "get_body", "Body registry changed during lookup.", code="BODY_READ_FAILED"
+                )
             return {
                 "mode": "live",
                 "body": entry.to_dict(),
@@ -672,10 +676,10 @@ class RuntimeClient:
         try:
             workspace = self._body_workspace()
             manager = BodyRegistryManager(workspace)
-            manager.set_current_body_id(body_id)
+            selected, _ = manager.set_current_body_id(body_id)
             return {
                 "mode": "live",
-                "current_body_id": manager.get_current_body_id(),
+                "current_body_id": selected,
                 "note": "Active body pointer updated; no hardware motion was performed.",
             }
         except Exception as exc:  # noqa: BLE001

@@ -21,7 +21,7 @@ from typing import Any
 import yaml
 
 from rosclaw.body.schema import BodyRegistry as BodyRegistrySchema
-from rosclaw.body.schema import BodyRegistryEntry, _utc_now
+from rosclaw.body.schema import BodyRegistryEntry, EffectiveBody, _utc_now
 from rosclaw.utils.files import read_regular_file
 from rosclaw.utils.yaml import load_unique_yaml
 
@@ -57,26 +57,25 @@ class BodyRegistryManager:
         self.bodies_root = self.workspace / "bodies"
         self.archive_root = self.bodies_root / "_archive"
         self._legacy_body_dir = self.workspace / "body"
-        self._cache: BodyRegistrySchema | None = None
-        self._cache_mtime: int | None = None
 
     # ------------------------------------------------------------------
     # Load / save
     # ------------------------------------------------------------------
-    def load(self) -> BodyRegistrySchema:
-        """Load the registry, auto-migrating legacy workspaces on first read.
+    def revision(self) -> tuple[int, int, int, int] | None:
+        """Identify the registry file around a read that also opens instance files."""
+        try:
+            info = self.registry_path.lstat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns
 
-        The result is cached in memory based on the registry file's mtime so
-        repeated reads in the same manager instance do not re-parse YAML.
-        """
+    def load(self) -> BodyRegistrySchema:
+        """Read one registry snapshot. Atomic replacements can share an mtime."""
         if any(
             p.is_symlink() for p in (self.registry_path, self.bodies_root, self._legacy_body_dir)
         ):
             raise BodyRegistryError("Linked Body registry or body directory")
         if self.registry_path.exists():
-            mtime = self.registry_path.stat().st_mtime_ns
-            if self._cache is not None and self._cache_mtime == mtime:
-                return self._cache
             try:
                 registry = BodyRegistrySchema.from_dict(
                     load_unique_yaml(
@@ -98,36 +97,33 @@ class BodyRegistryManager:
                         raise BodyRegistryError(f"Linked Body directory for {key}")
             except (AttributeError, TypeError, ValueError, OSError, yaml.YAMLError) as exc:
                 raise BodyRegistryError("Cannot read body_registry.yaml") from exc
-            self._cache = registry
-            self._cache_mtime = mtime
-            return self._cache
+            return registry
 
         registry = BodyRegistrySchema()
         if self._legacy_body_dir.exists():
             entry = self._legacy_entry()
             registry.bodies[entry.body_id] = entry
             registry.current_body_id = entry.body_id
-        self._cache = registry
-        self._cache_mtime = None
         return registry
 
     def save(self, registry: BodyRegistrySchema) -> None:
-        """Persist the registry to disk and refresh the in-memory cache."""
+        """Atomically replace the registry on disk."""
         self.registry_path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=self.workspace, prefix=".registry-") as temp:
             tmp = Path(temp) / self.registry_path.name
             with tmp.open("w", encoding="utf-8") as f:
                 yaml.safe_dump(registry.to_dict(), f, sort_keys=False, allow_unicode=True)
             tmp.replace(self.registry_path)
-        self._cache = registry
-        self._cache_mtime = None
 
     # ------------------------------------------------------------------
     # Queries
     # ------------------------------------------------------------------
     def list_bodies(self) -> list[BodyRegistryEntry]:
         """Return all registered bodies, current body first."""
-        registry = self.load()
+        return self._ordered(self.load())
+
+    @staticmethod
+    def _ordered(registry: BodyRegistrySchema) -> list[BodyRegistryEntry]:
         current_id = registry.current_body_id
         bodies = list(registry.bodies.values())
         bodies.sort(key=lambda e: (0 if e.body_id == current_id else 1, e.body_id.lower()))
@@ -135,7 +131,11 @@ class BodyRegistryManager:
 
     def get_current_body_id(self) -> str:
         """Read the active ID without rewriting concurrent registry changes."""
-        registry = self.load()
+        return self.active_id(self.load())
+
+    @staticmethod
+    def active_id(registry: BodyRegistrySchema) -> str:
+        """Check the selection against the same snapshot as its entries."""
         if registry.current_body_id in registry.bodies:
             return registry.current_body_id
         if registry.bodies:
@@ -144,22 +144,23 @@ class BodyRegistryManager:
             )
         return "default"
 
-    def set_current_body_id(self, body_id: str) -> None:
-        """Set the active body ID."""
+    def set_current_body_id(self, body_id: str) -> tuple[str, EffectiveBody]:
+        """Return the selection and validated target committed by this switch."""
         body_id = self._normalize_id(body_id)
         with self.publication() as registry:
             if body_id not in registry.bodies:
                 raise BodyRegistryError(f"Body not found: {body_id}")
-            self._validate_target(body_id)
+            target = self._validate_target(body_id)
             self.save(replace(registry, current_body_id=body_id))
+            return body_id, target
 
-    def _validate_target(self, body_id: str) -> None:
+    def _validate_target(self, body_id: str) -> EffectiveBody:
         from rosclaw.body.resolver import BodyResolver
 
         resolver = BodyResolver(self.workspace, body_id)
         if not resolver.is_linked():
             raise BodyRegistryError(f"Missing instance record for {body_id}")
-        resolver.get_effective_body()
+        return resolver.get_effective_body()
 
     def get_body(self, body_id: str) -> BodyRegistryEntry | None:
         """Look up a single body entry by ID."""
@@ -208,7 +209,9 @@ class BodyRegistryManager:
             tags=tags,
             source=source,
         )
-        return self.load().bodies[result.body_id]
+        if result.registry_entry is None:
+            raise BodyRegistryError("Body was not registered")
+        return result.registry_entry
 
     def _require_unbound(self, body_id: str) -> None:
         instance = self.workspace / "robots" / "instances" / f"{body_id}.yaml"
@@ -322,7 +325,6 @@ class BodyRegistryManager:
         self.workspace.mkdir(parents=True, exist_ok=True)
         with (self.workspace / ".body-registry.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self._cache = None
             yield self.load()
 
     def migrate_legacy_body(self) -> BodyRegistryEntry | None:
@@ -342,7 +344,14 @@ class BodyRegistryManager:
     # ------------------------------------------------------------------
     def stats(self) -> dict[str, Any]:
         """Return a concise statistics dict for CLI display."""
+        return self._stats(self.load())
+
+    def inventory(self) -> tuple[list[BodyRegistryEntry], dict[str, Any]]:
+        """Keep selection, counts and entries on the same registry revision."""
         registry = self.load()
+        return self._ordered(registry), self._stats(registry)
+
+    def _stats(self, registry: BodyRegistrySchema) -> dict[str, Any]:
         by_profile: dict[str, int] = {}
         for entry in registry.bodies.values():
             by_profile[entry.profile_id] = by_profile.get(entry.profile_id, 0) + 1

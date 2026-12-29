@@ -89,3 +89,26 @@ def test_global_hook_instance_is_singleton():
     h1 = get_default_hooks()
     h2 = get_default_hooks()
     assert h1 is h2
+
+
+def test_cli_hook_reports_the_body_validated_at_switch(multi_body_workspace, monkeypatch):
+    from argparse import Namespace
+
+    from rosclaw.body.cli import cmd_body_switch
+    from rosclaw.body.registry import BodyRegistryManager
+
+    received = []
+    hooks = BodySwitchHooks()
+    hooks.subscribe(BodyHookEvent.BODY_ACTIVE_SWITCHED, lambda _, ctx: received.append(ctx))
+    monkeypatch.setattr("rosclaw.body.hooks.get_default_hooks", lambda: hooks)
+    switch = BodyRegistryManager.set_current_body_id
+
+    def change_after_switch(manager, body_id):
+        result = switch(manager, body_id)
+        switch(BodyRegistryManager(multi_body_workspace), "g1-a")
+        return result
+
+    monkeypatch.setattr(BodyRegistryManager, "set_current_body_id", change_after_switch)
+    assert cmd_body_switch(Namespace(workspace=multi_body_workspace, body_id="G1-B")) == 0
+    (event,) = received
+    assert event.new_body.body_instance_id == event.body_instance_id == "g1-b"

@@ -90,7 +90,7 @@ class BodyResolver:
             return entry.body_id, self.workspace / entry.path, False
 
         if has_registry and registry.bodies:
-            current_id = self.registry_manager.get_current_body_id()
+            current_id = self.registry_manager.active_id(registry)
             entry = registry.bodies[current_id]
             if entry.path == "body":
                 return entry.body_id, self.workspace / "body", False

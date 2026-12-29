@@ -518,33 +518,26 @@ def cmd_body_switch(args: argparse.Namespace) -> int:
         old_body = None
 
     try:
-        manager.set_current_body_id(args.body_id)
+        selected, new_body = manager.set_current_body_id(args.body_id)
     except BodyRegistryError as exc:
         print(f"[ROSClaw] {exc}")
         return 1
-
-    new_body: EffectiveBody | None = None
-    try:
-        resolver = BodyResolver(ws)
-        new_body = resolver.get_effective_body(recompile_if_stale=False)
-    except Exception:
-        new_body = None
 
     from rosclaw.body.hooks import get_default_hooks
 
     hooks = get_default_hooks()
     hook_result = hooks.on_active_body_switched(
         workspace=ws,
-        body_instance_id=args.body_id,
+        body_instance_id=selected,
         old_body=old_body,
         new_body=new_body,
         strict=strict,
         reason="rosclaw body switch",
     )
     if not hook_result["success"] and strict:
-        print(f"[ROSClaw] Switched to {args.body_id} but runtime hooks failed")
+        print(f"[ROSClaw] Switched to {selected} but runtime hooks failed")
         return 2
-    print(f"Switched to body: {args.body_id}")
+    print(f"Switched to body: {selected}")
     return 0
 
 
@@ -570,8 +563,7 @@ def cmd_body_list(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace) if args.workspace else None
     ws = workspace or get_rosclaw_home()
     manager = BodyRegistryManager(ws)
-    bodies = manager.list_bodies()
-    stats = manager.stats()
+    bodies, stats = manager.inventory()
 
     if args.json:
         payload = {

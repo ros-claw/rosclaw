@@ -54,6 +54,7 @@ class BodyCreateResult:
     checksum: str
     effective_body_hash: str | None
     created_files: list[Path]
+    registry_entry: BodyRegistryEntry | None = None
 
 
 def _default_installed_components(eurdf: EurdfProfile) -> dict[str, Any]:
@@ -218,6 +219,9 @@ class BodyInstanceService:
             return replace(
                 result,
                 body_dir=body_dir,
+                registry_entry=entry
+                if update_registry and body_dir == self.workspace / entry.path
+                else None,
                 created_files=[body_dir / path.relative_to(stage) for path in result.created_files],
             )
 

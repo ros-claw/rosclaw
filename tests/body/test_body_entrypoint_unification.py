@@ -394,6 +394,57 @@ def test_parallel_registry_creations_preserve_both_entries(tmp_workspace, monkey
     assert set(BodyRegistryManager(tmp_workspace).load().bodies) == {"left", "right"}
 
 
+def test_create_returns_its_own_entry_if_replaced_before_reply(tmp_workspace, monkeypatch):
+    creator = BodyRegistryManager(tmp_workspace)
+    replacement = BodyRegistryManager(tmp_workspace)
+    publish = creator.publish_instance
+
+    def replace_after_commit(*args, **kwargs):
+        path = publish(*args, **kwargs)
+        replacement.create_body("arm", "ur5e", force=True)
+        return path
+
+    monkeypatch.setattr(creator, "publish_instance", replace_after_commit)
+    first = creator.create_body("arm", "unitree-g1", tags=["first"])
+    assert first.profile_id == "unitree-g1"
+    assert first.tags == ["first"]
+    assert creator.get_body("arm").profile_id == "ur5e"
+
+
+def test_registry_replacement_with_equal_mtime_is_visible(tmp_workspace):
+    import os
+
+    reader = BodyRegistryManager(tmp_workspace)
+    reader.create_body("arm", "unitree-g1")
+    assert reader.get_current_body_id() == "arm"
+    stamp = reader.registry_path.stat().st_mtime_ns
+    BodyRegistryManager(tmp_workspace).create_body("gripper", "ur5e")
+    os.utime(reader.registry_path, ns=(stamp, stamp))
+    assert reader.get_current_body_id() == "gripper"
+
+
+def test_current_body_uses_one_registry_snapshot(tmp_workspace, monkeypatch):
+    from rosclaw.body.resolver import BodyResolver
+
+    writer = BodyRegistryManager(tmp_workspace)
+    writer.create_body("arm", "unitree-g1")
+    load = BodyRegistryManager.load
+    reads = []
+
+    def change_after_read(manager):
+        snapshot = load(manager)
+        if manager is not writer:
+            reads.append(snapshot.current_body_id)
+            if len(reads) == 1:
+                writer.create_body("gripper", "ur5e")
+        return snapshot
+
+    monkeypatch.setattr(BodyRegistryManager, "load", change_after_read)
+    assert BodyResolver(tmp_workspace).body_id == "arm"
+    assert reads == ["arm"]
+    assert BodyResolver(tmp_workspace).body_id == "gripper"
+
+
 def test_reading_current_body_does_not_write_compiled_artifacts(tmp_workspace):
     from rosclaw.body.resolver import BodyResolver
 

@@ -110,8 +110,9 @@ def cmd_fleet_stop(args: argparse.Namespace) -> int:
         from rosclaw.body.registry import BodyRegistryManager
 
         registry = BodyRegistryManager(_workspace(args))
-        expected = {body.body_id for body in registry.list_bodies()}
-        registry.get_current_body_id()
+        snapshot = registry.load()
+        registry.active_id(snapshot)
+        expected = set(snapshot.bodies)
         if not expected:
             registry_error = "EMPTY_REGISTRY"
     except Exception:
