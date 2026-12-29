@@ -558,7 +558,7 @@ async def test_host_close_ends_supervision_of_an_accepted_action(shadow_boundary
 
 
 async def test_reconciliation_rejects_different_request_with_same_id(shadow_boundary):
-    facade, client, _released, dispatched = shadow_boundary
+    facade, client, released, dispatched = shadow_boundary
     action, _ = facade._build_action(
         action_id="existing-action",
         capability_id="fixture.shadow",
@@ -574,6 +574,10 @@ async def test_reconciliation_rejects_different_request_with_same_id(shadow_boun
 
     assert error.value.code == "ACTION_ID_CONFLICT"
     assert client.get_action_status(action.action_id)["action_id"] == action.action_id
+    # Admission can precede dispatch. Verify the original action at completion.
+    released.set()
+    terminal = await asyncio.to_thread(client.wait_for_action, action.action_id, timeout_sec=2)
+    assert terminal["receipt"]["final_state"] == "COMPLETED"
     assert dispatched == [action.action_id]
 
 
@@ -1046,6 +1050,7 @@ async def test_refused_heartbeat_is_not_a_terminal_receipt(shadow_boundary, monk
 
 @pytest.mark.parametrize("shutdown", [
     "eof", "SIGINT", "SIGTERM", "partial", "inflight", "busy_stdout", "read_resume", "busy_eof", "reader_gone",
+    "idle_reader_gone",
 ])
 async def test_stdio_disconnect_retires_action_without_waiting_for_stdin(
     shadow_boundary, tmp_path, shutdown,
@@ -1122,9 +1127,10 @@ async def test_stdio_disconnect_retires_action_without_waiting_for_stdin(
                     proc.stdout._transport.resume_reading()
         assert ticket["action_id"] == action_id, ticket
         assert not released.is_set() and dispatched == [action_id]
-        if shutdown == "reader_gone":
+        if shutdown in {"reader_gone", "idle_reader_gone"}:
             proc.stdout._transport.close()
-            await send("tools/list", {}, 4, read_reply=False)
+            if shutdown == "reader_gone":
+                await send("tools/list", {}, 4, read_reply=False)
         elif shutdown in {"eof", "busy_eof"}:
             proc.stdin.close()
         else:

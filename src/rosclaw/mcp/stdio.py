@@ -19,7 +19,9 @@ from anyio import (
     AsyncFile,
     CancelScope,
     ClosedResourceError,
+    create_task_group,
     current_time,
+    sleep,
     wait_readable,
     wait_writable,
 )
@@ -103,6 +105,21 @@ class _HostInput(AsyncFile[str]):
                 pending.extend(part)
 
 
+async def _watch_host_reader(fd: int, scope: CancelScope) -> None:
+    """Stop on peer loss even when the last reply fitted in the pipe."""
+    import select
+
+    if not hasattr(select, "poll"):
+        return
+    watcher = select.poll()
+    # With no requested events poll still reports ERR/HUP/NVAL. In particular,
+    # a full pipe (slow host) is not a disconnect. Never block the event loop.
+    watcher.register(fd, 0)
+    while not watcher.poll(0):
+        await sleep(0.1)
+    scope.cancel()
+
+
 async def serve_host(server: Any, fallback: Callable[[], Awaitable[None]]) -> None:
     """Drive the same MCP session over a cancellable pair of host pipes."""
     # The SDK's default readline runs in a worker thread and cannot be
@@ -124,13 +141,15 @@ async def serve_host(server: Any, fallback: Callable[[], Awaitable[None]]) -> No
             for signum in (signal.SIGINT, signal.SIGTERM):
                 previous[signum] = signal.getsignal(signum)
                 loop.add_signal_handler(signum, scope.cancel)
-            async with stdio_server(
-                stdin=_HostInput(incoming), stdout=_HostOutput(outgoing, scope),
-            ) as (reader, writer):
-                await server.run(reader, writer, server.create_initialization_options())
-                # On EOF the SDK has closed its lifespan. Allow queued writes
-                # to drain, but never wait indefinitely on a departed reader.
-                scope.deadline = current_time() + 1.0
+            async with create_task_group() as monitors:
+                monitors.start_soon(_watch_host_reader, outgoing.fileno(), scope)
+                async with stdio_server(
+                    stdin=_HostInput(incoming), stdout=_HostOutput(outgoing, scope),
+                ) as (reader, writer):
+                    await server.run(reader, writer, server.create_initialization_options())
+                    # On EOF let queued writes drain for at most one second.
+                    scope.deadline = current_time() + 1.0
+                monitors.cancel_scope.cancel()
         finally:
             for signum, handler in previous.items():
                 loop.remove_signal_handler(signum)
