@@ -403,3 +403,112 @@ def test_claims_must_still_match_original_header_fingerprints(tmp_path, capsys, 
     db = InMemoryKnowledgeStore()
     with PracticeFactIngestor(root, seekdb_client=db) as writer:
         assert not writer.ingest_practice(PID).committed and not db.count("episodes")
+
+
+@pytest.mark.parametrize("explicit_path", [False, True])
+@pytest.mark.parametrize("defect", ["header", "events", "timeline_only", "catalog", "missing_index"])
+def test_local_inspection_reads_the_same_committed_recording(tmp_path, capsys, defect, explicit_path):
+    from rosclaw.cli import cmd_practice_show, cmd_practice_validate
+    from tests.practice.recording_fixtures import run_session_with_events
+
+    pid = run_session_with_events(str(tmp_path), [])
+    layout = PracticeLayout(tmp_path)
+    args = SimpleNamespace(
+        episode_id=str(layout.session_dir(pid)) if explicit_path else pid,
+        data_root=str(tmp_path), json=True,
+    )
+    assert cmd_practice_show(args) == 0
+    assert json.loads(capsys.readouterr().out)["outcome"] == "SUCCESS"
+    assert cmd_practice_validate(args) == 0
+    assert json.loads(capsys.readouterr().out)["valid"]
+    path = layout.events_jsonl_path(pid)
+    if defect == "header":
+        header = layout.episode_json_path(pid)
+        header.write_bytes(header.read_bytes() + b"\n")
+    elif defect == "events":
+        path.write_bytes(b" " + path.read_bytes())
+    elif defect == "catalog":
+        # Outstanding WAL pages can legitimately recover a damaged main file.
+        for part in layout.indexes_dir.glob("practice_catalog.sqlite*"):
+            part.unlink()
+        layout.catalog_db_path.write_bytes(b"invalid catalog")
+    elif defect == "missing_index":
+        layout.catalog_db_path.unlink()
+    else:
+        layout.timeline_jsonl_path(pid).write_bytes(path.read_bytes())
+        path.unlink()
+    assert cmd_practice_show(args) == 1
+    assert not capsys.readouterr().out
+    assert cmd_practice_validate(args) == 1
+    assert not json.loads(capsys.readouterr().out)["valid"]
+
+
+@pytest.mark.parametrize("destination", [
+    "exports", "registered", "catalog", "foreign", "target_link", "linked_folder",
+])
+def test_export_location_cannot_replace_evidence(tmp_path, capsys, destination):
+    layout = record(tmp_path, capsys)
+    session = layout.session_dir(PID)
+    output_dir = session / "exports"
+    output = output_dir / "recording.jsonl"
+    if destination == "registered":
+        output = layout.episode_json_path(PID)
+    elif destination == "catalog":
+        output = layout.catalog_db_path
+    elif destination == "foreign":
+        output = layout.events_jsonl_path("another")
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"recorded elsewhere")
+    elif destination == "target_link":
+        output.symlink_to(layout.events_jsonl_path(PID))
+    elif destination == "linked_folder":
+        output_dir.rmdir()
+        output_dir.symlink_to(layout.raw_dir(PID))
+    old = output.read_bytes() if output.exists() else None
+    args = SimpleNamespace(
+        practice_id=PID, episode_id=PID, data_root=layout.data_root, output=output, format="jsonl",
+    )
+    if destination == "exports":
+        assert cmd_practice_export(args) == 0
+        assert output.read_bytes() == layout.events_jsonl_path(PID).read_bytes()
+    else:
+        assert cmd_practice_export(args) == 1
+        if old is None:
+            assert not output.exists()
+        else:
+            assert output.read_bytes() == old
+
+
+@pytest.mark.parametrize("kind", ["parquet", "lerobot"])
+@pytest.mark.parametrize("target", ["recording", "symlink", "hardlink", "index"])
+def test_optional_exporters_protect_recording_before_writing(tmp_path, capsys, kind, target):
+    import os
+
+    pytest.importorskip("pyarrow")
+    from rosclaw.practice.exporters import LeRobotExporter, ParquetExporter
+
+    layout = record(tmp_path, capsys)
+    header = layout.episode_json_path(PID)
+    old = header.read_bytes()
+    root = tmp_path / "destination"
+    if target == "recording":
+        root = layout.raw_dir(PID)
+    elif target == "index":
+        root = layout.indexes_dir
+    else:
+        root.mkdir()
+        leaf = root / "rosclaw_extra.jsonl"
+        if target == "symlink":
+            leaf.symlink_to(header)
+        else:
+            os.link(header, leaf)
+    if kind == "parquet":
+        output = root / "rosclaw_extra.jsonl"
+        writer = ParquetExporter(layout.data_root)
+    else:
+        output = root
+        writer = LeRobotExporter(layout.data_root)
+    with pytest.raises(ValueError, match="export"):
+        writer.export(PID, output_path=output)
+    assert not (root / "data").exists()
+    assert header.read_bytes() == old

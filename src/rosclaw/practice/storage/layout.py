@@ -130,13 +130,16 @@ class PracticeLayout:
 
     def recorded_practice(self, practice_id: str) -> dict[str, Any] | None:
         """Inspect a recording without creating, migrating or starting its writers."""
-        from rosclaw.practice.storage.catalog import PracticeCatalog
+        from rosclaw.practice.storage.catalog import CatalogReadError, PracticeCatalog
 
         path = self.catalog_db_path.absolute()
         if not path.exists() and not path.is_symlink():
             return None
-        with PracticeCatalog.recording_snapshot(self.data_root.absolute(), path) as catalog:
-            return self.snapshot_record(catalog, practice_id)
+        try:
+            with PracticeCatalog.recording_snapshot(self.data_root.absolute(), path) as catalog:
+                return self.snapshot_record(catalog, practice_id)
+        except CatalogReadError as exc:
+            raise ValueError("unable to read recording catalog") from exc
 
     def recorded_events_path(self, practice_id: str) -> Path:
         record = self.recorded_practice(practice_id)
@@ -152,6 +155,25 @@ class PracticeLayout:
                 "events_jsonl_path": str(self.events_jsonl_path(practice_id)),
             }
         return RecordingStream(record)
+
+    def check_export_path(self, practice_id: str, path: Path) -> None:
+        """Keep derived outputs out of raw recordings and their shared indexes."""
+        output = path.absolute()
+        if ".." in output.parts or any(p.is_symlink() for p in (output, *output.parents)):
+            raise ValueError("invalid export path or symbolic link")
+        if output.exists() and not output.is_dir() and (
+            not output.is_file() or output.stat().st_nlink != 1
+        ):
+            raise ValueError("invalid export file or linked destination")
+        if (
+            output.is_relative_to(self.indexes_dir.absolute())
+            or output.is_relative_to(self.fallback_dir.absolute())
+            or (
+                output.is_relative_to(self.sessions_dir.absolute())
+                and not output.is_relative_to(self.session_dir(practice_id).absolute() / "exports")
+            )
+        ):
+            raise ValueError("export would overwrite recording data")
 
     def load_export_events(self, practice_id: str) -> list[dict[str, Any]]:
         stream = self.export_stream(practice_id)

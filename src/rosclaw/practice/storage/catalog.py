@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from rosclaw.practice.schemas import PracticeEventEnvelope
 
 logger = logging.getLogger("rosclaw.practice.storage.catalog")
+CatalogReadError = sqlite3.DatabaseError
 
 
 def validate_recording_commit(

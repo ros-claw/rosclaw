@@ -59,6 +59,7 @@ class ParquetExporter:
         if output_path is None:
             output_path = self._layout.data_root / "datasets" / "parquet" / f"{practice_id}.parquet"
         output_path = Path(output_path)
+        self._layout.check_export_path(practice_id, output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         meta = self._infer_metadata(events)

@@ -398,8 +398,13 @@ class RecordingStream:
             docs.append(self.episode)
         self.identity = validate_recording_scope(practice, [], *docs[1:])
         self.header = practice if practice.get("session_id") else docs[-1]
-        recording_domain(self.header, *docs[1:])
+        self.domain = recording_domain(self.header, *docs[1:])
         self.seal = seals.get("events_jsonl")
+        # A missing catalog cannot turn a recorder session into a loose legacy export.
+        if not practice.get("session_id") and (
+            self.manifest.get("session_id") or self.episode.get("session_id")
+        ):
+            raise RecordingIdentityError("missing recording session in catalog")
         if self.seal and expect_manifest:
             _check_result(practice, self.manifest, self.episode)
             for key, content in raw.items():

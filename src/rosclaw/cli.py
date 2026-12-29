@@ -669,44 +669,50 @@ def cmd_practice_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspection_directory(data_root: Path | str, episode_id: str) -> Path:
+    """Only local read-only inspection accepts explicit session directories."""
+    supplied = Path(episode_id)
+    if supplied.is_absolute() or len(supplied.parts) > 1 or str(episode_id).startswith("./"):
+        if ".." in supplied.parts or not supplied.name:
+            raise ValueError("invalid recording directory")
+        return supplied
+    return PracticeLayout(data_root).session_dir(episode_id)
+
+
+def _inspection_stream(directory: Path) -> RecordingStream:
+    if directory.parent.name == "sessions":
+        return PracticeLayout(directory.parent.parent).export_stream(directory.name)
+    return RecordingStream({
+        "practice_id": directory.name,
+        "events_jsonl_path": str(directory / "raw" / "events.jsonl"),
+    })
+
+
 def cmd_practice_show(args: argparse.Namespace) -> int:
-    """Show practice episode details from the local episode.json."""
+    """Show a recording only after reading its complete canonical stream."""
+    from collections import Counter
+
     practice_id = args.episode_id
     data_root = resolve_practice_data_root(getattr(args, "data_root", None))
-    layout = PracticeLayout(data_root)
-    session_dir = layout.session_dir(practice_id)
-
-    # Support passing a direct path as the episode id.
-    if not session_dir.exists() and Path(practice_id).exists():
-        session_dir = Path(practice_id)
-
-    if not session_dir.exists():
-        print(f"[ROSClaw] Episode '{practice_id}' not found.", file=sys.stderr)
-        return 1
-
-    episode_path = session_dir / "episode.json"
-    if not episode_path.exists():
-        print(f"[ROSClaw] episode.json missing for '{practice_id}'.", file=sys.stderr)
-        return 1
-
     try:
-        episode = json.loads(episode_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        print(f"[ROSClaw] Failed to read episode.json: {exc}", file=sys.stderr)
-        return 1
-
-    events_path = session_dir / "raw" / "events.jsonl"
-    if not events_path.exists():
-        events_path = session_dir / "timeline.jsonl"
-    try:
-        timeline = list(iter_recording_events(events_path)) if events_path.exists() else []
-    except (OSError, ValueError) as exc:
+        session_dir = _inspection_directory(data_root, practice_id)
+        if not session_dir.is_dir():
+            raise ValueError(f"Episode '{practice_id}' not found.")
+        recording = _inspection_stream(session_dir)
+        episode = recording.episode
+        if not episode:
+            raise ValueError(f"episode.json missing for '{practice_id}'.")
+        failures = episode.get("failure_labels", [])
+        if not isinstance(failures, list) or not all(isinstance(f, str) for f in failures):
+            raise ValueError("invalid recording failure labels")
+        counts = Counter(str(ev.get("event_type")) for ev in recording.events())
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         print(f"[ROSClaw] Cannot read recording: {exc}", file=sys.stderr)
         return 1
 
-    camera_frames = sum(1 for ev in timeline if ev.get("event_type") == "rgbd_frame")
-    provider_results = sum(1 for ev in timeline if ev.get("event_type") == "provider.result")
-    sandbox_decisions = sum(1 for ev in timeline if ev.get("event_type") == "decision")
+    camera_frames = counts["rgbd_frame"]
+    provider_results = counts["provider.result"]
+    sandbox_decisions = counts["decision"]
 
     frames_dir = session_dir / "artifacts" / "frames"
     color_artifacts = sorted(frames_dir.glob("color_*.png")) if frames_dir.exists() else []
@@ -721,7 +727,7 @@ def cmd_practice_show(args: argparse.Namespace) -> int:
     print("=" * 60)
     print(f"Outcome:           {episode.get('outcome', 'UNKNOWN')}")
     print(f"Robot:             {episode.get('robot_id', 'UNKNOWN')}")
-    print(f"Events:            {episode.get('event_count', len(timeline))}")
+    print(f"Events:            {episode.get('event_count', counts.total())}")
     print(f"Camera frames:     {camera_frames}")
     print(f"Provider results:  {provider_results}")
     print(f"Sandbox decisions: {sandbox_decisions}")
@@ -734,8 +740,8 @@ def cmd_practice_show(args: argparse.Namespace) -> int:
         print(f"  depth: {depth_artifacts[0].relative_to(session_dir)}")
     else:
         print("  depth: (none)")
-    if episode.get("failure_labels"):
-        print(f"Failure labels:    {', '.join(episode['failure_labels'])}")
+    if failures:
+        print(f"Failure labels:    {', '.join(failures)}")
     print("=" * 60)
     return 0
 
@@ -802,10 +808,8 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
 
             recording = layout.export_stream(practice_id)
             output = Path(out_path).absolute() if out_path else None
-            if output and (output.is_symlink() or output.resolve().is_relative_to(
-                recording.path.resolve().parent.parent
-            )):
-                raise ValueError("export would overwrite recording data")
+            if output:
+                layout.check_export_path(practice_id, output)
             # Stage stdout too. A conflicting last frame invalidates the whole export.
             with TemporaryDirectory(dir=output.parent if output else None) as folder:
                 staged = Path(folder) / "events.jsonl"
@@ -1036,12 +1040,7 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
     An optional legacy timeline contributes diagnostics only. In strict
     mode the episode must contain camera, provider, and sandbox events.
     """
-    from rosclaw.practice.storage.events import (
-        read_recording_manifest,
-        validate_recording_domain,
-        validate_recording_scope,
-    )
-    from rosclaw.utils.files import read_json_object
+    from rosclaw.practice.storage.events import recording_outcome
 
     data_root = resolve_practice_data_root(getattr(args, "data_root", None))
     episode_id = args.episode_id
@@ -1051,15 +1050,7 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
     checks: dict[str, Any] = {}
     session_dir = None
     try:
-        # Only this local, read-only command accepts an explicit directory.
-        # Ingest, write and export continue to accept bounded IDs exclusively.
-        supplied = Path(episode_id)
-        if supplied.is_absolute() or len(supplied.parts) > 1 or str(episode_id).startswith("./"):
-            if ".." in supplied.parts or not supplied.name:
-                raise ValueError("invalid recording directory")
-            session_dir = supplied
-        else:
-            session_dir = PracticeLayout(data_root).session_dir(episode_id)
+        session_dir = _inspection_directory(data_root, episode_id)
         if not session_dir.is_dir():
             errors.append(f"session directory not found: {session_dir}")
     except (ValueError, TypeError, OSError) as exc:
@@ -1086,33 +1077,20 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
     checks["events_jsonl_exists"] = events_path.exists()
     checks["timeline_jsonl_exists"] = timeline_path.exists()
 
-    if not episode_path.exists():
-        errors.append(f"missing episode.json: {episode_path}")
-        episode: dict[str, Any] = {}
-    else:
-        try:
-            episode = read_json_object(episode_path)
-        except (ValueError, OSError, RecursionError) as exc:
-            errors.append(f"failed to parse episode.json: {exc}")
-            episode = {}
+    for path in (episode_path, manifest_path, events_path):
+        if not path.exists():
+            errors.append(f"missing {path.name}: {path}")
 
-    manifest = {}
-    try:
-        manifest = read_recording_manifest(manifest_path)
-    except FileNotFoundError:
-        errors.append(f"missing manifest.yaml: {manifest_path}")
-    except (ValueError, OSError, RecursionError) as exc:
-        errors.append(f"failed to parse manifest.yaml: {exc}")
-
+    episode: dict[str, Any] = {}
     events: list[dict[str, Any]] = []
     try:
-        events = list(iter_recording_events(events_path))
-        validate_recording_scope(episode, events, manifest, {"practice_id": session_dir.name})
-        checks["evidence_domain"] = validate_recording_domain(episode, events, manifest)
-    except FileNotFoundError:
-        errors.append(f"missing events.jsonl: {events_path}")
+        recording = _inspection_stream(session_dir)
+        events = list(recording.events())
+        episode = recording.episode
+        checks["evidence_domain"] = recording.domain
+        checks["sealed"] = recording.seal is not None
     except (ValueError, OSError, RecursionError) as exc:
-        errors.append(f"failed to parse events.jsonl: {exc}")
+        errors.append(f"failed to validate recording: {exc}")
 
     # The deprecated timeline is diagnostic only. A stale copy must never
     # establish that a required event occurred in the canonical recording.
@@ -1131,17 +1109,13 @@ def cmd_practice_validate(args: argparse.Namespace) -> int:
     checks["timeline_count"] = timeline_count
     if not events:
         errors.append("episode contains zero events")
-    for header in (episode, manifest):
-        count = header.get("event_count")
-        if count is not None and (type(count) is not int or count != len(events)):
-            errors.append("recording event count mismatch")
-            break
-
     outcome = episode.get("outcome", "UNKNOWN")
     checks["outcome"] = outcome
-    if outcome == "FAILED":
+    if not isinstance(outcome, str):
+        errors.append("invalid episode outcome")
+    elif recording_outcome(outcome) == "failure":
         errors.append(f"episode outcome is FAILED: {episode.get('failure_labels', [])}")
-    elif outcome != "SUCCESS":
+    elif recording_outcome(outcome) != "success":
         warnings.append(f"episode outcome is not SUCCESS: {outcome}")
 
     def labels(key: str) -> set[str]:

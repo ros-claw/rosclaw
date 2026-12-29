@@ -74,6 +74,14 @@ class LeRobotExporter:
         output_path = Path(output_path)
         data_dir = output_path / "data"
         meta_dir = output_path / "meta"
+        # Check the entire dataset before writing its first table. In particular,
+        # the last metadata file must not link back to an original recording.
+        for leaf in (
+            data_dir / "observation.state.parquet", data_dir / "action.parquet",
+            data_dir / "episode_index.parquet", data_dir / "timestamp.parquet",
+            output_path / "rosclaw_extra.jsonl", meta_dir / "info.json", meta_dir / "tasks.jsonl",
+        ):
+            self._layout.check_export_path(practice_id, leaf)
         data_dir.mkdir(parents=True, exist_ok=True)
         meta_dir.mkdir(parents=True, exist_ok=True)
 
