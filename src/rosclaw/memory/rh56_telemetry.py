@@ -7,11 +7,11 @@ import math
 from bisect import bisect_right
 from decimal import Decimal
 from operator import itemgetter
-from typing import Any
+from typing import Any, TypeGuard
 
 from rosclaw.practice.storage.events import RecordingIdentityError
 
-from .types import recording_time
+from .types import recording_time_ns
 
 _BODIES = {"rh56_left_01": "left", "rh56_right_01": "right"}
 
@@ -26,7 +26,7 @@ def payload_of(event: dict[str, Any]) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def finite_number(value: Any) -> bool:
+def finite_number(value: Any) -> TypeGuard[float]:
     if type(value) not in (int, float):
         return False
     try:
@@ -130,16 +130,9 @@ def _frame_budget_ns() -> int:
 
 def available_ns(event: dict[str, Any]) -> int:
     """Last explicitly recorded time. Source and receive precede persistence."""
-    ns = event.get("timestamp_ns")
-    if type(ns) is not int or not 0 <= ns < 2**64:
+    ns = recording_time_ns(event)
+    if ns is None or event.get("timestamp_ns") is None:
         raise RecordingIdentityError("invalid recorder timestamp_ns")
-    if event.get("timestamp_utc") is not None:
-        from rosclaw.contracts.common import fact_time_key
-        from rosclaw.practice.schemas import utc_from_ns
-
-        utc = event["timestamp_utc"]
-        if not isinstance(utc, str) or fact_time_key(utc) != fact_time_key(utc_from_ns(ns)):
-            raise RecordingIdentityError("conflicting recorder timestamp_utc")
     source = event.get("source_timestamp_ns")
     if source is not None and (type(source) is not int or not 0 <= source <= ns):
         raise RecordingIdentityError("invalid source_timestamp_ns")
@@ -160,10 +153,23 @@ def available_ns(event: dict[str, Any]) -> int:
     return persisted
 
 
+def _check_clock_epochs(events: list[dict[str, Any]], kinds: set[str]) -> None:
+    """Numeric instants in different source epochs cannot be joined."""
+    clock = None
+    for event in events:
+        if event.get("event_type") not in kinds or event.get("clock_id") is None:
+            continue
+        current = event["clock_id"], event.get("clock_epoch")
+        if clock is not None and clock != current:
+            raise RecordingIdentityError("mixed RH56 clock_id or clock_epoch")
+        clock = current
+
+
 class HandTemperatures:
     """Index observations once, never admitting a later sample as evidence."""
 
     def __init__(self, events: list[dict[str, Any]]):
+        _check_clock_epochs(events, {"health_check", "rps.gesture.executed", "rps.stress.round.resolved"})
         self._series: dict[str, list[tuple[int, float | None, int, int]]] = {
             "left": [],
             "right": [],
@@ -175,17 +181,12 @@ class HandTemperatures:
                 continue
             payload = payload_of(event)
             hands = health_hands(event)
-            ns = event.get("timestamp_ns")
-            if ns is not None and (not finite_number(ns) or ns < 0):
-                continue
-            timestamp = recording_time(event)
-            # Some relative-clock logs explicitly start at zero. Missing
-            # timestamps also decode as zero and must stay unobserved.
-            if timestamp <= 0 and not (ns == 0 and payload.get("runtime_s") == 0):
+            timestamp = recording_time_ns(event)
+            if timestamp is None or (timestamp == 0 and payload.get("runtime_s") != 0):
                 continue
             for hand in hands:
                 capture = tracks[hand].observe(event)
-                available = available_ns(event) if ns is not None else seconds_ns(timestamp)
+                available = available_ns(event) if event.get("timestamp_ns") is not None else timestamp
                 observed = capture.get("source_timestamp_ns", available) - capture.get(
                     "sync_error_ns", 0
                 )
@@ -199,11 +200,19 @@ class HandTemperatures:
     ) -> float | None:
         if not hand or not finite_number(timestamp) or timestamp <= 0:
             return None
+        return self._at_ns(hand, seconds_ns(timestamp), before)
+
+    def at_event(self, hand: str | None, event: dict[str, Any]) -> float | None:
+        stamp = recording_time_ns(event)
+        if not hand or stamp is None or stamp == 0:
+            return None
+        return self._at_ns(hand, stamp, event)
+
+    def _at_ns(self, hand: str, at_ns: int, before: dict[str, Any] | None) -> float | None:
         rows = self._series.get(hand, [])
         stop = len(rows)
         if before is not None:
             stop = bisect_right(rows, self._order[id(before)], key=itemgetter(3))
-        at_ns = seconds_ns(timestamp)
         index = bisect_right(rows, at_ns, hi=stop, key=itemgetter(0))
         if not index:
             return None
@@ -243,7 +252,7 @@ def declared_hand(*sources: dict[str, Any]) -> str | None:
             and body not in _BODIES
         ):
             raise RecordingIdentityError("unrecognized RH56 telemetry body")
-        for value in (source.get("hand"), source.get("robot_hand"), _BODIES.get(body)):
+        for value in (source.get("hand"), source.get("robot_hand"), _BODIES.get(body or "")):
             if value is None:
                 continue
             if value not in ("left", "right") or side not in (None, value):
@@ -275,11 +284,14 @@ class RoundLinks:
     """Explicit round IDs take priority. Only a unique time window can fill an absent ID."""
 
     def __init__(self, events: list[dict[str, Any]], body_id: str | None = None):
+        _check_clock_epochs(events, {
+            "rps.stress.round.started", "rps.stress.round.resolved", "rps.gesture.executed",
+        })
         self.gestures: dict[str | None, list[dict[str, Any]]] = {}
         self._sides: dict[str, set[str]] = {}
         self._body_id = body_id
-        starts: dict[str, float] = {}
-        ends: dict[str, float] = {}
+        starts: dict[str, int] = {}
+        ends: dict[str, int] = {}
         gestures = []
         for event in events:
             kind = event.get("event_type")
@@ -294,7 +306,8 @@ class RoundLinks:
             times = starts if kind == "rps.stress.round.started" else ends
             if key in times:
                 raise RecordingIdentityError("duplicate round boundary")
-            times[key] = recording_time(event)
+            stamp = recording_time_ns(event)
+            times[key] = -1 if stamp is None else stamp
             if side:
                 self._sides.setdefault(key, set()).add(side)
         if any(len(sides) > 1 for sides in self._sides.values()):
@@ -304,18 +317,17 @@ class RoundLinks:
         # For each prefix keep the latest two ends. A time belongs to
         # exactly one window iff only the largest end still covers it.
         windows = sorted(
-            (start, key) for key, start in starts.items() if key in ends and 0 < start <= ends[key]
+            (start, key) for key, start in starts.items() if key in ends and 0 <= start <= ends[key]
         )
-        owners: list[list[tuple[float, str]]] = []
-        active: list[tuple[float, str]] = []
+        owners: list[list[tuple[int, str]]] = []
+        active: list[tuple[int, str]] = []
         for _, key in windows:
             active = sorted([*active, (ends[key], key)], reverse=True)[:2]
             owners.append(active)
         for gesture in gestures:
             key = round_key(gesture)
             side = event_hand(gesture, body_id=body_id)
-            if key is None and windows:
-                stamp = recording_time(gesture)
+            if key is None and windows and (stamp := recording_time_ns(gesture)) is not None:
                 idx = bisect_right(windows, stamp, key=itemgetter(0)) - 1
                 if idx >= 0:
                     (end, owner), *other = owners[idx]
@@ -368,7 +380,10 @@ class VerificationFrames:
             if round_key(event) not in (None, key) or declared_hand(meta, payload) != hand:
                 raise RecordingIdentityError("conflicting verification round IDs")
             event_id, frame_id = event.get("event_id"), payload.get("frame_id")
-            if not all(isinstance(value, str) and value.strip() for value in (event_id, frame_id)):
+            if not (
+                isinstance(event_id, str) and event_id.strip()
+                and isinstance(frame_id, str) and frame_id.strip()
+            ):
                 continue
             if key in self._frames or event_id in event_ids or frame_id in frame_ids:
                 raise RecordingIdentityError("ambiguous RH56 verification frame")
@@ -459,7 +474,8 @@ class VerificationFrames:
             if (
                 name not in RS485_ACTUATOR_ORDER
                 or not finite_number(error)
-                or not all(finite_number(v) and low <= v <= high for v in (target, actual))
+                or not finite_number(target) or not low <= target <= high
+                or not finite_number(actual) or not low <= actual <= high
                 or target - actual != error
             ):
                 return None, report

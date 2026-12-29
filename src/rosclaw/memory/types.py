@@ -10,7 +10,6 @@ import hashlib
 import json
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 
 
 @dataclass
@@ -185,13 +184,27 @@ def camera_artifacts(episode_id: str | None, frame_id: str, payload: dict) -> li
     return refs
 
 
-def recording_time(event: dict) -> float:
-    """Use the recorded clock, leaving an unknown epoch explicit for the caller."""
-    ns = event.get("timestamp_ns")
-    if isinstance(ns, (float, int)) and not isinstance(ns, bool) and ns > 0:
-        return ns / 1e9
+def recording_time_ns(event: dict) -> int | None:
+    """Read an exact recorder instant. Omitted times cannot place an event in a window."""
+    ns, utc = event.get("timestamp_ns"), event.get("timestamp_utc")
+    if ns is not None and (type(ns) is not int or not 0 <= ns < 2**64):
+        return None
+    if utc is None:
+        return ns
+    from rosclaw.practice.schemas import utc_to_ns
+    from rosclaw.practice.storage.events import RecordingIdentityError
+
     try:
-        stamp = datetime.fromisoformat(str(event.get("timestamp_utc")).replace("Z", "+00:00"))
-    except ValueError:
-        return 0.0
-    return stamp.timestamp() if stamp.tzinfo is not None else 0.0
+        clock = utc_to_ns(utc)
+    except (ValueError, TypeError) as exc:
+        if ns is None:
+            return None
+        raise RecordingIdentityError("invalid recorder timestamp_utc") from exc
+    if ns is not None and clock != ns:
+        raise RecordingIdentityError("conflicting recorder timestamp_utc")
+    return clock if 0 <= clock < 2**64 else None
+
+
+def recording_time(event: dict) -> float | None:
+    ns = recording_time_ns(event)
+    return None if ns is None else ns / 1_000_000_000

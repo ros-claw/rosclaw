@@ -52,14 +52,15 @@ def prepare_episode(
     digest = hasher.hexdigest()
     artifacts = []
     events = []
-    event_time = 0.0
+    event_time = None
     for index, event in enumerate(evidence.events):
         if any(
             event.get(k) and episode.get(k) and event[k] != episode[k]
             for k in ("episode_id", "robot_id", "body_id")
         ):
             raise ValueError("event identity conflicts with the recording")
-        event_time = recording_time(event) or event_time
+        if (observed := recording_time(event)) is not None:
+            event_time = observed
         payload = event.get("payload")
         if isinstance(payload, dict):
             for ref in camera_artifacts(episode_id, str(index), payload):
@@ -103,12 +104,15 @@ def prepare_episode(
         "id": episode_id,
         "event_type": "practice_episode",
         "robot_id": robot_id,
-        "timestamp": item.event_time,
+        # The legacy summary table requires a numeric sort key. Preserve
+        # the missing measurement explicitly across migration and readback.
+        "timestamp": item.event_time if item.event_time is not None else 0.0,
         "instruction": title,
         "outcome": outcome,
         "tags": tags,
         "duration_sec": duration / 1000 if isinstance(duration, (int, float)) else 0.0,
         "metadata": {
+            "event_time_observed": item.event_time is not None,
             "episode": {
                 key: episode[key]
                 for key in (

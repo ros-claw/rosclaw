@@ -33,6 +33,7 @@ from rosclaw.memory.rh56_telemetry import (
 from rosclaw.memory.rh56_telemetry import payload_of as _payload
 from rosclaw.memory.rh56_telemetry import round_key as _round_key
 from rosclaw.memory.types import recording_time as _event_time
+from rosclaw.memory.types import recording_time_ns
 
 from .base import TaskDistillationAdapter
 
@@ -107,7 +108,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                             ),
                             round_id=round_id,
                             round_index=_round_index(round_id),
-                            temperature=temperatures.at(hand, _event_time(gesture_event), before=gesture_event),
+                            temperature=temperatures.at_event(hand, gesture_event),
                             evidence=[event.get("event_id"), gesture_event.get("event_id")],
                             source_event=gesture_event,
                         )
@@ -129,7 +130,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         ),
                         round_id=round_id,
                         round_index=_round_index(round_id),
-                        temperature=temperatures.at(hand, _event_time(event), before=event),
+                        temperature=temperatures.at_event(hand, event),
                         evidence=[event.get("event_id")],
                         source_event=event,
                     )
@@ -160,7 +161,7 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                         failure_reason=payload.get("failure_reason") or "unverified",
                         round_id=round_id,
                         round_index=_round_index(round_id),
-                        temperature=temperatures.at(hand, _event_time(event), before=event),
+                        temperature=temperatures.at_event(hand, event),
                         evidence=[event.get("event_id")],
                         source_event=event,
                     )
@@ -237,19 +238,22 @@ class Rh56RpsAdapter(TaskDistillationAdapter):
                 continue
             # Never mix relative runtime and epoch clocks. A reset or zero
             # duration cannot establish a rate.
-            if all(finite_number(t) and t >= 0 for _, _, t in series):
-                times = [t for _, _, t in series]
-            else:
-                times = [_event_time(e) for e, _, _ in series]
-                if not all(finite_number(t) and t > 0 for t in times):
+            times = [t for _, _, t in series if finite_number(t) and t >= 0]
+            unit = 1
+            if len(times) != len(series):
+                times = [
+                    t for e, _, _ in series if (t := recording_time_ns(e)) is not None
+                ]
+                if len(times) != len(series):
                     continue
+                unit = 1_000_000_000
             if times[-1] <= times[0] or any(b < a for a, b in zip(times, times[1:], strict=False)):
                 continue
             temps = [temp for _, temp, _ in series]
             temp0, temp1 = temps[0], temps[-1]
             first_id, last_id = series[0][0].get("event_id"), series[-1][0].get("event_id")
             delta = temp1 - temp0
-            minutes = (times[-1] - times[0]) / 60.0
+            minutes = (times[-1] - times[0]) / (60.0 * unit)
             first_fail_temp = invalid_temps.get(side)
             correlation = (
                 "observed_correlation"
@@ -393,7 +397,7 @@ def _invalid_temperatures(events: list[dict[str, Any]], body_id: str | None) -> 
             hand = event_hand(source, body_id=body_id) if failed else links.hand(event)
             if not hand or hand in out:
                 continue
-            temp = temperatures.at(hand, _event_time(source), before=source)
+            temp = temperatures.at_event(hand, source)
             if temp is not None:
                 out[hand] = temp
     return out

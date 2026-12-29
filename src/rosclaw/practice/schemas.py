@@ -41,6 +41,12 @@ def datetime_to_ns(instant: datetime) -> int:
     return ((delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1000
 
 
+def utc_to_ns(value: str) -> int:
+    """Normalize a recorded UTC instant without rounding away nanoseconds."""
+    stamp, fraction = fact_time_key(value).split(".")
+    return datetime_to_ns(datetime.fromisoformat(stamp)) + int(fraction)
+
+
 class PracticeCaptureMetadata(BaseModel):
     """Optional producer evidence. Null fields have no recorded value.
 
@@ -125,8 +131,7 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
 
     def utc_nanoseconds(self) -> int:
         """Read the envelope UTC clock without rounding to microseconds."""
-        stamp, fraction = fact_time_key(self.timestamp_utc).split(".")
-        return datetime_to_ns(datetime.fromisoformat(stamp)) + int(fraction)
+        return utc_to_ns(self.timestamp_utc)
 
 
 # ---------------------------------------------------------------------------

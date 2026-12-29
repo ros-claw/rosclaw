@@ -209,3 +209,20 @@ def test_existing_experience_id_blocks_import_without_overwriting(tmp_path):
     assert mem.ingest_episode("ep", tmp_path)["status"] == "error"
     assert mem.get_experience("ep")["instruction"] == "preserve"
     assert mem.seekdb_client.count("memory_items") == 0
+
+
+@pytest.mark.parametrize("times,expected", [([], None), ([None, None], None), ([30, 0], 0.0), ([30, None], 30.0)])
+def test_ingest_preserves_missing_and_zero_timestamps(tmp_path, times, expected):
+    from rosclaw.memory.ingest import prepare_episode
+    from rosclaw.practice.evidence import load_episode_evidence
+
+    _make_episode(tmp_path, "ep")
+    evidence = load_episode_evidence("ep", tmp_path)
+    evidence.events = [
+        {"event_id": f"e{i}", "timestamp_ns": stamp * 10**9 if stamp is not None else None}
+        for i, stamp in enumerate(times)
+    ]
+    memory, summary, _ = prepare_episode(evidence, "d405_lab_01")
+    assert memory.event_time == expected
+    assert summary["timestamp"] == (expected or 0.0)
+    assert summary["metadata"]["event_time_observed"] is (expected is not None)

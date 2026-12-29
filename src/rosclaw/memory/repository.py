@@ -612,7 +612,11 @@ class MemoryRepository:
                     title=instruction[:120],
                     document="\n".join(document_parts),
                     outcome=outcome or None,
-                    event_time=float(row["timestamp"]),
+                    event_time=(
+                        None if isinstance(row.get("metadata"), dict)
+                        and row["metadata"].get("event_time_observed") is False
+                        else float(row["timestamp"])
+                    ),
                     evidence_refs=[row["id"]],
                     tags=["migrated", "experience_graph"],
                     metadata={"legacy_id": row.get("id"), "event_type": row.get("event_type")},

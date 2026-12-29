@@ -401,3 +401,19 @@ def test_migration_separates_success_and_partial_outcomes_with_matching_text(rep
     assert {i.outcome: i.evidence_refs for i in repo.query()} == {
         "success": ["success"], "partial": ["partial"],
     }
+
+
+def test_migration_keeps_unknown_legacy_sort_key_separate_from_epoch_zero():
+    from rosclaw.memory.retrieval import MemoryQuery
+    from rosclaw.memory.seekdb_client import InMemoryStructuredStore
+
+    store = InMemoryStructuredStore()
+    store.connect()
+    for key, observed in [("no-clock", False), ("zero", True)]:
+        store.insert("experience_graph", {
+            "id": key, "robot_id": "r", "timestamp": 0, "instruction": key,
+            "event_type": "practice_episode", "metadata": {"event_time_observed": observed},
+        })
+    repo = MemoryRepository(store)
+    assert repo.migrate_experience_graph()["migrated"] == 2
+    assert [i.title for i in repo.candidates(MemoryQuery(time_range=(0, 0)))] == ["zero"]

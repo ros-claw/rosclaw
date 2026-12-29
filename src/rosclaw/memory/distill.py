@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,11 +83,6 @@ def load_session_events(session_dir: str | Path) -> tuple[SessionContext, list[d
     return SessionContext(**identity), events
 
 
-def _event_time(event: dict[str, Any]) -> float:
-    """Evidence time of an event in epoch seconds (fallback: now)."""
-    return recording_time(event) or time.time()
-
-
 def _gesture_failed(payload: dict[str, Any]) -> bool:
     """Only explicit negative status is failure evidence."""
     return payload.get("verified") is False or payload.get("command_success") is False
@@ -139,7 +133,7 @@ def extract_episode_memory(
             evidence_refs=[eid for eid in evidence if eid],
             tags=["episode", "distilled"],
             metadata={"window": [first_ts, last_ts], "event_count": len(events)},
-            event_time=_event_time(events[-1]),
+            event_time=recording_time(events[-1]),
         )
     ]
 
@@ -182,7 +176,7 @@ def extract_failure_memories(
                     importance=0.7,
                     evidence_refs=[event_id] if event_id else [],
                     tags=["failure", "gesture", hand, gesture],
-                    event_time=_event_time(event),
+                    event_time=recording_time(event),
                 )
             )
         elif event_type in {"runtime.error", "serial.fault", "camera.wedge"}:
@@ -202,7 +196,7 @@ def extract_failure_memories(
                     importance=0.8,
                     evidence_refs=[event_id] if event_id else [],
                     tags=["failure", event_type],
-                    event_time=_event_time(event),
+                    event_time=recording_time(event),
                 )
             )
     return memories
@@ -252,7 +246,7 @@ def extract_body_memories(
                         importance=min(0.5 + abs(rise) / 50.0, 0.9),
                         evidence_refs=[eid for eid in (first_id, last_id) if eid],
                         tags=["body", "thermal", side],
-                        event_time=_event_time(telemetry[-1]),
+                        event_time=recording_time(telemetry[-1]),
                     )
                 )
         if error_events:
@@ -274,7 +268,7 @@ def extract_body_memories(
                     importance=0.7,
                     evidence_refs=[eid for eid in error_events[:5] if eid],
                     tags=["body", "error_register", side],
-                    event_time=_event_time(telemetry[-1]),
+                    event_time=recording_time(telemetry[-1]),
                 )
             )
     return memories
@@ -313,7 +307,7 @@ def extract_intervention_memories(
                 importance=0.8 if success is not False else 0.9,
                 evidence_refs=[event_id] if event_id else [],
                 tags=["intervention", event_type],
-                event_time=_event_time(event),
+                event_time=recording_time(event),
             )
         )
     return memories
@@ -325,6 +319,7 @@ def extract_skill_memories(
     """Skill memory: per-gesture success rates across the session."""
     stats: dict[str, dict[str, int]] = {}
     evidence: dict[str, list[str]] = {}
+    latest: dict[str, float] = {}
     for event in events:
         if not event.get("event_type", "").endswith("gesture.executed"):
             continue
@@ -332,6 +327,8 @@ def extract_skill_memories(
         gesture = payload.get("gesture_name")
         if not gesture:
             continue
+        if (stamp := recording_time(event)) is not None:
+            latest[gesture] = max(stamp, latest.get(gesture, stamp))
         ok = bool(payload.get("command_success") and payload.get("verified") is not False)
         bucket = stats.setdefault(gesture, {"success": 0, "failure": 0})
         bucket["success" if ok else "failure"] += 1
@@ -363,14 +360,7 @@ def extract_skill_memories(
                 importance=0.5 + abs(rate - 0.5),
                 evidence_refs=evidence.get(gesture, [])[:5],
                 tags=["skill", gesture],
-                event_time=max(
-                    (
-                        _event_time(e)
-                        for e in events
-                        if (e.get("payload") or {}).get("gesture_name") == gesture
-                    ),
-                    default=time.time(),
-                ),
+                event_time=latest.get(gesture),
             )
         )
     return memories

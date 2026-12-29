@@ -529,3 +529,61 @@ def test_non_unique_windows_against_exhaustive_recording_reference():
     assert {
         g["timestamp_ns"] // 10**9: k for k, group in links.gestures.items() for g in group
     } == expected
+
+
+def test_adjacent_rounds_and_gesture_inside_one_float_tick_keep_their_owners():
+    from rosclaw.memory.rh56_telemetry import RoundLinks
+    from rosclaw.practice.schemas import utc_from_ns
+
+    for origin in (0, 1_790_000_000_000_000_000):
+        rows = []
+        for key, start, end in [("first", 0, 3), ("next", 5, 8)]:
+            for kind, ns in [("started", start), ("resolved", end)]:
+                rows.append({
+                    "event_type": f"rps.stress.round.{kind}", "payload": {"round_id": key},
+                    "timestamp_ns": origin + ns,
+                })
+        for offset in range(10):
+            item = _gesture_event("unused", "left", "rock", False)
+            del item["payload"]["round_id"]
+            del item["timestamp_ns"]
+            item.update(timestamp_utc=utc_from_ns(origin + offset), event_id=str(offset))
+            rows.append(item)
+        links = RoundLinks(rows)
+        assert {key: [e["event_id"] for e in group] for key, group in links.gestures.items()} == {
+            "first": list("0123"), None: list("49"), "next": list("5678"),
+        }
+
+
+def test_temperature_lookup_cannot_gain_or_lose_a_sample_to_float_rounding():
+    origin = 1_790_000_000_000_000_000
+    for delta, expected in [(-1, None), (0, 38), (1, 38), (20_000_000_000, 38), (20_000_000_001, None)]:
+        stamp = origin + 1
+        health = {**_health("right", 38, 1), "timestamp_ns": stamp}
+        end = _round_event("r", "invalid", "joint_not_reached")
+        end["payload"]["round"]["robot_hand"] = "right"
+        end["timestamp_ns"] = stamp + delta
+        [failure] = Rh56RpsAdapter().extract_failures(_ctx(), [health, end])
+        assert failure.metadata.get("temperature_c") == expected
+
+
+def test_different_capture_epochs_must_not_share_a_round_or_temperature():
+    import pytest
+
+    from rosclaw.memory.rh56_telemetry import RoundLinks
+    from rosclaw.practice.storage.events import RecordingIdentityError
+
+    def clocked(row, epoch):
+        return {
+            **row, "clock_id": "utc", "clock_epoch": epoch,
+            "source_timestamp_ns": row["timestamp_ns"], "stream_id": row["event_type"],
+        }
+
+    end = _round_event("r", "invalid", "joint_not_reached")
+    end["payload"]["round"]["robot_hand"] = "right"
+    health = _health("right", 38, 1)
+    with pytest.raises(RecordingIdentityError, match="clock_epoch"):
+        Rh56RpsAdapter().extract_failures(_ctx(), [clocked(health, 1), clocked(end, 2)])
+    start = {"event_type": "rps.stress.round.started", "round_id": "r", "timestamp_ns": 1}
+    with pytest.raises(RecordingIdentityError, match="clock_epoch"):
+        RoundLinks([clocked(start, 0), clocked(end, 1)])

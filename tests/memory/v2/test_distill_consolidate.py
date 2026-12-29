@@ -286,3 +286,41 @@ def test_consolidator_decay_is_not_compounded(repo: MemoryRepository) -> None:
     consolidator.consolidate()
     second = repo.get(ancient.memory_id).importance  # type: ignore[union-attr]
     assert second == pytest.approx(first, rel=1e-5)
+
+
+@pytest.mark.parametrize("clock, expected", [
+    ({}, None),
+    ({"timestamp_ns": 0}, 0.0),
+    ({"timestamp_ns": 3_500_000_000}, 3.5),
+    ({"timestamp_utc": "1970-01-01T01:00:00+01:00"}, 0.0),
+    ({"timestamp_utc": "2026-01-01T00:00:00"}, None),
+    ({"timestamp_ns": True}, None),
+    ({"timestamp_ns": float("inf")}, None),
+    ({"timestamp_ns": 10**1024}, None),
+])
+def test_replaying_an_undated_recording_never_uses_the_read_clock(clock, expected):
+    events = [{**e, **clock} for e in _events()]
+    candidates = build_candidates(_context(), events)
+    assert {c.memory_type for c in candidates} >= {"episodic", "body", "failure", "skill"}
+    assert {c.event_time for c in candidates} == {expected}
+
+
+def test_skill_time_only_uses_its_own_executions_and_retains_zero():
+    from rosclaw.memory.distill import extract_skill_memories
+
+    events = _events()
+    events[1]["timestamp_ns"] = 0
+    events.append({
+        "event_type": "unrelated", "timestamp_ns": 17_000_000_000,
+        "payload": {"gesture_name": "scissors"},
+    })
+    [item] = extract_skill_memories(_context(), events)
+    assert item.event_time == 0
+
+
+def test_distillation_rejects_disagreement_between_recorder_clocks():
+    from rosclaw.practice.storage.events import RecordingIdentityError
+
+    row = {**_events()[-1], "timestamp_ns": 1, "timestamp_utc": "1970-01-01T00:00:00.000000002Z"}
+    with pytest.raises(RecordingIdentityError):
+        build_candidates(_context(), [row])
