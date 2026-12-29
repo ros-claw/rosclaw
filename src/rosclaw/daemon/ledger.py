@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.utils.files import check_json_fields, parse_json_object
 
 LEDGER_SCHEMA_VERSION = "rosclaw.daemon.ledger.v1"
 _HMAC_CONTEXT = b"rosclaw.daemon.ledger.event.v1\0"
@@ -275,6 +276,12 @@ class DaemonLedger:
         entity_id: str,
         payload: dict[str, Any],
     ) -> LedgerEvent:
+        # Reject lossy coercions and values that cannot be decoded on replay.
+        # Invalid client input must not put an otherwise healthy ledger into failure.
+        try:
+            check_json_fields(payload)
+        except (ValueError, RecursionError) as exc:
+            raise LedgerError("daemon ledger payload is not portable JSON") from exc
         payload_json = _canonical_json(payload)
         created_at = _utc_now()
         self._connection.execute("BEGIN IMMEDIATE")
@@ -389,15 +396,25 @@ class DaemonLedger:
             "head_sequence": anchor.get("head_sequence"),
             "head_mac": anchor.get("head_mac"),
         }
+        if (
+            anchor.keys() != expected_fields.keys() | {"anchor_mac"}
+            or anchor["schema_version"] != LEDGER_SCHEMA_VERSION
+            or anchor["key_id"] != self._key_id
+            or type(anchor["head_sequence"]) is not int
+            or not 1 <= anchor["head_sequence"] < 2**63
+            or not isinstance(anchor["head_mac"], str)
+            or not anchor["head_mac"].isascii()
+        ):
+            raise LedgerIntegrityError("daemon ledger anchor has invalid fields")
         expected_mac = _anchor_mac(self._key, expected_fields)
-        anchor_mac = str(anchor.get("anchor_mac", ""))
-        if not hmac.compare_digest(anchor_mac, expected_mac):
+        anchor_mac = anchor["anchor_mac"]
+        if (
+            not isinstance(anchor_mac, str) or not anchor_mac.isascii()
+            or not hmac.compare_digest(anchor_mac, expected_mac)
+        ):
             raise LedgerIntegrityError("daemon ledger anchor failed HMAC verification")
-        try:
-            anchor_sequence = int(anchor["head_sequence"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise LedgerIntegrityError("daemon ledger anchor sequence is invalid") from exc
-        anchor_head_mac = str(anchor.get("head_mac", ""))
+        anchor_sequence = anchor["head_sequence"]
+        anchor_head_mac = anchor["head_mac"]
         head_sequence, head_mac = self._head_locked()
         if anchor_sequence > head_sequence:
             raise LedgerIntegrityError(
@@ -435,18 +452,16 @@ class DaemonLedger:
 
     def _decode_event(self, row: sqlite3.Row) -> LedgerEvent:
         try:
-            payload = json.loads(str(row["payload_json"]))
-        except json.JSONDecodeError as exc:
+            payload = parse_json_object(row["payload_json"])
+        except (ValueError, RecursionError) as exc:
             raise LedgerIntegrityError("daemon ledger event payload is invalid JSON") from exc
-        if not isinstance(payload, dict):
-            raise LedgerIntegrityError("daemon ledger event payload must be an object")
         return LedgerEvent(
             sequence=int(row["sequence"]),
             event_type=str(row["event_type"]),
             entity_kind=str(row["entity_kind"]),
             entity_id=str(row["entity_id"]),
             created_at=str(row["created_at"]),
-            payload=cast(dict[str, Any], payload),
+            payload=payload,
             previous_mac=str(row["previous_mac"]),
             event_mac=str(row["event_mac"]),
         )
@@ -615,16 +630,15 @@ def _read_private_json(path: Path) -> dict[str, Any]:
     try:
         metadata = os.fstat(descriptor)
         _assert_private_metadata(path, metadata)
-        raw = os.read(descriptor, 64 * 1024)
+        raw = os.read(descriptor, 64 * 1024 + 1)
+        if len(raw) != metadata.st_size or len(raw) > 64 * 1024:
+            raise LedgerIntegrityError("daemon ledger anchor size is invalid")
     finally:
         os.close(descriptor)
     try:
-        value = json.loads(raw)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return parse_json_object(raw)
+    except (ValueError, RecursionError) as exc:
         raise LedgerIntegrityError("daemon ledger anchor is invalid JSON") from exc
-    if not isinstance(value, dict):
-        raise LedgerIntegrityError("daemon ledger anchor must be a JSON object")
-    return cast(dict[str, Any], value)
 
 
 def _atomic_private_write(path: Path, data: bytes) -> None:
@@ -720,7 +734,7 @@ def _validate_identifier(name: str, value: str) -> None:
         not isinstance(value, str)
         or not value.strip()
         or len(value) > 256
-        or any(ord(character) < 0x20 for character in value)
+        or any(ord(character) < 0x20 or 0xD800 <= ord(character) <= 0xDFFF for character in value)
     ):
         raise ValueError(
             f"{name} must be a non-empty string of at most 256 characters "

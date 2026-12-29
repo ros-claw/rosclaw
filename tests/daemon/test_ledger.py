@@ -310,3 +310,47 @@ def test_ledger_connection_cannot_be_reused_in_a_fork(tmp_path, monkeypatch):
             with pytest.raises(LedgerError, match="process"):
                 ledger.append("X", entity_kind="AUDIT", entity_id="Y", payload={})
         assert ledger.status()["event_count"] == 1
+
+
+@pytest.mark.parametrize("field", ["key_id", "schema_version", "duplicate", "oversize", "extra", "event"])
+def test_ledger_rejects_inconsistent_or_ambiguous_records(tmp_path, field):
+    path = tmp_path / "state" / "ledger"
+    with DaemonLedger(path) as ledger:
+        ledger.append("AUDIT", entity_kind="AUDIT", entity_id="a", payload={"seq": 1})
+        anchor = ledger.anchor_path
+    raw = anchor.read_text()
+    if field == "event":
+        with sqlite3.connect(path) as connection:
+            connection.execute(
+                "UPDATE ledger_events SET payload_json = ? WHERE sequence = 2",
+                ('{"seq":0,"seq":1}',),
+            )
+    elif field == "duplicate":
+        anchor.write_text(raw.replace('{"', '{"head_sequence":1,"', 1))
+    elif field == "oversize":
+        anchor.write_text(raw.ljust(65536) + "trailing data")
+    else:
+        anchor.write_text(json.dumps({**json.loads(raw), field: "not-recorded"}))
+    for read_only in (True, False):
+        with pytest.raises(LedgerIntegrityError), DaemonLedger(path, read_only=read_only):
+            pass
+    assert anchor.exists()
+
+
+@pytest.mark.parametrize("fault", ["nonstring-key", "excess-depth", "invalid-utf8"])
+def test_ledger_checks_portable_payload_before_beginning_append(tmp_path, fault):
+    path = tmp_path / "state" / "ledger"
+    data = {1: "coerced"} if fault == "nonstring-key" else {"word": "\ud800"}
+    if fault == "excess-depth":
+        data = {}
+        for _ in range(130):
+            data = {"nested": data}
+    with DaemonLedger(path) as ledger:
+        original = ledger.anchor_path.read_bytes()
+        with pytest.raises(LedgerError):
+            ledger.append("AUDIT", entity_kind="AUDIT", entity_id="invalid", payload=data)
+        assert ledger.anchor_path.read_bytes() == original
+        assert ledger.status()["event_count"] == 1
+        ledger.append("AUDIT", entity_kind="AUDIT", entity_id="valid", payload={"v": (1, 2)})
+    with DaemonLedger(path, read_only=True) as reader:
+        assert reader.events()[-1].payload == {"v": [1, 2]}
