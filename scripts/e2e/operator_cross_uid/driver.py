@@ -36,6 +36,8 @@ def cmd_daemon() -> int:
     )
 
     def shadow_executor(action) -> ActionExecutionResult:
+        with (ROOT / "rcd" / "dispatches").open("a") as trace:
+            print(action.action_id, file=trace)
         return ActionExecutionResult(
             final_state=ActionState.COMPLETED,
             evidence_level=EvidenceLevel.TASK_VERIFIED,
@@ -60,11 +62,13 @@ def cmd_daemon() -> int:
             enable_tracing=False,
         )
     )
-    runtime.action_gateway.register_executor("e2e.shadow.ping", ExecutionMode.SHADOW, shadow_executor)
+    runtime.action_gateway.register_executor(
+        "e2e.shadow.ping", ExecutionMode.SHADOW, shadow_executor
+    )
     home = ROOT / "rcd"
     ledger = DaemonLedger(home / "state" / "ledger.sqlite3", key_path=home / "state" / "ledger.key")
     daemon = RosclawDaemon(
-        service=DaemonControlPlane(runtime=runtime, ledger=ledger),
+        service=DaemonControlPlane(runtime=runtime, ledger=ledger, receipt_feed_scope="uid-test"),
         socket_path=ROOT / "runtime" / "rosclawd" / "rosclawd.sock",
         socket_mode=0o660,
         socket_group="rccontrol",
@@ -215,9 +219,7 @@ def cmd_register_attacker() -> int:
     _, pem = generate_ed25519_keypair()
     client = DaemonClient(socket_path=_daemon_socket())
     try:
-        client.register_operator_enrollment(
-            "oen_attacker", public_key_pem=pem, operator_uid=2002
-        )
+        client.register_operator_enrollment("oen_attacker", public_key_pem=pem, operator_uid=2002)
     except DaemonClientError as exc:
         print(f"DENIED {exc.code}")
         return 0
@@ -285,7 +287,9 @@ def cmd_agent_self_decide(proposal_id: str) -> int:
     client = DaemonClient(socket_path=_daemon_socket())
     private, _pem = generate_ed25519_keypair()
     try:
-        challenge = DecisionChallengeV1.from_dict(client.get_operator_challenge(proposal_id)["challenge"])
+        challenge = DecisionChallengeV1.from_dict(
+            client.get_operator_challenge(proposal_id)["challenge"]
+        )
     except DaemonClientError as exc:
         # agent 连 challenge 都拿不到（更强拒绝）——同样算 fail closed。
         print(f"DENIED_AT_CHALLENGE {exc.code}")
@@ -354,6 +358,8 @@ def cmd_operator_decide(proposal_id: str) -> int:
     identity_info = client.daemon_identity()
     parsed = DecisionReceiptV1.from_dict(receipt)
     assert parsed.verify_signature(identity_info["public_key_pem"]), "receipt signature invalid"
+    assert parsed.proposal_id == proposal_id and parsed.challenge_nonce == challenge.challenge_nonce
+    assert parsed.daemon_instance_id == identity_info["daemon_instance_id"]
     assert parsed.decision == "ACCEPT"
     assert parsed.agent_request_id == "req-e2e-1"
     assert parsed.mission_id == "mis-e2e-1"
@@ -379,6 +385,14 @@ def cmd_await_action() -> int:
     assert status["hardware_actions_executed"] == 0
     assert status["permits"]["active"] == 0
     assert status["permits"]["consumed_actions"] == status["permits"]["registered"] > 0
+    if action_id == "act-e2e-shadow":
+        from rosclaw.operator.store import proposal_id
+
+        proposal = client.get_operator_proposal(proposal_id(action_id))["proposal"]
+        assert proposal["state"] == "TERMINAL" and proposal["action_ref"] == terminal["action_ref"]
+        fact = client.get_execution_receipt(action_id, expected_action_ref=proposal["action_ref"])
+        assert fact["receipt"] == receipt and len(fact["receipt_fact_sha256"]) == 64
+        (ROOT / "rca" / "before.json").write_text(json.dumps([proposal, fact]))
     print("TERMINAL_OK")
     return 0
 
@@ -416,7 +430,37 @@ def cmd_probe_internal_methods() -> int:
     return 0
 
 
-def cmd_check_registry_after_restart() -> int:
+def cmd_check_history(request_id: str) -> int:
+    """Recover only by reading the original generation, admission and terminal fact."""
+    from rosclaw.contracts.operator.decision import DecisionReceiptV1
+    from rosclaw.daemon.client import DaemonClient
+
+    before, fact = json.loads((ROOT / "rca" / "before.json").read_text())
+    client = DaemonClient(socket_path=_daemon_socket())
+    identity = client.daemon_identity()
+    generation = before["daemon_instance_id"]
+    assert generation != identity["daemon_instance_id"]
+    status = client.get_operator_proposal(request_id, expected_daemon_instance_id=generation)
+    assert status["permit_exposed"] is False
+    proposal = status["proposal"]
+    assert proposal == before
+    decision = DecisionReceiptV1.from_dict(proposal["decision_receipt"])
+    assert decision.verify_signature(identity["public_key_pem"])
+    assert decision.daemon_instance_id == generation
+    restored = client.get_execution_receipt(
+        proposal["action_id"],
+        expected_action_ref=proposal["action_ref"],
+        expected_fact_sha256=fact["receipt_fact_sha256"],
+    )
+    assert restored["receipt"] == fact["receipt"]
+    current = client.get_runtime_status()
+    assert current["hardware_actions_executed"] == current["permits"]["active"] == 0
+    assert current["supervision_state"] == "DISARMED"
+    print("HISTORY_OK")
+    return 0
+
+
+def cmd_check_registry_after_restart(request_id: str) -> int:
     """重启后：enrollment 持久化 + 已焚毁 nonce 持久化。"""
     from rosclaw.daemon.client import DaemonClient
     from rosclaw.daemon.operator_registry import OperatorRegistry
@@ -428,9 +472,14 @@ def cmd_check_registry_after_restart() -> int:
         e["enrollment_id"] == enrollment_id and e["status"] == "active"
         for e in listed["enrollments"]
     ), listed
-    registry = OperatorRegistry(ROOT / "rcd" / "state" / "operator-enrollments.json")
+    path = ROOT / "rcd" / "state" / "operator-enrollments.json"
+    registry = OperatorRegistry(path)
     record = registry.active(enrollment_id)
     assert record is not None and record.operator_uid == 2003
+    proposal = client.get_operator_proposal(request_id)["proposal"]
+    receipt = proposal["decision_receipt"]
+    assert receipt["operator_enrollment_id"] == enrollment_id
+    assert receipt["challenge_nonce"] in json.loads(path.read_bytes())["burned_nonces"]
     print("REGISTRY_OK")
     return 0
 
@@ -449,6 +498,24 @@ def cmd_probe_daemon_socket() -> int:
         return 1
     print("CONNECTED_UNEXPECTEDLY")
     return 1
+
+
+def cmd_probe_ledger() -> int:
+    for name in (
+        "ledger.sqlite3",
+        "ledger.sqlite3.anchor",
+        "ledger.key",
+        "operator-enrollments.json",
+    ):
+        for flags in (os.O_RDONLY, os.O_WRONLY):
+            try:
+                fd = os.open(ROOT / "rcd" / "state" / name, flags)
+            except PermissionError:
+                continue
+            os.close(fd)
+            return 1
+    print("EACCES")
+    return 0
 
 
 def cmd_probe_operator_key() -> int:
@@ -516,6 +583,8 @@ COMMANDS = {
     "check_registry_after_restart": cmd_check_registry_after_restart,
     "probe_daemon_socket": cmd_probe_daemon_socket,
     "probe_operator_key": cmd_probe_operator_key,
+    "probe_ledger": cmd_probe_ledger,
+    "check_history": cmd_check_history,
 }
 
 if __name__ == "__main__":

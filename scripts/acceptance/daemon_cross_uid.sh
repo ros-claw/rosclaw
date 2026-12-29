@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# This acceptance probe uses Python assertions for its boundary and restart checks.
+unset PYTHONOPTIMIZE
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PYTHON="${ROSCLAW_ACCEPTANCE_PYTHON:-python3}"
@@ -41,7 +43,7 @@ run_as() {
   (
     cd /
     "${PRIVILEGE[@]}" "${SETPRIV}" --reuid "${uid}" --regid "${CLIENT_GID}" --clear-groups \
-      env -u PYTHONPATH \
+      env -u PYTHONPATH -u PYTHONOPTIMIZE \
       PYTHONNOUSERSITE=1 \
       ROSCLAW_DAEMON_SOCKET="${SOCKET}" \
       ROSCLAW_DAEMON_UID="${DAEMON_UID}" \
@@ -59,7 +61,7 @@ start_daemon() {
   (
     cd /
     "${PRIVILEGE[@]}" "${SETPRIV}" --reuid "${DAEMON_UID}" --regid "${CLIENT_GID}" --clear-groups \
-      env -u PYTHONPATH \
+      env -u PYTHONPATH -u PYTHONOPTIMIZE \
       PYTHONNOUSERSITE=1 \
       ROSCLAW_HOME="${HOME_DIR}" \
       ROSCLAW_DAEMON_SOCKET="${SOCKET}" \
