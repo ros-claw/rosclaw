@@ -192,6 +192,56 @@ def test_changed_checkpoint_page_blocks_further_ingestion(tmp_path, feed):
     queue.close()
 
 
+@pytest.mark.parametrize(
+    "fault", ["duplicate-scope", "duplicate-verified", "numeric-false", "verified-zero", "bad-date"]
+)
+def test_invalid_feed_page_is_atomic_and_repairable(tmp_path, feed, fault):
+    from rosclaw.contracts.common import fact_digest, fact_json
+
+    checkpoint = tmp_path / "queue" / "checkpoint"
+    checkpoint.parent.mkdir(mode=0o700)
+    queue = OutboxStore(str(checkpoint.parent / "outbox.db"))
+    with (
+        DaemonLedger(tmp_path / "private" / "ledger") as ledger,
+        ReceiptFeedPublisher(ledger, feed, scope_id="site-a") as publisher,
+    ):
+        append_receipt(ledger, "control")
+        append_receipt(ledger, "target")
+        assert publisher.publish_page()
+    (path,) = feed.glob("*.json")
+    original = path.read_bytes()
+    page = json.loads(original)
+    del page["sha256"]
+    record = page["receipts"][-1]
+    if fault == "numeric-false":
+        record["receipt"]["usable_for_real_execution"] = 0
+    elif fault == "verified-zero":
+        record["receipt"]["verified"] = 0
+    elif fault == "bad-date":
+        record["recorded_at"] = "2026-02-30T12:00:00Z"
+    # Recompute the digest so this exercises the document contract itself.
+    page["sha256"] = fact_digest(page)
+    raw = fact_json(page)
+    if fault == "duplicate-scope":
+        raw = raw.replace('"scope_id":', '"scope_id":"other","scope_id":', 1)
+    elif fault == "duplicate-verified":
+        raw = raw.replace('"verified":', '"verified":false,"verified":', 1)
+    path.write_text(raw)
+    try:
+        with pytest.raises(ValueError):
+            stage(feed, queue, checkpoint)
+        assert not checkpoint.exists()
+        assert not queue.claim(owner="fixture")
+        path.write_bytes(original)
+        assert stage(feed, queue, checkpoint)["staged"] == 2
+        assert stage(feed, queue, checkpoint)["staged"] == 0
+        assert {row.payload["action_id"] for row in queue.claim(owner="fixture")} == {
+            "target", "control"
+        }
+    finally:
+        queue.close()
+
+
 def test_background_publisher_stop_does_not_wait_for_export_filesystem(tmp_path, feed, monkeypatch):
     import threading
     import time
@@ -246,3 +296,17 @@ def test_offline_recovery_reuses_the_live_identity_and_public_projection(tmp_pat
         assert row.payload["receipt"]["usable_for_real_execution"] is False
     finally:
         queue.close()
+
+
+def test_committed_digest_requires_same_json_types_as_terminal_record(tmp_path):
+    from rosclaw.daemon.receipt_feed import committed_fact_digest
+
+    with DaemonLedger(tmp_path / "private" / "ledger") as ledger:
+        receipt = append_receipt(ledger, "original").payload["receipt"]
+        assert committed_fact_digest(ledger, "site-a", "original", receipt)
+        for alternate in (
+            dict(receipt, verified=1),
+            dict(receipt, dispatch_result={**receipt["dispatch_result"], "accepted": 1.0}),
+        ):
+            with pytest.raises(ValueError, match="differs"):
+                committed_fact_digest(ledger, "site-a", "original", alternate)

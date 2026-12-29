@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
-import json
 import logging
 import os
 import re
@@ -16,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.contracts.common import fact_digest, fact_json
+from rosclaw.contracts.common import fact_digest, fact_json, fact_time_key
 from rosclaw.contracts.receipt_fault import PUBLIC_FAULTS, primary_fault
 from rosclaw.kernel import (
     RECEIPT_SCHEMA_VERSION,
@@ -27,6 +26,7 @@ from rosclaw.kernel import (
     ExecutionMode,
 )
 from rosclaw.kernel.contracts import TERMINAL_ACTION_STATES, evidence_domain_for_mode
+from rosclaw.utils.files import parse_json_object
 
 if TYPE_CHECKING:
     from rosclaw.daemon.ledger import DaemonLedger, LedgerEvent
@@ -76,7 +76,9 @@ def committed_fact_digest(ledger: DaemonLedger, scope: str, action_id: str, rece
     (event,) = ledger.events(
         entity_kind="ACTION", entity_id=action_id, event_type="ACTION_TERMINAL", limit=2
     )
-    if event.payload.get("receipt") != receipt:
+    committed = event.payload.get("receipt")
+    # Python equality conflates true with 1, while the exported JSON digest distinguishes them.
+    if not isinstance(committed, dict) or _encode(committed) != _encode(receipt):
         raise ValueError("receipt differs from committed event")
     return str(receipt_fact(
         scope, receipt_source_id(ledger), event.sequence, event.created_at, project_event(event)["receipt"]
@@ -242,9 +244,10 @@ class ReceiptFeedPage:
             raw = item.read(MAX_PAGE_BYTES + 1)
         if len(raw) > MAX_PAGE_BYTES:
             raise ValueError("receipt feed page exceeded byte limit")
-        data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError("invalid receipt feed page")
+        try:
+            data = parse_json_object(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("invalid receipt feed page") from exc
         digest = data.pop("sha256", None)
         if (
             data.keys()
@@ -276,10 +279,12 @@ class ReceiptFeedPage:
                     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z",
                     record["recorded_at"],
                 )
-                or project_receipt(record["receipt"], record["receipt"].get("action_id"))
-                != record["receipt"]
             ):
                 raise ValueError("invalid or unordered receipt feed record")
+            fact_time_key(record["recorded_at"])
+            receipt = record["receipt"]
+            if _encode(project_receipt(receipt, receipt.get("action_id"))) != _encode(receipt):
+                raise ValueError("invalid public receipt projection")
             previous = record["sequence"]
         return cls(
             data["source_id"],
