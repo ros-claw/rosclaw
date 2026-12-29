@@ -242,6 +242,8 @@ class PracticeVerifier:
 
         report.checked.append("artifact_records")
         count = 0
+        primary = {kind: item[0] for kind, item in self._layout.primary_files(practice_id).items()}
+        primary["events_mcap"] = self._layout.mcap_path(practice_id)
         for artifact in catalog.session_artifacts(session_id):
             count += 1
             key = artifact.get("artifact_id")
@@ -251,17 +253,10 @@ class PracticeVerifier:
                     raise ValueError("artifact record missing identity")
                 if artifact.get("episode_id") != practice.get("episode_id"):
                     raise ValueError("artifact belongs to a different episode")
-                primary = {
-                    "events_jsonl": self._layout.events_jsonl_path,
-                    "events_mcap": self._layout.mcap_path,
-                    "timeline_jsonl": self._layout.timeline_jsonl_path,
-                    "episode_json": self._layout.episode_json_path,
-                    "manifest": self._layout.manifest_path,
-                }
                 if kind in primary:
                     if key != f"{practice_id}_{kind}":
                         raise ValueError("artifact belongs to a different practice")
-                    path = self._layout.local_reference(primary[kind](practice_id), artifact.get("path"))
+                    path = self._layout.local_reference(primary[kind], artifact.get("path"))
                 else:
                     path = self._artifact_store.local_path(
                         artifact, session_id=session_id, episode_id=practice.get("episode_id"),

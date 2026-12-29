@@ -16,7 +16,6 @@ from rosclaw.practice.adapters.base import SourceAdapter
 from rosclaw.practice.adapters.mock_agent_adapter import MockAgentAdapter
 from rosclaw.practice.adapters.mock_runtime_adapter import MockRuntimeAdapter
 from rosclaw.practice.adapters.sense_adapter import SenseAdapter
-from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.config import PracticeConfig, PracticeSession, PracticeSummary
 from rosclaw.practice.ids import generate_episode_id, generate_session_id
 from rosclaw.practice.schemas import PracticeEventEnvelope, utc_from_ns
@@ -27,7 +26,6 @@ from rosclaw.practice.storage.events import (
     bind_recorded_event,
     manifest_digest,
     owner_fields,
-    recording_fingerprint,
     recording_identity,
     session_identity,
 )
@@ -551,7 +549,7 @@ class PracticeCoordinator(LifecycleMixin):
                 # wrote, so ``practice verify`` does not warn about missing v2
                 # artifact entries.
                 try:
-                    artifact_entries = self._build_v2_artifact_records(self._session)
+                    artifact_entries = self.layout.primary_records(self._session)
                     session_id = self._session.session_id
                     assert session_id is not None
                     for record in artifact_entries:
@@ -744,61 +742,6 @@ class PracticeCoordinator(LifecycleMixin):
     # ------------------------------------------------------------------
     # Utilities
     # ------------------------------------------------------------------
-
-    def _build_v2_artifact_records(self, session: PracticeSession) -> list[dict[str, Any]]:
-        """Build catalog v2 artifact records for files written by finalize_session."""
-        practice_id = session.practice_id
-        records: list[dict[str, Any]] = []
-        entries = [
-            (
-                f"{practice_id}_events_jsonl",
-                "events_jsonl",
-                self.layout.events_jsonl_path(practice_id),
-                "jsonl.event.stream",
-            ),
-            (
-                f"{practice_id}_timeline_jsonl",
-                "timeline_jsonl",
-                self.layout.timeline_jsonl_path(practice_id),
-                "jsonl.timeline",
-            ),
-            (
-                f"{practice_id}_episode_json",
-                "episode_json",
-                self.layout.episode_json_path(practice_id),
-                "json.episode_summary",
-            ),
-            (
-                f"{practice_id}_manifest",
-                "manifest",
-                self.layout.manifest_path(practice_id),
-                "yaml.snapshot",
-            ),
-        ]
-        for artifact_id, artifact_type, path, schema_name in entries:
-            if not path.exists():
-                continue
-            if artifact_type == "events_jsonl":
-                digest, size = recording_fingerprint(path)
-            else:
-                digest, size = ArtifactStore._compute_sha256(path), path.stat().st_size
-            records.append(
-                {
-                    "artifact_id": artifact_id,
-                    "session_id": session.session_id,
-                    "episode_id": session.episode_id,
-                    "artifact_type": artifact_type,
-                    "path": str(path),
-                    "sha256": digest,
-                    "size_bytes": size,
-                    "schema_name": schema_name,
-                    "created_at": _utc_now_iso(),
-                    "metadata_json": json.dumps(
-                        {"practice_id": practice_id, "artifact_type": artifact_type}
-                    ),
-                }
-            )
-        return records
 
     def _make_seekdb_client(self) -> StructuredStore | None:
         """Create a SeekDB client from the configured SQL URL."""

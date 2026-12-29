@@ -238,6 +238,7 @@ class RolloutRecorder:
             "runtime",
             "failure_event",
             {
+                "failure_id": generate_event_id(),
                 "failure_type": failure_type,
                 "severity": severity,
                 "description": description,

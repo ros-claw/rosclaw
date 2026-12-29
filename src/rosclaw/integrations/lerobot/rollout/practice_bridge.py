@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+import os
+import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +21,24 @@ from rosclaw.storage.snapshot_files import _token
 from rosclaw.utils.files import open_directory, parse_json_object, publish_bytes, read_regular_file
 
 
-def _compute_sha256(path: Path) -> str:
-    """Return the SHA-256 hex digest of a file."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            h.update(chunk)
-    return h.hexdigest()
+@contextmanager
+def _import_session(
+    layout: PracticeLayout, catalog: PracticeCatalog, practice_id: str,
+) -> Iterator[None]:
+    """Roll back only our freshly reserved offline projection if indexing fails."""
+    with open_directory(layout.sessions_dir.absolute(), create=True) as parent:
+        directory = layout.session_dir(practice_id).name
+        os.mkdir(directory, mode=0o700, dir_fd=parent)
+        reserved = os.stat(directory, dir_fd=parent, follow_symlinks=False)
+        try:
+            layout.create_session_dirs(practice_id)
+            with catalog.import_recording():
+                yield
+        except BaseException:
+            current = os.stat(directory, dir_fd=parent, follow_symlinks=False)
+            if os.path.samestat(reserved, current):
+                shutil.rmtree(directory, dir_fd=parent)
+            raise
 
 
 def _verify_steps(events: list[dict[str, Any]]) -> None:
@@ -198,6 +212,8 @@ def finalize_rollout_practice_session(
     session_dir = layout.session_dir(practice_id)
     target_events = layout.events_jsonl_path(practice_id)
 
+    stop_reason = RolloutStopReason(rollout_result["stop_reason"])
+    end_time_utc = utc_from_ns(end_time_ns)
     session = PracticeSession(
         practice_id=practice_id,
         robot_id=robot_id,
@@ -214,12 +230,12 @@ def finalize_rollout_practice_session(
             "body_id": body_id,
             "policy_id": policy_id,
             "source": "lerobot_rollout",
+            "stop_reason": stop_reason.value,
             "evidence_domain": "FIXTURE",
         },
     )
 
-    stop_reason = rollout_result.get("stop_reason", "unknown")
-    outcome = "SUCCESS" if stop_reason == "completed" else str(stop_reason).upper()
+    outcome = "SUCCESS" if stop_reason == RolloutStopReason.COMPLETED else "FAILED"
     summary = PracticeSummary(
         practice_id=practice_id,
         robot_id=robot_id,
@@ -227,6 +243,7 @@ def finalize_rollout_practice_session(
         reward=None,
         duration_ms=duration_ms,
         event_count=len(events),
+        end_time_utc=end_time_utc,
         failure_labels=rollout_result.get("errors", []),
         seekdb_committed=False,
     )
@@ -234,7 +251,7 @@ def finalize_rollout_practice_session(
     sources = {row["source"]: True for row in events}
     with (
         PracticeCatalog(layout.catalog_db_path, event_batch_size=1) as catalog,
-        catalog.import_recording(),
+        _import_session(layout, catalog, practice_id),
     ):
         catalog.claim_practice(
             {
@@ -247,7 +264,7 @@ def finalize_rollout_practice_session(
                 "task_name": task_id,
                 "skill_id": session.skill_id,
                 "start_time": start_time_utc,
-                "end_time": utc_from_ns(end_time_ns),
+                "end_time": end_time_utc,
                 "duration_ms": duration_ms,
                 "outcome": outcome,
                 "reward": None,
@@ -265,7 +282,7 @@ def finalize_rollout_practice_session(
                 "body_id": body_id,
                 "task_name": task_id,
                 "started_at": start_time_utc,
-                "ended_at": utc_from_ns(end_time_ns),
+                "ended_at": end_time_utc,
                 "status": "closed",
                 "outcome": outcome,
                 "event_count": len(events),
@@ -280,7 +297,7 @@ def finalize_rollout_practice_session(
                 "skill_id": session.skill_id,
                 "policy_id": policy_id,
                 "started_at": start_time_utc,
-                "ended_at": utc_from_ns(end_time_ns),
+                "ended_at": end_time_utc,
                 "outcome": outcome,
                 "success": stop_reason == "completed",
                 "failure_labels": summary.failure_labels,
@@ -290,14 +307,11 @@ def finalize_rollout_practice_session(
 
         for event in events:
             catalog.insert_envelope(PracticeEventEnvelope.model_validate(event, strict=True))
-        layout.claim_recording(practice_id)
         with open_directory(target_events.absolute().parent) as directory:
             publish_bytes(directory, target_events.name, raw, replace=False)
         layout.write_episode_json(practice_id, session, summary, sources=sources)
         layout.write_timeline_jsonl(practice_id, events)
 
-        # Register v2 artifacts for the events JSONL and timeline.
-        timeline_path = layout.timeline_jsonl_path(practice_id)
         frames_path = _write_frames_episode(
             layout,
             practice_id,
@@ -307,53 +321,14 @@ def finalize_rollout_practice_session(
             policy_path=policy_id or "",
             episode_id=episode_id,
         )
-        artifact_records = [
-            {
-                "artifact_id": f"artifact_{practice_id}_events_jsonl",
-                "session_id": session_id,
-                "episode_id": episode_id,
-                "artifact_type": "events_jsonl",
-                "path": str(target_events),
-                "sha256": _compute_sha256(target_events),
-                "size_bytes": target_events.stat().st_size,
-                "schema_name": "practice.event.v1",
-                "created_at": utc_from_ns(end_time_ns),
-                "metadata": {"role": "trace", "source": "lerobot_rollout"},
-            },
-        ]
-        if frames_path is not None:
-            artifact_records.append(
-                {
-                    "artifact_id": f"artifact_{practice_id}_frames_episode",
-                    "session_id": session_id,
-                    "episode_id": episode_id,
-                    "artifact_type": "frames_episode_json",
-                    "path": str(frames_path),
-                    "sha256": _compute_sha256(frames_path),
-                    "size_bytes": frames_path.stat().st_size,
-                    "schema_name": "rosclaw.practice.episode.normalized.v2",
-                    "created_at": utc_from_ns(end_time_ns),
-                    "metadata": {"role": "frames", "source": "lerobot_rollout"},
-                }
-            )
-        if timeline_path.exists():
-            artifact_records.append(
-                {
-                    "artifact_id": f"artifact_{practice_id}_timeline_jsonl",
-                    "session_id": session_id,
-                    "episode_id": episode_id,
-                    "artifact_type": "timeline_jsonl",
-                    "path": str(timeline_path),
-                    "sha256": _compute_sha256(timeline_path),
-                    "size_bytes": timeline_path.stat().st_size,
-                    "schema_name": "practice.event.v1",
-                    "created_at": utc_from_ns(end_time_ns),
-                    "metadata": {"role": "timeline", "source": "lerobot_rollout"},
-                }
-            )
-        for record in artifact_records:
-            catalog.insert_artifact_v2(record)
         layout.write_manifest(session, summary=summary, sources=sources)
+        records = layout.primary_records(
+            session, created_at=end_time_utc, frames=frames_path is not None,
+        )
+        for record in records:
+            catalog.insert_artifact_v2(record)
+        if not catalog.update_session(session_id, {"artifact_count": len(records)}):
+            raise ValueError("Rollout session disappeared before publication")
 
     return practice_id
 
@@ -479,6 +454,6 @@ def _write_frames_episode(
             "first_timestamp_ns": first_ts,
         },
     }
-    path = layout.session_dir(practice_id) / "frames_episode.json"
+    path = layout.frames_episode_path(practice_id)
     path.write_text(json.dumps(episode_doc, ensure_ascii=False, allow_nan=False), encoding="utf-8")
     return path

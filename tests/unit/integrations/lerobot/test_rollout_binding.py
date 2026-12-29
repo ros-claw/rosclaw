@@ -6,6 +6,7 @@ import pytest
 
 from rosclaw.integrations.lerobot.rollout.practice_bridge import finalize_rollout_practice_session
 from rosclaw.integrations.lerobot.rollout.recorder import RolloutRecorder
+from rosclaw.integrations.lerobot.rollout.state import RolloutStopReason
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import read_session
 from rosclaw.practice.storage.layout import PracticeLayout
@@ -46,6 +47,49 @@ def test_import_preserves_recorded_identity_summary_and_original_bytes(tmp_path)
         assert catalog.count_events(pid) == len(rows)
         assert catalog.get_practice(pid)["session_id"] == "session"
     assert PracticeVerifier(layout.data_root).verify(pid).passed
+
+
+@pytest.mark.parametrize("reason", list(RolloutStopReason))
+def test_rollout_binds_headers_and_keeps_original_stop_reason(tmp_path, reason):
+    trace = tmp_path / "trace"
+    recorder = RolloutRecorder(trace, **SCOPE)
+    recorder.record_runtime_started({})
+    result = {**RESULT, "stop_reason": reason.value}
+    if reason != RolloutStopReason.COMPLETED:
+        recorder.record_failure(reason.value, "fixture fault")
+    recorder.record_summary(result)
+    layout = PracticeLayout(tmp_path / "db")
+    pid = finalize_rollout_practice_session(trace, result, data_root=layout.data_root)
+    with PracticeCatalog(layout.catalog_db_path, read_only=True) as catalog:
+        artifacts = list(catalog.session_artifacts("session"))
+        assert {e["artifact_id"] for e in artifacts} == {
+            f"{pid}_{kind}" for kind in ("events_jsonl", "episode_json", "manifest", "timeline_jsonl")
+        }
+        session = catalog.get_session("session")
+        assert session["artifact_count"] == len(artifacts)
+        assert session["metadata_json"]["stop_reason"] == reason.value
+        expected = "SUCCESS" if reason == RolloutStopReason.COMPLETED else "FAILED"
+        assert catalog.get_practice(pid)["outcome"] == expected
+    verified = PracticeVerifier(layout.data_root).verify(pid, strict=True)
+    assert verified.passed, verified.issues
+    events = list(layout.export_stream(pid).events())
+    assert events[-1]["payload"]["outcome"] == reason.value
+    assert layout.events_jsonl_path(pid).read_bytes() == trace.read_bytes()
+    assert layout.read_manifest(pid)["end_time"] == events[-1]["timestamp_utc"]
+
+
+@pytest.mark.parametrize("kind", ["manifest", "episode_json", "events_jsonl", "timeline_jsonl"])
+def test_rollout_rejects_even_parseable_changes_after_import(tmp_path, kind):
+    trace = trial(tmp_path)
+    layout = PracticeLayout(tmp_path / "data")
+    pid = finalize_rollout_practice_session(trace, RESULT, data_root=layout.data_root)
+    path = getattr(layout, kind + "_path")(pid)
+    path.write_bytes(path.read_bytes() + b" ")
+    result = PracticeVerifier(layout.data_root).verify(pid)
+    assert any(kind in e.message and "sha256" in e.message for e in result.issues)
+    if kind != "timeline_jsonl":
+        with pytest.raises(ValueError):
+            list(layout.export_stream(pid).events())
 
 
 @pytest.mark.parametrize(
@@ -244,7 +288,13 @@ def test_observation_and_proposal_need_the_same_step_and_model(tmp_path, fault):
     if fault == "positive":
         pid = finalize_rollout_practice_session(trace, RESULT, data_root=root)
         path = PracticeLayout(root).session_dir(pid)
-        frames = json.loads((path / "frames_episode.json").read_bytes())["frames"]
+        frames_file = path / "frames_episode.json"
+        frames = json.loads(frames_file.read_bytes())["frames"]
+        verifier = PracticeVerifier(root)
+        assert verifier.verify(pid, strict=True).passed
+        frames_file.write_bytes(frames_file.read_bytes() + b" ")
+        changed = verifier.verify(pid)
+        assert any("frames_episode_json" in e.message and "sha256" in e.message for e in changed.issues)
         assert [(f["observation"]["state"], f["action"]) for f in frames] == [
             ([0], [2]),
             ([1], [3]),
@@ -336,7 +386,7 @@ def test_synthetic_feedback_never_replaces_an_observation(tmp_path, fault):
             assert frame["metadata"]["fixture_feedback"]["actual"] == [44.0]
 
 
-@pytest.mark.parametrize("fault", ["manifest", "episode", "before_commit"])
+@pytest.mark.parametrize("fault", ["manifest", "episode", "before_commit", "last_artifact"])
 def test_failed_offline_projection_leaves_no_committed_rows(tmp_path, monkeypatch, fault):
     trace = trial(tmp_path)
     root = tmp_path / "db"
@@ -344,7 +394,16 @@ def test_failed_offline_projection_leaves_no_committed_rows(tmp_path, monkeypatc
     def fail(*args, **kw):
         raise OSError("injected failure")
 
-    if fault == "before_commit":
+    if fault == "last_artifact":
+        insert = PracticeCatalog.insert_artifact_v2
+
+        def after_manifest(self, record):
+            insert(self, record)
+            if record["artifact_type"] == "manifest":
+                fail()
+
+        monkeypatch.setattr(PracticeCatalog, "insert_artifact_v2", after_manifest)
+    elif fault == "before_commit":
         monkeypatch.setattr(PracticeCatalog, "insert_artifact_v2", fail)
     else:
         monkeypatch.setattr(
@@ -358,4 +417,7 @@ def test_failed_offline_projection_leaves_no_committed_rows(tmp_path, monkeypatc
         assert cat.get_session("session") is None
         assert cat.get_episode("episode") is None
         assert cat.count_events("trial") == 0
-    assert not layout.manifest_path("trial").exists()
+    assert not layout.session_dir("trial").exists()
+    monkeypatch.undo()
+    assert finalize_rollout_practice_session(trace, RESULT, data_root=root) == "trial"
+    assert PracticeVerifier(root).verify("trial", strict=True).passed

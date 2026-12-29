@@ -16,10 +16,11 @@ from rosclaw.practice.storage.events import (
     RecordingStream,
     owner_fields,
     read_recording_manifest,
+    recording_fingerprint,
     recording_identity,
     validate_outcome,
 )
-from rosclaw.storage.snapshot_files import _check_reference, _token
+from rosclaw.storage.snapshot_files import _check_reference, _file_fingerprint, _token
 from rosclaw.utils.files import open_directory
 
 if TYPE_CHECKING:
@@ -218,6 +219,51 @@ class PracticeLayout:
 
     def manifest_path(self, practice_id: str) -> Path:
         return self.session_dir(practice_id) / "manifest.yaml"
+
+    def frames_episode_path(self, practice_id: str) -> Path:
+        return self.session_dir(practice_id) / "frames_episode.json"
+
+    def primary_files(self, practice_id: str) -> dict[str, tuple[Path, str]]:
+        """One set of canonical names for recording writers and the verifier."""
+        return {
+            "events_jsonl": (self.events_jsonl_path(practice_id), "jsonl.event.stream"),
+            "timeline_jsonl": (self.timeline_jsonl_path(practice_id), "jsonl.timeline"),
+            "episode_json": (self.episode_json_path(practice_id), "json.episode_summary"),
+            "manifest": (self.manifest_path(practice_id), "yaml.snapshot"),
+            "frames_episode_json": (
+                self.frames_episode_path(practice_id), "rosclaw.practice.episode.normalized.v2"
+            ),
+        }
+
+    def primary_records(
+        self, session: PracticeSession, *, created_at: str | None = None, frames: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Bind finalized files to their practice, session and episode before indexing."""
+        pid = session.practice_id
+        sid = session.session_id or pid
+        records = []
+        for kind, (path, schema) in self.primary_files(pid).items():
+            if kind == "frames_episode_json" and not frames:
+                continue
+            if kind == "timeline_jsonl" and not path.exists():
+                continue
+            if kind == "events_jsonl":
+                digest, size = recording_fingerprint(path)
+            else:
+                digest, size = _file_fingerprint(self.data_root.absolute(), path.absolute())
+            records.append({
+                "artifact_id": f"{pid}_{kind}",
+                "session_id": sid,
+                "episode_id": session.episode_id or sid,
+                "artifact_type": kind,
+                "path": str(path),
+                "sha256": digest,
+                "size_bytes": size,
+                "schema_name": schema,
+                "created_at": created_at or _utc_now_iso(),
+                "metadata": {"practice_id": pid, "artifact_type": kind},
+            })
+        return records
 
     def artifacts_dir(self, practice_id: str) -> Path:
         return self.session_dir(practice_id) / "artifacts"
