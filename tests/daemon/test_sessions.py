@@ -110,6 +110,124 @@ def _blocking_executor(
     return execute
 
 
+def test_session_creation_replay_records_only_the_original_admission(tmp_path):
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("replayed-session")
+    with DaemonLedger(tmp_path / "state" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+        try:
+
+            def create(attempt):
+                return service.create_session(
+                    session_id=action.session_id,
+                    actor_id=action.actor_id,
+                    agent_framework=action.agent_framework,
+                    body_scope=[action.body_id],
+                    capability_scope=[action.capability_id],
+                    ttl_ms=10_000,
+                    peer=peer,
+                    creation_id=attempt,
+                )
+
+            original = create("first")
+            assert original["session_created_by_request"]
+            assert create("first") == original
+            borrowed = create("borrow")
+            assert not borrowed["session_created_by_request"]
+            assert borrowed["session"] == original["session"]
+            assert len(ledger.events(event_type="SESSION_CREATED")) == 1
+        finally:
+            service.close()
+
+
+@pytest.mark.parametrize("outcome", ["committed", "closed", "expired", "failed"])
+def test_session_creation_is_not_authority_before_commit(tmp_path, monkeypatch, outcome):
+    peer = PeerCredentials(pid=11, uid=os.geteuid(), gid=os.getegid())
+    action = _action("pending-session", ttl_ms=10_000)
+    entered, release = threading.Event(), threading.Event()
+    with DaemonLedger(tmp_path / "state" / "ledger") as ledger:
+        service = DaemonControlPlane(runtime=_runtime(), ledger=ledger)
+        service.start()
+
+        def create(session_id):
+            return service.create_session(
+                session_id=session_id,
+                actor_id=action.actor_id,
+                agent_framework=action.agent_framework,
+                body_scope=[action.body_id],
+                capability_scope=[action.capability_id],
+                ttl_ms=300 if outcome == "expired" and session_id == action.session_id else 10_000,
+                peer=peer,
+                creation_id="first",
+            )
+
+        append = ledger.append
+
+        def delayed(event_type, **kwargs):
+            if event_type == "SESSION_CREATED":
+                entered.set()
+                assert release.wait(5)
+                if outcome == "failed":
+                    raise OSError("write failed")
+            return append(event_type, **kwargs)
+
+        try:
+            create("unrelated")
+            monkeypatch.setattr(ledger, "append", delayed)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first = pool.submit(create, action.session_id)
+                try:
+                    assert entered.wait(2)
+                    other = pool.submit(service.heartbeat_session, "unrelated", peer)
+                    assert other.result(timeout=1)["session"]["state"] == "ACTIVE"
+                    for operation, args in (
+                        (create, (action.session_id,)),
+                        (service.request_action, (action, peer)),
+                        (service.get_session, (action.session_id, peer)),
+                        (service.heartbeat_session, (action.session_id, peer)),
+                    ):
+                        with pytest.raises(ControlPlaneError) as pending:
+                            pool.submit(operation, *args).result(timeout=1)
+                        assert pending.value.code == "SESSION_CREATION_PENDING"
+                    if outcome == "closed":
+                        with pytest.raises(ControlPlaneError) as closed:
+                            pool.submit(
+                                service.close_session, action.session_id, peer, creation_id="first"
+                            ).result(timeout=1)
+                        assert closed.value.code == "SESSION_NOT_FOUND"
+                    elif outcome == "expired":
+                        time.sleep(0.35)
+                finally:
+                    release.set()
+
+                if outcome == "committed":
+                    assert first.result(timeout=2)["session"]["state"] == "ACTIVE"
+                else:
+                    with pytest.raises(ControlPlaneError) as error:
+                        first.result(timeout=2)
+                    assert (
+                        error.value.code
+                        == {
+                            "closed": "SESSION_CREATION_REVOKED",
+                            "expired": "SESSION_EXPIRED",
+                            "failed": "LEDGER_UNAVAILABLE",
+                        }[outcome]
+                    )
+                    expected = "LOST" if outcome == "expired" else "CLOSED"
+                    assert (
+                        service.get_session(action.session_id, peer)["session"]["state"] == expected
+                    )
+                    with pytest.raises(ControlPlaneError):
+                        service.request_action(action, peer)
+            assert not ledger.events(event_type="ACTION_SUBMITTED")
+            assert len(ledger.events(event_type="SESSION_CREATED")) == 1 + (outcome != "failed")
+            assert len(ledger.events(event_type="SESSION_CLOSED")) == (outcome == "closed")
+            assert len(ledger.events(event_type="SESSION_LOST")) == (outcome == "expired")
+        finally:
+            service.close()
+
+
 def test_session_manager_enforces_uid_scope_and_monotonic_expiry() -> None:
     manager = SessionManager()
     owner = PeerCredentials(pid=11, uid=1001, gid=1001)

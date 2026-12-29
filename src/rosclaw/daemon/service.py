@@ -735,11 +735,11 @@ class DaemonControlPlane:
                 ttl_ms=ttl_ms,
                 peer=peer,
                 creation_id=creation_id,
+                commit_new=partial(self._append_session_event, "SESSION_CREATED"),
             )
         except SessionError as exc:
-            self._propagate_expired_session(session_id, peer, exc)
+            self._propagate_session_loss(exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
-        self._append_session_event("SESSION_CREATED", session)
         result: dict[str, Any] = {"session": session.to_dict()}
         if creation_id is not None:
             result["session_created_by_request"] = session.creation_id == creation_id
@@ -878,6 +878,11 @@ class DaemonControlPlane:
                 3_600_000,
                 max(60_000, int(float(ttl_sec) * 1000) + 10_000, action.lease_ttl_ms),
             )
+
+            def record_session(created: AgentSession) -> None:
+                self._append_session_event("SESSION_CREATED", created)
+                proposal.owned_session_creation_id = attempt_id
+
             session = self.sessions.create_session(
                 session_id=proposal.action.session_id,
                 actor_id=proposal.action.actor_id,
@@ -888,14 +893,9 @@ class DaemonControlPlane:
                 peer=peer,
                 creation_id=attempt_id,
                 exclusive=bound,
+                commit_new=record_session,
             )
             try:
-                ledger.append(
-                    "SESSION_CREATED",
-                    entity_kind="SESSION",
-                    entity_id=session.session_id,
-                    payload={"session": session.to_dict()},
-                )
                 ledger.append(
                     "OPERATOR_PROPOSAL_CREATED",
                     entity_kind="OPERATOR_PROPOSAL",
@@ -906,13 +906,13 @@ class DaemonControlPlane:
                     },
                 )
                 proposal.audited_transition_count = len(proposal.transitions)
-                if session.creation_id == attempt_id:
-                    proposal.owned_session_creation_id = attempt_id
-                owns_session = session_creation_id is not None and session.creation_id == attempt_id
+                owns_session = (
+                    session_creation_id is not None and proposal.owned_session_creation_id is not None
+                )
             except Exception as exc:  # noqa: BLE001
                 with self._lock:
                     self._mark_ledger_failure_locked(exc)
-                if session.creation_id == attempt_id:
+                if proposal.owned_session_creation_id is not None:
                     self.close_session(
                         session.session_id,
                         peer,
@@ -937,7 +937,7 @@ class DaemonControlPlane:
             )
         except (OperatorProposalError, SessionError) as exc:
             if isinstance(exc, SessionError):
-                self._propagate_expired_session(action.session_id, peer, exc)
+                self._propagate_session_loss(exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         with self._operator_decision_lock:
             self._require_proposal_reader(proposal, peer)
@@ -1383,9 +1383,7 @@ class DaemonControlPlane:
             try:
                 self.sessions.require_action(proposal.action, proposal.origin_peer)
             except SessionError as exc:
-                self._propagate_expired_session(
-                    proposal.action.session_id, proposal.origin_peer, exc
-                )
+                self._propagate_session_loss(exc)
                 self._invalidate_operator_proposal(
                     proposal,
                     code=exc.code,
@@ -1532,7 +1530,7 @@ class DaemonControlPlane:
         try:
             session = self.sessions.heartbeat(session_id, peer)
         except SessionError as exc:
-            self._propagate_expired_session(session_id, peer, exc)
+            self._propagate_session_loss(exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         return {"session": session.to_dict()}
 
@@ -1599,7 +1597,7 @@ class DaemonControlPlane:
                     self._lease_renewals += 1
                     lease = job.to_dict()["action_lease"]
         except SessionError as exc:
-            self._propagate_expired_session(session_id, session_peer, exc)
+            self._propagate_session_loss(exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
         return {"action_id": action_id, "session_id": session_id, "action_lease": lease}
 
@@ -1634,15 +1632,11 @@ class DaemonControlPlane:
         if monotonic_now >= job.lease_expires_monotonic:
             raise ControlPlaneError("ACTION_LEASE_EXPIRED", "Action lease has expired")
 
-    def _propagate_expired_session(
-        self, session_id: str, peer: PeerCredentials, error: SessionError
-    ) -> None:
-        # Only the operation that transitions ACTIVE to LOST reports expiry.
-        # The watchdog cannot rediscover that transition on a later tick.
-        if error.code == "SESSION_EXPIRED":
-            with contextlib.suppress(SessionError):
-                expired = self.sessions.get_session(session_id, peer)
-                self._handle_lost_session(expired)
+    def _propagate_session_loss(self, error: SessionError) -> None:
+        # Only the operation that transitioned the session reports the loss.
+        # A watchdog cannot rediscover that transition on a later tick.
+        if error.lost_session is not None:
+            self._handle_lost_session(error.lost_session)
 
     def arm_runtime(self, reason: str, peer: PeerCredentials) -> dict[str, Any]:
         self._require_daemon_uid(peer, "arm rosclawd")
@@ -1799,7 +1793,7 @@ class DaemonControlPlane:
         try:
             session = self.sessions.require_action(action, target_peer)
         except SessionError as exc:
-            self._propagate_expired_session(action.session_id, target_peer, exc)
+            self._propagate_session_loss(exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
 
         # Keep supervision errors ahead of capability diagnostics, without
@@ -2145,9 +2139,7 @@ class DaemonControlPlane:
             try:
                 self.sessions.require_action(proposal.action, proposal.origin_peer)
             except SessionError as exc:
-                self._propagate_expired_session(
-                    proposal.action.session_id, proposal.origin_peer, exc
-                )
+                self._propagate_session_loss(exc)
                 self._invalidate_operator_proposal(proposal, code=exc.code, message=exc.message)
         if proposal.state is ProposalState.EXPIRED and proposal.audited_transition_count < len(
             proposal.transitions
@@ -2295,7 +2287,7 @@ class DaemonControlPlane:
                     with self._lock:
                         self._submitting = None
         except SessionError as exc:
-            self._propagate_expired_session(action.session_id, peer, exc)
+            self._propagate_session_loss(exc)
             raise ControlPlaneError(exc.code, exc.message) from exc
 
     def _reserved_for_operator(self, action_id: str) -> bool:
@@ -3904,6 +3896,10 @@ class DaemonControlPlane:
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 self._mark_ledger_failure_locked(exc)
+            if event_type == "SESSION_CREATED":
+                raise ControlPlaneError(
+                    "LEDGER_UNAVAILABLE", "rosclawd could not durably record the session"
+                ) from exc
 
     def _fail_action_write(self, job: _ActionJob, exc: Exception, message: str) -> None:
         """Fence failed cancellation writes before notifying a waiting caller."""

@@ -459,3 +459,50 @@ async def test_host_mutation_during_proposal_rpc_cannot_retarget_admission(
         assert not ledger.events(event_type="ACTION_SUBMITTED")
     finally:
         await facade.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_attempt", ["my-attempt", "different-attempt", None])
+async def test_session_cleanup_during_journal_write_respects_admission(
+    waiting, monkeypatch, close_attempt
+):
+    client, service, action, ledger = waiting
+    entered, release = threading.Event(), threading.Event()
+    append = ledger.append
+
+    def delayed(event_type, **kwargs):
+        if event_type == "SESSION_CREATED":
+            entered.set()
+            assert release.wait(5)
+        return append(event_type, **kwargs)
+
+    monkeypatch.setattr(ledger, "append", delayed)
+    first = asyncio.create_task(asyncio.to_thread(client.create_operator_proposal, **_args(action)))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert service.operator_proposals.all() == []
+        with pytest.raises(DaemonRequestError) as pending:
+            client.get_session(action.session_id)
+        assert pending.value.code == "SESSION_CREATION_PENDING"
+        with pytest.raises(DaemonRequestError) as missing:
+            if close_attempt is None:
+                client.close_session(action.session_id)
+            else:
+                client.close_owned_session(
+                    action.session_id, creation_id=close_attempt, reason="interrupted"
+                )
+        assert missing.value.code == "SESSION_NOT_FOUND"
+    finally:
+        release.set()
+    survives = close_attempt == "different-attempt"
+    if survives:
+        assert (await first)["session_created_by_request"]
+    else:
+        with pytest.raises(DaemonRequestError) as revoked:
+            await first
+        assert revoked.value.code == "SESSION_CREATION_REVOKED"
+    state = client.get_session(action.session_id)["session"]["state"]
+    assert state == ("ACTIVE" if survives else "CLOSED")
+    assert len(ledger.events(event_type="SESSION_CREATED")) == 1
+    assert len(ledger.events(event_type="SESSION_CLOSED")) == int(not survives)
+    assert len(ledger.events(event_type="OPERATOR_PROPOSAL_CREATED")) == int(survives)

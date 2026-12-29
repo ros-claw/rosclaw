@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -23,10 +23,13 @@ MAX_SESSION_TTL_MS = 3_600_000
 class SessionError(ValueError):
     """A structured Agent Session validation failure."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(
+        self, code: str, message: str, *, lost_session: AgentSession | None = None
+    ):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.lost_session = lost_session
 
 
 class SessionState(StrEnum):
@@ -77,11 +80,23 @@ class SessionManager:
 
     def __init__(self) -> None:
         self._sessions: dict[str, AgentSession] = {}
+        self._creating: set[str] = set()
         # An interrupted create may reach this manager after its cleanup.
         # Keep the close intent for this daemon generation and authenticated
         # UID. It grants no Session, scope, stop evidence or cross-UID veto.
         self._revoked_admissions: set[tuple[int, str, str | None]] = set()
         self._lock = threading.RLock()
+
+    def _revoked(self, uid: int, session_id: str, creation_id: str | None) -> bool:
+        return (uid, session_id, None) in self._revoked_admissions or (
+            uid,
+            session_id,
+            creation_id,
+        ) in self._revoked_admissions
+
+    def _require_ready(self, session_id: str) -> None:
+        if session_id in self._creating:
+            raise SessionError("SESSION_CREATION_PENDING", "Session creation is in progress")
 
     def create_session(
         self,
@@ -95,6 +110,7 @@ class SessionManager:
         peer: PeerCredentials,
         creation_id: str | None = None,
         exclusive: bool = False,
+        commit_new: Callable[[AgentSession], None] | None = None,
     ) -> AgentSession:
         session_id = _identifier(session_id, "session_id")
         if creation_id is not None:
@@ -105,13 +121,12 @@ class SessionManager:
         normalized_capabilities = _scope(capability_scope, "capability_scope")
         ttl_ms = _ttl(ttl_ms)
         with self._lock:
-            if (peer.uid, session_id, None) in self._revoked_admissions or (
-                peer.uid, session_id, creation_id
-            ) in self._revoked_admissions:
+            if self._revoked(peer.uid, session_id, creation_id):
                 raise SessionError(
                     "SESSION_CREATION_REVOKED",
                     "An earlier close request revoked this UID's pending Session creation",
                 )
+            self._require_ready(session_id)
             existing = self._sessions.get(session_id)
             if existing is not None:
                 expected = (
@@ -152,8 +167,35 @@ class SessionManager:
                 expires_monotonic=time.monotonic() + ttl_ms / 1000.0,
                 creation_id=creation_id,
             )
-            self._sessions[session_id] = session
-            return session
+            if commit_new is None:
+                self._sessions[session_id] = session
+                return session
+            self._creating.add(session_id)
+
+        # A slow journal must never hold the lock used by heartbeats and stops.
+        # Keep a terminal entry on failure so legacy adoption cannot reopen it.
+        committed = False
+        try:
+            commit_new(session)
+            committed = True
+        finally:
+            with self._lock:
+                self._creating.remove(session_id)
+                self._sessions[session_id] = session
+                if not committed:
+                    session.state = SessionState.CLOSED
+                    session.loss_reason = "session_write_failed"
+                elif self._revoked(peer.uid, session_id, creation_id):
+                    session.state = SessionState.CLOSED
+                    session.loss_reason = "creation_revoked"
+                    raise SessionError(
+                        "SESSION_CREATION_REVOKED",
+                        "Session was closed during creation",
+                        lost_session=session,
+                    )
+                else:
+                    self._require_active(session)
+        return session
 
     def adopt_action(self, action: ActionEnvelope, peer: PeerCredentials) -> AgentSession:
         """Create a bounded compatibility Session for a legacy action request."""
@@ -177,9 +219,7 @@ class SessionManager:
 
     def require_action(self, action: ActionEnvelope, peer: PeerCredentials) -> AgentSession:
         with self._lock:
-            session = self._sessions.get(action.session_id)
-            if session is None:
-                raise SessionError("SESSION_NOT_FOUND", "Agent Session does not exist")
+            session = self._get(action.session_id)
             self._require_owner(session, peer)
             self._require_active(session)
             if session.actor_id != action.actor_id:
@@ -204,7 +244,9 @@ class SessionManager:
         if time.monotonic() >= session.expires_monotonic:
             session.state = SessionState.LOST
             session.loss_reason = "heartbeat_timeout"
-            raise SessionError("SESSION_EXPIRED", "Agent Session heartbeat expired")
+            raise SessionError(
+                "SESSION_EXPIRED", "Agent Session heartbeat expired", lost_session=session
+            )
 
     def heartbeat(self, session_id: str, peer: PeerCredentials) -> AgentSession:
         with self._lock:
@@ -282,6 +324,7 @@ class SessionManager:
 
     def _get(self, session_id: str) -> AgentSession:
         normalized = _identifier(session_id, "session_id")
+        self._require_ready(normalized)
         session = self._sessions.get(normalized)
         if session is None:
             raise SessionError("SESSION_NOT_FOUND", "Agent Session does not exist")

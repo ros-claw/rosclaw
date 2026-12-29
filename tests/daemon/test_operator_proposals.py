@@ -358,8 +358,9 @@ def test_agent_can_cancel_only_its_own_pending_proposal(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("borrowed", [True, False])
-def test_cancel_proposal_releases_only_the_session_created_for_it(tmp_path, borrowed):
+@pytest.mark.parametrize("owner_id", ["owner-attempt", "proposal-attempt", None])
+def test_cancel_proposal_releases_only_the_session_created_for_it(tmp_path, owner_id):
+    borrowed = owner_id is not None
     owner = PeerCredentials(pid=111, uid=os.geteuid(), gid=os.getegid())
     action = _action("proposal-in-shared-session")
     with DaemonLedger(tmp_path / "ledger", key_path=tmp_path / "key") as ledger:
@@ -375,7 +376,7 @@ def test_cancel_proposal_releases_only_the_session_created_for_it(tmp_path, borr
                     capability_scope=[action.capability_id],
                     ttl_ms=70_000,
                     peer=owner,
-                    creation_id="owner-attempt",
+                    creation_id=owner_id,
                 )
             result = service.create_operator_proposal(
                 action,
@@ -396,6 +397,7 @@ def test_cancel_proposal_releases_only_the_session_created_for_it(tmp_path, borr
                 )
                 session = service.get_session(action.session_id, owner)["session"]
                 assert session["state"] == ("ACTIVE" if borrowed else "CLOSED")
+            assert len(ledger.events(event_type="SESSION_CREATED")) == 1
             assert len(ledger.events(entity_kind="SESSION", event_type="SESSION_CLOSED")) == int(
                 not borrowed
             )
