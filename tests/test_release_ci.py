@@ -297,7 +297,13 @@ def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
     workflow = Path(__file__).parents[1] / ".github/workflows/seekdb-engine-gate.yml"
     spec = yaml.safe_load(workflow.read_text())
     paths = spec.get("on", spec.get(True))["pull_request"]["paths"]
-    assert "src/rosclaw/memory/runtime_retrieval/**" in paths
+    assert {
+        "src/rosclaw/memory/runtime_retrieval/**",
+        "src/rosclaw/daemon/service.py",
+        "src/rosclaw/contracts/observation.py",
+        "src/rosclaw/memory/physical_cli.py",
+        "src/rosclaw/sense/collectors/file_replay_collector.py",
+    } <= set(paths)
     assert "scripts/ci/verify_seekdb.py" in paths
     assert "tests/fixtures/practice/**" in paths
     assert {
@@ -306,6 +312,8 @@ def test_seekdb_gate_checks_report_and_runs_on_retrieval_changes():
     } <= set(paths)
     steps = spec["jobs"]["gate-h1-server"]["steps"]
     (run,) = (s["run"] for s in steps if "exact-sql.xml" in s.get("run", ""))
+    assert "tests/integration/seekdb/test_fact_roles.py" in run
+    assert "junit_family=legacy" in run
     assert "tests/storage/test_practice_legacy.py" in run
     for file in ("tests/storage/test_runtime_routes.py", "tests/storage/test_outbox_v2.py",
                  "tests/practice/test_fallback_sync.py", "tests/storage/test_retrieval_projection.py"):
