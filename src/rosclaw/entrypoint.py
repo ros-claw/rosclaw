@@ -45,6 +45,7 @@ def _dispatch(argv: list[str]) -> int:
 
     if argv and (
         argv[0] in {"version", "regime"}
+        or argv[:2] in (["ros", "review-navigation"], ["ros", "compile-navigation-body"])
         or (
             argv[0] == "how"
             and len(argv) > 1
@@ -136,6 +137,12 @@ def _dispatch_inspection(argv: list[str]) -> int:
         from rosclaw.version_diag import register_version_command
 
         register_version_command(commands)
+    elif argv[0] == "ros":
+        # Do not spend the caller's observation window building unrelated CLI
+        # services. Keep the same parser, handler and freshness checks.
+        from rosclaw.connectors.ros.cli import add_ros_subparser, dispatch_ros_command
+
+        add_ros_subparser(commands).set_defaults(handler=dispatch_ros_command)
     elif argv[0] == "regime":
         from rosclaw.memory.regime.cli import register_regime_commands
 

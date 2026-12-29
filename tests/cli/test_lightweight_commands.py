@@ -14,6 +14,8 @@ import pytest
         (["--version"], 0, "rosclaw "),
         (["version", "--json"], 0, "rosclaw_version"),
         (["version", "--verbose", "--json"], 0, "wheel_commit"),
+        (["ros", "compile-navigation-body", "--help"], 0, "--policy"),
+        (["ros", "review-navigation", "--help"], 0, "--requirements"),
         (["regime"], 1, "regime requires a subcommand"),
         (["regime", "status", "--help"], 0, "--hand"),
         (["regime", "replay", "--help"], 0, "--practice-id"),

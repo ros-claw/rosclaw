@@ -307,7 +307,7 @@ def test_actual_pinned_cli_compiles_or_refuses_without_runtime(
         timeout=15,
     )
     result = json.loads(completed.stdout)
-    assert result["ok"] is (fault is None)
+    assert result["ok"] is (fault is None), result
     assert completed.returncode == (0 if fault is None else 1)
     assert destination.exists() is (fault is None)
     if fault is None:
