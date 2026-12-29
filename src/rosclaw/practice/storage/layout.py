@@ -17,6 +17,7 @@ from rosclaw.practice.storage.events import (
     owner_fields,
     read_recording_manifest,
     recording_identity,
+    validate_outcome,
 )
 from rosclaw.storage.snapshot_files import _check_reference, _token
 from rosclaw.utils.files import open_directory
@@ -87,25 +88,40 @@ class PracticeLayout:
             if not session or session["practice_id"] != practice_id:
                 raise ValueError("incomplete or mismatched recording session")
             practice["event_count"] = session.get("event_count")
-            asset = catalog.get_artifact_v2(f"{practice_id}_events_jsonl")
-            if asset is not None:
+            seals = {}
+            for kind in ("events_jsonl", "manifest", "episode_json"):
+                asset = catalog.get_artifact_v2(f"{practice_id}_{kind}")
+                if not asset:
+                    continue
                 if (
                     asset.get("session_id") != practice["session_id"]
                     or asset.get("episode_id") != practice.get("episode_id")
-                    or asset.get("artifact_type") != "events_jsonl"
+                    or asset.get("artifact_type") != kind
                     or not isinstance(asset.get("sha256"), str)
                     or type(asset.get("size_bytes")) is not int
                 ):
-                    raise ValueError("invalid event stream binding")
-                self.local_reference(self.events_jsonl_path(practice_id), asset.get("path"))
-                practice["event_seal"] = (asset["sha256"], asset["size_bytes"])
-            elif session.get("artifact_count"):
-                raise ValueError("missing event stream binding")
+                    raise ValueError(f"invalid {kind} binding")
+                self.local_reference(Path(practice[f"{kind}_path"]), asset.get("path"))
+                seals[kind] = (asset["sha256"], asset["size_bytes"])
+            if seals or session.get("artifact_count"):
+                if len(seals) != 3:
+                    raise ValueError("incomplete recording artifact bindings")
+                practice["seals"] = seals
             practice["body_id"] = session.get("body_id")
             metadata = session.get("metadata_json")
             if metadata is not None and not isinstance(metadata, dict):
                 raise ValueError("invalid session domain metadata")
             episode = catalog.get_episode(practice["episode_id"]) if practice.get("episode_id") else None
+            if seals:
+                validate_outcome(practice, session, episode or {})
+                if (metadata and "flush_barrier" in metadata) or catalog.get_artifact_v2(
+                    f"summary_{practice.get('episode_id')}"
+                ):
+                    from rosclaw.practice.storage.catalog import validate_recording_commit
+
+                    validate_recording_commit(
+                        practice_id, practice["event_count"], metadata or {}, require_mcap=False,
+                    )
             scope = recording_identity(practice, [session, metadata or {}, episode or {}])
             practice.update(owner_fields(scope))
             if metadata and "evidence_domain" in metadata:

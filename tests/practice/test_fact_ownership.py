@@ -281,3 +281,125 @@ def test_live_rotation_binds_every_segment_and_preserves_replay(tmp_path):
     assert not load_episode_evidence(pid, tmp_path).found
     with pytest.raises(ValueError):
         layout.load_export_events(pid)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "episode",
+        "manifest",
+        "session",
+        "catalog",
+        "reward",
+        "lost_manifest",
+        "lost_episode",
+        "outcome_field",
+        "capture_failed",
+        "mask_success",
+    ],
+)
+def test_false_success_cannot_enter_evidence_or_sql(tmp_path, capsys, target):
+    import sqlite3
+
+    def failed(doc):
+        doc["outcome"] = "FAILED"
+        doc["reward"] = 0.0
+
+    layout = record(tmp_path, capsys, mutate=failed)
+    root = layout.data_root
+    if target in ("episode", "reward", "outcome_field", "lost_episode"):
+        path = layout.episode_json_path(PID)
+        doc = json.loads(path.read_bytes())
+        if target == "outcome_field":
+            doc.pop("outcome")
+        elif target == "reward":
+            doc["reward"] = 100
+        else:
+            doc["outcome"] = "SUCCESS"
+        path.write_text(json.dumps(doc))
+        if target == "lost_episode":
+            path.unlink()
+    elif target in ("manifest", "lost_manifest"):
+        path = layout.manifest_path(PID)
+        doc = yaml.safe_load(path.read_bytes())
+        doc["status"]["outcome"] = "SUCCESS"
+        path.write_text(yaml.safe_dump(doc))
+        if target == "lost_manifest":
+            path.unlink()
+    else:
+        with sqlite3.connect(layout.catalog_db_path) as db:
+            if target == "session":
+                db.execute("UPDATE practice_sessions SET outcome='success'")
+            elif target == "mask_success":
+                db.execute("UPDATE practice_episodes SET success=1")
+            elif target == "capture_failed":
+                metadata = json.loads(
+                    db.execute("SELECT metadata_json FROM practice_sessions").fetchone()[0]
+                )
+                metadata["flush_barrier"]["ok"] = False
+                db.execute("UPDATE practice_sessions SET metadata_json=?", (json.dumps(metadata),))
+            else:
+                db.execute("UPDATE practices SET outcome='SUCCESS'")
+    assert not load_episode_evidence(EPISODE_ID, root).found
+    assert not PracticeVerifier(root).verify(PID).passed
+    with pytest.raises(ValueError):
+        layout.load_export_events(PID)
+    db = InMemoryKnowledgeStore()
+    with PracticeFactIngestor(root, seekdb_client=db) as writer:
+        assert not writer.ingest_practice(PID).committed
+        assert not db.count("episodes")
+
+
+@pytest.mark.parametrize(
+    "outcome,success",
+    [("success", True), ("FAILED", False), ("partial", False), ("UNKNOWN", False)],
+)
+def test_recorded_outcome_has_one_meaning(tmp_path, capsys, outcome, success):
+    layout = record(tmp_path, capsys, mutate=lambda doc: doc.update(outcome=outcome))
+    proof = load_episode_evidence(EPISODE_ID, layout.data_root)
+    assert proof.found
+    assert proof.episode["practice_episode"]["success"] is success
+    assert PracticeVerifier(layout.data_root).verify(PID).passed
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["all_outcomes", "manifest_edits", "episode_edits", "barrier_removed", "missing_binding"],
+)
+def test_claims_must_still_match_original_header_fingerprints(tmp_path, capsys, target):
+    import sqlite3
+
+    layout = record(tmp_path, capsys)
+    root = layout.data_root
+    manifest_path = layout.manifest_path(PID)
+    episode_path = layout.episode_json_path(PID)
+    with sqlite3.connect(layout.catalog_db_path) as db:
+        if target == "all_outcomes":
+            db.execute("UPDATE practices SET outcome='FAILED'")
+            db.execute("UPDATE practice_sessions SET outcome='failure'")
+            db.execute("UPDATE practice_episodes SET outcome='failure',success=0")
+            doc = yaml.safe_load(manifest_path.read_bytes())
+            doc["status"]["outcome"] = "FAILED"
+            manifest_path.write_text(yaml.safe_dump(doc))
+            episode_path.write_text(
+                json.dumps({**json.loads(episode_path.read_bytes()), "outcome": "FAILED"})
+            )
+        elif target == "manifest_edits":
+            manifest_path.write_text(manifest_path.read_text() + "# edited\n")
+        elif target == "episode_edits":
+            episode_path.write_text(episode_path.read_text() + "\n")
+        elif target == "barrier_removed":
+            metadata = json.loads(
+                db.execute("SELECT metadata_json FROM practice_sessions").fetchone()[0]
+            )
+            metadata.pop("flush_barrier")
+            db.execute("UPDATE practice_sessions SET metadata_json=?", (json.dumps(metadata),))
+        else:
+            db.execute("DELETE FROM practice_artifacts WHERE artifact_type='manifest'")
+    assert not load_episode_evidence(EPISODE_ID, root).found
+    assert not PracticeVerifier(root).verify(PID).passed
+    with pytest.raises(ValueError):
+        layout.load_export_events(PID)
+    db = InMemoryKnowledgeStore()
+    with PracticeFactIngestor(root, seekdb_client=db) as writer:
+        assert not writer.ingest_practice(PID).committed and not db.count("episodes")

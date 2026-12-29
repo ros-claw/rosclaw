@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any
 from rosclaw.contracts.common import recording_domain
 from rosclaw.utils.files import (
     check_json_fields,
+    parse_json_object,
     parse_json_value,
-    read_json_object,
     read_regular_file,
     regular_file,
     unique_json_fields,
@@ -314,6 +314,61 @@ def validate_recording_scope(
     return identity
 
 
+def recording_outcome(outcome: str | None) -> str:
+    """Return a canonical outcome string for storage and schema validation.
+
+    Unknown or empty values are preserved as ``unknown``.  ``FAILED`` is
+    mapped to ``failure`` because :class:`EpisodeSummaryPayload` expects the
+    latter literal.
+    """
+    if not outcome:
+        return "unknown"
+    upper = outcome.upper()
+    if upper == "SUCCESS":
+        return "success"
+    if upper == "FAILED":
+        return "failure"
+    if upper == "PARTIAL":
+        return "partial"
+    if upper == "UNKNOWN":
+        return "unknown"
+    return outcome.lower()
+
+
+def validate_outcome(
+    practice: dict[str, Any], session: dict[str, Any], episode: dict[str, Any],
+) -> None:
+    """Accept the recorder and coordinator spellings, never an inconsistent result."""
+    outcome = practice.get("outcome")
+    if not isinstance(outcome, str):
+        raise RecordingIdentityError("missing recording outcome")
+    expected = recording_outcome(outcome)
+    if expected not in {"success", "failure", "partial", "unknown"} or any(
+        not isinstance(value, str) or recording_outcome(value) != expected
+        for value in (session.get("outcome"), episode.get("outcome"))
+    ) or episode.get("success") is not (expected == "success"):
+        raise RecordingIdentityError("recording outcome disagrees with session or episode")
+
+
+def _check_result(
+    practice: dict[str, Any], manifest: dict[str, Any], episode: dict[str, Any],
+) -> None:
+    status = manifest.get("status")
+    if (
+        manifest.get("schema_version") != "practice.manifest.v1"
+        or episode.get("schema_version") != "practice.episode.v1"
+        or not isinstance(status, dict)
+        or any(
+            "outcome" not in doc or "reward" not in doc
+            or doc["outcome"] != practice["outcome"]
+            or isinstance(doc["reward"], bool) or doc["reward"] != practice.get("reward")
+            for doc in (status, episode)
+        )
+        or status.get("failure_labels") != episode.get("failure_labels")
+    ):
+        raise RecordingIdentityError("inconsistent or missing recording result")
+
+
 class RecordingStream:
     """Validate a single logical stream against the locally bound headers.
 
@@ -326,17 +381,30 @@ class RecordingStream:
         directory = self.path.parent.parent
         docs = [practice]
         self.legacy = False
-        manifest = directory / "manifest.yaml"
-        episode = directory / "episode.json"
-        if expect_manifest and (manifest.exists() or manifest.is_symlink()):
-            docs.append(read_recording_manifest(manifest))
-            self.legacy = migrated_clocks(docs[-1])
-        if episode.exists() or episode.is_symlink():
-            docs.append(read_json_object(episode))
+        manifest_path = directory / "manifest.yaml"
+        episode_path = directory / "episode.json"
+        seals = practice.get("seals", {})
+        self.manifest: dict[str, Any] = {}
+        self.episode: dict[str, Any] = {}
+        raw: dict[str, bytes] = {}
+        if expect_manifest and (manifest_path.exists() or manifest_path.is_symlink()):
+            raw["manifest"] = _manifest_bytes(manifest_path)
+            self.manifest = _parse_manifest(raw["manifest"])
+            docs.append(self.manifest)
+            self.legacy = migrated_clocks(self.manifest)
+        if episode_path.exists() or episode_path.is_symlink():
+            raw["episode_json"] = _manifest_bytes(episode_path)
+            self.episode = parse_json_object(raw["episode_json"])
+            docs.append(self.episode)
         self.identity = validate_recording_scope(practice, [], *docs[1:])
         self.header = practice if practice.get("session_id") else docs[-1]
         recording_domain(self.header, *docs[1:])
-        self.seal = practice.get("event_seal")
+        self.seal = seals.get("events_jsonl")
+        if self.seal and expect_manifest:
+            _check_result(practice, self.manifest, self.episode)
+            for key, content in raw.items():
+                if (hashlib.sha256(content).hexdigest(), len(content)) != seals.get(key):
+                    raise RecordingIdentityError(f"{key} disagrees with recording seal")
         self.events_sha256 = ""
         self.expected = None
         for doc in docs:

@@ -127,11 +127,18 @@ def _load_from_paths(
     if not session_dir.is_dir():
         raise ValueError(f"session not found: {session_dir}")
 
-    has_manifest = manifest_path.exists() or manifest_path.is_symlink()
-    manifest = read_recording_manifest(manifest_path) if has_manifest else {}
-    episode = (
-        read_json_object(episode_path) if episode_path.exists() or episode_path.is_symlink() else manifest
-    )
+    recording = RecordingStream(practice) if practice else None
+    if recording:
+        manifest = recording.manifest
+        has_manifest = bool(manifest)
+        episode = recording.episode or manifest
+    else:
+        has_manifest = manifest_path.exists() or manifest_path.is_symlink()
+        manifest = read_recording_manifest(manifest_path) if has_manifest else {}
+        episode = (
+            read_json_object(episode_path)
+            if episode_path.exists() or episode_path.is_symlink() else manifest
+        )
     if not episode:
         raise ValueError("missing recording header")
     if episode.get("task") is not None and not isinstance(episode["task"], dict):
@@ -145,10 +152,7 @@ def _load_from_paths(
         practice=practice,
     )
 
-    events = (
-        list(RecordingStream(practice).events())
-        if practice else list(iter_recording_events(events_path))
-    )
+    events = list(recording.events() if recording else iter_recording_events(events_path))
     if not events:
         raise ValueError("no events in recording")
     provider = (

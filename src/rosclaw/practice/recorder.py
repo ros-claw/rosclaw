@@ -46,6 +46,7 @@ from rosclaw.practice.storage.events import (
     bind_recorded_event,
     owner_fields,
     recording_identity,
+    recording_outcome,
     session_identity,
 )
 from rosclaw.practice.storage.layout import PracticeLayout, generate_practice_id
@@ -73,27 +74,6 @@ _ALLOWED_SOURCES = {
     "human",
     "system",
 }
-
-
-def _normalize_outcome(outcome: str | None) -> str:
-    """Return a canonical outcome string for storage and schema validation.
-
-    Unknown or empty values are preserved as ``unknown``.  ``FAILED`` is
-    mapped to ``failure`` because :class:`EpisodeSummaryPayload` expects the
-    latter literal.
-    """
-    if not outcome:
-        return "unknown"
-    upper = outcome.upper()
-    if upper == "SUCCESS":
-        return "success"
-    if upper == "FAILED":
-        return "failure"
-    if upper == "PARTIAL":
-        return "partial"
-    if upper == "UNKNOWN":
-        return "unknown"
-    return outcome.lower()
 
 
 def _session_metadata(event: RuntimeEvent) -> dict[str, Any]:
@@ -867,9 +847,9 @@ class PracticeRecorder(RuntimeConsumer):
             skill_id=self._session.skill_id,
             policy_id=self._session.metadata.get("policy_id"),
             outcome=cast(
-                Literal["success", "failure", "partial", "unknown"], _normalize_outcome(outcome)
+                Literal["success", "failure", "partial", "unknown"], recording_outcome(outcome)
             ),
-            success=outcome == "SUCCESS",
+            success=recording_outcome(outcome) == "success",
             failure_labels=labels,
             event_count=event_count,
             metrics={

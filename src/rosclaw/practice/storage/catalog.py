@@ -23,25 +23,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger("rosclaw.practice.storage.catalog")
 
 
-def validate_recording_commit(practice_id: str, count: int, metadata: dict[str, Any]) -> None:
+def validate_recording_commit(
+    practice_id: str, count: int, metadata: dict[str, Any], *, require_mcap: bool = True,
+) -> None:
     barrier = metadata.get("flush_barrier") if isinstance(metadata, dict) else None
+    keys = ["target", "events_watermark", "event_index_watermark", "jsonl_watermark"]
+    sealed = {"status": "sealed", "artifact_id": f"{practice_id}_events_mcap"}
+    if isinstance(barrier, dict) and barrier.get("mcap_recording") == sealed:
+        keys.append("mcap_watermark")
+    elif require_mcap or not isinstance(barrier, dict) or barrier.get("mcap_recording") != {"status": "disabled"}:
+        raise ValueError("incomplete recording commit evidence")
     if not (
-        isinstance(barrier, dict)
-        and barrier.get("ok") is True
+        barrier.get("ok") is True
         and barrier.get("failed_sequences") == {}
-        and barrier.get("mcap_recording")
-        == {"status": "sealed", "artifact_id": f"{practice_id}_events_mcap"}
+        and not barrier.get("capture_errors")
+        and not barrier.get("subscription_interrupted")
         and type(count) is int
         and count >= 0
         and all(
             type(barrier.get(key)) is int and barrier[key] == count
-            for key in (
-                "target",
-                "events_watermark",
-                "event_index_watermark",
-                "jsonl_watermark",
-                "mcap_watermark",
-            )
+            for key in keys
         )
     ):
         raise ValueError("incomplete recording commit evidence")
