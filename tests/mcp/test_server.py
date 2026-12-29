@@ -372,3 +372,28 @@ async def test_missing_selector_explains_document_boundary_without_search(monkey
     assert captured.value.code == "PHYSICAL_MEMORY_QUERY_INVALID"
     assert "cannot search documents" in str(captured.value)
     assert "private-body" not in str(captured.value.to_envelope())
+
+
+@pytest.mark.parametrize(
+    ("transport", "profile"),
+    [("stdio", "harness"), ("stdio", "observe"), ("stdio", "compat"), ("http", "harness")],
+)
+async def test_static_catalog_advertises_pull_only_discovery(tmp_path, transport, profile):
+    """Snapshot resources and startup registrations have no change event publisher."""
+    from rosclaw.mcp.server import build_server
+
+    server = build_server(
+        transport=transport, host="localhost", port=0, robot_id="fixture", profile=None,
+        project_root=str(tmp_path), log_level="ERROR", fixture_mode=True, tool_profile=profile,
+    )
+    async with Client(server) as client:
+        caps = client.server_capabilities
+        assert caps.tools and not caps.tools.list_changed
+        assert not caps.prompts or not caps.prompts.list_changed
+        assert not caps.resources or not (caps.resources.subscribe or caps.resources.list_changed)
+        tools = {tool.name for tool in (await client.list_tools()).tools}
+        assert tools
+        if transport == "stdio" and profile == "harness":
+            assert {"request_guarded_action", "emergency_stop", "get_action_status"} <= tools
+            resources = (await client.list_resources()).resources
+            assert any(str(r.uri) == "rosclaw://daemon/status" for r in resources)

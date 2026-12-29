@@ -193,6 +193,10 @@ def build_server(
         instructions=instructions,
         lifespan=lifespan,
         middleware=[bind_session],
+        # This catalog is fixed at startup and resources are read on demand.
+        # Advertising a change stream would leave hosts listening for events
+        # ROSClaw never publishes and a pending request at stdio shutdown.
+        subscriptions=False,
         version=__version__,
         log_level=log_level.upper(),  # type: ignore[arg-type]
     )
