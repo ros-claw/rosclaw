@@ -21,9 +21,11 @@ HERE = Path(__file__).resolve().parent
 if (HERE.parent.parent / "src/rosclaw/__init__.py").is_file():
     sys.path.insert(0, str(HERE.parent.parent / "src"))
 
-from evaluate import (  # noqa: E402  # noqa: E402
-    aggregate,  # noqa: E402
+from evaluate import (  # noqa: E402
+    SCOPE_KEYS,
+    aggregate,
     audit_labels,
+    audit_rankings,
     cross_robot_leakage,
     evidence_at_k,
     label_recall_at_k,
@@ -52,12 +54,9 @@ def _item_from_bench(row: dict) -> MemoryItem:
     return MemoryItem(
         memory_id=row["memory_id"],
         memory_type=row["memory_type"],
-        robot_id=row["robot_id"],
-        body_id=row.get("body_id"),
-        task_id=row.get("task_id"),
+        **{key: row.get(key) for key in SCOPE_KEYS},
         title=row["title"],
         document=row["document"],
-        outcome=row.get("outcome"),
         confidence=row.get("confidence", 0.85),
         importance=row.get("importance", 0.6),
         event_time=row["event_time"],
@@ -88,10 +87,8 @@ def _run_queries(
     for query in queries:
         memory_query = MemoryQuery(
             text=query["text"],
-            memory_types=query.get("memory_types") or [],
-            robot_id=query.get("robot_id"),
-            body_id=query.get("body_id"),
-            task_id=query.get("task_id"),
+            memory_types=[] if query.get("memory_types") is None else query["memory_types"],
+            **{key: query.get(key) for key in SCOPE_KEYS},
             limit=10,
             require_term_match=require_term_match,
             safety_filter=safety_filter,
@@ -106,10 +103,8 @@ def _run_queries(
         ranked_dicts = [
             {
                 "memory_id": r.memory_id,
-                "robot_id": r.item.robot_id,
                 "memory_type": r.item.memory_type,
-                "task_id": r.item.task_id,
-                "body_id": r.item.body_id,
+                **{key: getattr(r.item, key) for key in SCOPE_KEYS},
                 "stale": "已被新证据取代" in r.item.document,
             }
             for r in results
@@ -346,7 +341,9 @@ def main() -> int:
                         require_term_match=strict,
                     )
                     results[name] = aggregate(rows)
-                    results[name + "_rankings"] = {r["query_id"]: r["ranked_ids"] for r in rows}
+                    rankings = {r["query_id"]: r["ranked_ids"] for r in rows}
+                    results[name + "_rankings"] = rankings
+                    results[name + "_coverage"] = audit_rankings(dataset, queries, answers, rankings, k=5)
                     results[name + "_evidence"] = _evidence_suite(
                         facade, hybrid=index is not None, strict=strict
                     )

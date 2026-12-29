@@ -133,3 +133,68 @@ def test_distinct_coverage_is_separate_from_any_hit_and_decoy_abstention():
     assert scores["answerable_label_recall@5"] == 0.6667
     assert aggregate([decoy])["answerable_label_recall@5"] is None
     assert aggregate([partial, {**row, "answerable": True}])["answerable_label_recall@5"] is None
+
+
+def test_coverage_separates_scope_capacity_and_ranking_without_relabeling():
+    from benchmarks.memory.evaluate import audit_rankings
+
+    records = [{"memory_id": k, "site_id": "Lab"} for k in "abcdef"] + [
+        {"memory_id": "wrong", "site_id": "lab"}, {"memory_id": "unknown"}
+    ]
+    queries = [{"query_id": k, "site_id": "Lab"} for k in ("wide", "small", "decoy")]
+    labels = [
+        {"query_id": "wide", "relevance": dict.fromkeys("abcdef", 1) | {"wrong": 2}},
+        {"query_id": "small", "relevance": {"a": 2, "wrong": 0}},
+        {"query_id": "decoy", "relevance": {}},
+    ]
+    rankings = {"wide": ["a", "b", "b", "wrong", "c"], "small": ["a"], "decoy": ["unknown"]}
+    result = audit_rankings(records, queries, labels, rankings, k=4)
+    assert result["positive_labels"] == 8
+    assert result["reachable_labels"] == 7
+    assert result["retrieved_reachable"] == 3
+    assert result["missed_reachable"] == 4
+    assert result["beyond_cutoff"] == 2
+    assert result["unfilled_reachable"] == 2
+    assert result["reachable_label_recall"] == round((2 / 6 + 1) / 2, 4)
+    assert result["original_label_ceiling"] == round((4 / 7 + 1) / 2, 4)
+    assert result["duplicate_slots"] == 1
+    assert result["missing"] == {"wide": list("cdef")}
+    assert result["scope_violations"] == {"wide": ["wrong"], "decoy": ["unknown"]}
+    assert result["out_of_scope_positive_hits"] == {"wide": ["wrong"]}
+    assert result["decoy_nonempty"] == ["decoy"]
+    assert result["positive_queries"] == 2
+    assert labels[0]["relevance"]["wrong"] == 2
+
+
+def test_scope_audit_checks_all_selectors_and_unknown_robot_ownership():
+    from benchmarks.memory.evaluate import audit_labels, cross_robot_leakage, evidence_at_k
+
+    attributes = ("tenant_id", "project_id", "site_id", "robot_id", "body_id", "task_id", "skill_id", "outcome")
+    scope = dict.fromkeys(attributes, "A")
+    query = {"query_id": "scope", **scope}
+    rows = [{"memory_id": "ok", **scope}] + [
+        {**scope, "memory_id": key, key: None} for key in attributes
+    ]
+    labels = [{"query_id": "scope", "relevance": {r["memory_id"]: 1 for r in rows}}]
+    assert audit_labels(rows, [query], labels)["out_of_scope"] == {"scope": sorted(attributes)}
+    assert evidence_at_k(rows, {"ok"}, query, len(rows))["wrong_object_count"] == len(attributes)
+    assert cross_robot_leakage([{}, {"robot_id": "a"}, {"robot_id": "A"}], "A") == 2 / 3
+    assert cross_robot_leakage([{}], None) == 0
+
+
+def test_audit_rankings_requires_every_query_and_known_nonempty_ids():
+    import pytest
+
+    from benchmarks.memory.evaluate import audit_rankings
+
+    data, queries = [{"memory_id": "x"}], [{"query_id": "q"}]
+    answers = [{"query_id": "q", "relevance": {}}]
+    clean = audit_rankings(data, queries, answers, {"q": []}, 1)
+    assert clean["reachable_label_recall"] is None and clean["original_label_ceiling"] is None
+    for bad in ({}, {"q": ["missing"]}, {"q": [], "extra": []}, {"q": "x"}, {"q": [None]}):
+        with pytest.raises(ValueError):
+            audit_rankings(data, queries, answers, bad, 1)
+    with pytest.raises(ValueError):
+        audit_rankings(data, queries, answers, {"q": []}, 0)
+    with pytest.raises(ValueError):
+        audit_rankings([{"memory_id": ""}], queries, answers, {"q": []}, 1)

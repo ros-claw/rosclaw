@@ -26,6 +26,29 @@ when it returned irrelevant memories. Report the two groups separately.
 The labels are incomplete and some queries repeat. These are development
 regressions, not independent estimates of real task success.
 
+## Where the missing labels went
+
+Each mode includes a separate `_coverage` audit of its saved rankings. Keep
+the historical grades intact. Count each positive once per query. A scoped
+query requires positive identification, including case and tenant, project,
+site, robot, body, task, skill, outcome and allowed memory types when provided.
+Report a missing owner as a scope violation. Inspect all returned IDs in the
+first five for violations, including on decoys and unlabeled records.
+
+For a positive query with G labeled items and R in scope, only min(5, R) can
+fit in the first five. `original_label_ceiling` averages min(5, R) / G.
+`reachable_label_recall` averages distinct in-scope hits / R. Across queries
+`beyond_cutoff` counts the inevitable excess. `unfilled_reachable` counts
+the remaining unused opportunities for positive labels. The `missing` map
+lists every in-scope miss, including the unavoidable excess. A query with
+zero reachable positives fails the fixture audit.
+
+Some historical labels were taken from the first 15 records matching a
+task or robot. Equally relevant documents can fall outside those labels.
+Inspect individual misses and separately authored evidence cases before
+changing ranking. Never tune for insertion order or relax scope to improve
+the historical score.
+
 ## Index changes
 
 The versioned collection indexes the observation followed by its title when

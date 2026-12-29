@@ -5,11 +5,15 @@ from __future__ import annotations
 import math
 from typing import Any
 
+SCOPE_KEYS = (
+    "tenant_id", "project_id", "site_id", "robot_id", "body_id", "task_id", "skill_id", "outcome",
+)
+
 
 def _in_scope(item: dict[str, Any], query: dict[str, Any]) -> bool:
     return all(
         query.get(key) is None or item.get(key) == query[key]
-        for key in ("robot_id", "body_id", "task_id")
+        for key in SCOPE_KEYS
     ) and (not query.get("memory_types") or item.get("memory_type") in query["memory_types"])
 
 
@@ -18,6 +22,8 @@ def audit_labels(
 ) -> dict[str, Any]:
     """Expose unreachable labels separately, preserving the historical denominator."""
     def index(rows: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+        if any(not isinstance(r.get(key), str) or not r[key].strip() for r in rows):
+            raise ValueError(f"missing or invalid {key}")
         result = {r[key]: r for r in rows}
         if not rows or len(result) != len(rows):
             raise ValueError(f"empty or duplicate {key}")
@@ -40,6 +46,59 @@ def audit_labels(
                 raise ValueError(f"no reachable positive label for {key}")
             conflicts[key] = sorted(invalid)
     return {"out_of_scope": conflicts, "unreachable_count": sum(map(len, conflicts.values()))}
+
+
+def audit_rankings(
+    dataset: list[dict[str, Any]], queries: list[dict[str, Any]], labels: list[dict[str, Any]],
+    rankings: dict[str, list[str]], k: int,
+) -> dict[str, Any]:
+    """Account for every positive, including unreachable labels and missed slots."""
+    if type(k) is not int or k <= 0:
+        raise ValueError("positive cutoff required")
+    excluded = audit_labels(dataset, queries, labels)["out_of_scope"]
+    records = {row["memory_id"]: row for row in dataset}
+    grades = {row["query_id"]: row["relevance"] for row in labels}
+    if rankings.keys() != grades.keys():
+        raise ValueError("a ranking is required for each query")
+    missing, violations, forbidden = {}, {}, {}
+    decoys, recalls, ceilings = [], [], []
+    positives = reachable = found = capacity = duplicates = 0
+    for query in queries:
+        key = query["query_id"]
+        ids = rankings[key]
+        if not isinstance(ids, list) or any(not isinstance(i, str) or i not in records for i in ids):
+            raise ValueError(f"invalid ranked IDs for {key}")
+        top = ids[:k]
+        duplicates += len(top) - len(set(top))
+        if wrong := [i for i in top if not _in_scope(records[i], query)]:
+            violations[key] = wrong
+        gold = {i for i, grade in grades[key].items() if grade > 0}
+        if not gold:
+            if top:
+                decoys.append(key)
+            continue
+        eligible = gold.difference(excluded.get(key, []))
+        hits = eligible.intersection(top)
+        if absent := eligible - hits:
+            missing[key] = sorted(absent)
+        if invalid := (gold - eligible).intersection(top):
+            forbidden[key] = sorted(invalid)
+        positives += len(gold)
+        reachable += len(eligible)
+        found += len(hits)
+        capacity += min(k, len(eligible))
+        recalls.append(len(hits) / len(eligible))
+        ceilings.append(min(k, len(eligible)) / len(gold))
+    return {
+        "cutoff": k, "positive_queries": len(recalls), "positive_labels": positives,
+        "reachable_labels": reachable, "retrieved_reachable": found,
+        "missed_reachable": reachable - found, "beyond_cutoff": reachable - capacity,
+        "unfilled_reachable": capacity - found, "duplicate_slots": duplicates,
+        "reachable_label_recall": round(sum(recalls) / len(recalls), 4) if recalls else None,
+        "original_label_ceiling": round(sum(ceilings) / len(ceilings), 4) if ceilings else None,
+        "missing": missing, "scope_violations": violations, "out_of_scope_positive_hits": forbidden,
+        "decoy_nonempty": decoys,
+    }
 
 
 def recall_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
@@ -89,10 +148,10 @@ def ndcg_at_k(ranked_ids: list[str], relevant: dict[str, int], k: int) -> float:
 
 
 def cross_robot_leakage(ranked: list[dict[str, Any]], expected_robot: str | None) -> float:
-    """Fraction of results leaking a different robot into a robot-scoped query."""
+    """Fraction of results without a confirmed robot match on a scoped query."""
     if expected_robot is None or not ranked:
         return 0.0
-    leaked = sum(1 for item in ranked if item.get("robot_id") not in (None, expected_robot))
+    leaked = sum(1 for item in ranked if item.get("robot_id") != expected_robot)
     return leaked / len(ranked)
 
 
