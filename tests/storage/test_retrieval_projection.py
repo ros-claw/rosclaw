@@ -102,9 +102,18 @@ def test_runtime_assembles_configured_projection_outbox_without_practice_http(
         assert read_watermark(native, "memory_items")["failed_count"] == 1
         assert context.outbox.stats()["delivered"] == 0
         assert context.outbox.stats()["retry"] == 1
-        with context.outbox._connection as db:
+        [initial] = context.outbox.records()
+        assert initial.retry_count == 1
+        with context.outbox._lock, context.outbox._connection as db:
             db.execute("UPDATE outbox SET next_retry_at = 0, retry_count = 10")
-        assert rt._projection_worker.flush() == 1
+        # The runtime's background worker can claim the ready retry before
+        # flush(). Count the actual attempt whichever thread claimed it.
+        rt._projection_worker.flush()
+        [retried] = context.outbox.records()
+        assert retried.id == initial.id
+        assert retried.payload_sha256 == initial.payload_sha256
+        assert retried.retry_count == 11
+        assert retried.lease_owner is None
         assert context.outbox.stats()["retry"] == 1
         assert not context.outbox.dead_letters()
     finally:
