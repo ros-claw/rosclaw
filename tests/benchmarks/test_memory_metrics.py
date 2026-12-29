@@ -198,3 +198,57 @@ def test_audit_rankings_requires_every_query_and_known_nonempty_ids():
         audit_rankings(data, queries, answers, {"q": []}, 0)
     with pytest.raises(ValueError):
         audit_rankings([{"memory_id": ""}], queries, answers, {"q": []}, 1)
+
+
+def test_direct_failure_audit_requires_the_symptom_in_scope_and_time():
+    from benchmarks.memory.evaluate import audit_direct_failures
+
+    def failure(key, title, age=0, robot="rig"):
+        return {
+            "memory_id": key, "title": title, "memory_type": "failure", "robot_id": robot,
+            "event_time": 100 * 86400 - age, "status": "active", "outcome": "failure",
+        }
+
+    query = {"robot_id": "rig", "memory_types": ["failure"]}
+    queries = [
+        {**query, "text": "最近 过流", "query_id": "current"},
+        {**query, "text": "temperature too high", "query_id": "temp"},
+    ]
+    records = [
+        failure("temp", "温度过高（rig）"),
+        failure("foreign", "temperature too high on other", robot="other"),
+        failure("a", "current above limit (wear)", 30 * 86400),
+        failure("b", "手指过流（磨损）", 30 * 86400 + 1),
+        failure("c", "current spike"),
+        failure("d", "left rock failed: joint_not_reached"),
+        failure("no", "no temperature too high on rig"),
+        failure("h", "thermal drift on rig"),
+    ]
+    ranks = {"temp": ["foreign", "no", "h", "temp"], "current": ["b", "d", "c", "a"]}
+    result = audit_direct_failures(records, queries, ranks, k=5)
+    assert result == audit_direct_failures(records[::-1], queries, ranks, k=5)
+    assert result["required"] == result["found"] == result["complete"] == 2
+    assert result["returned"] == 8
+    assert result["cases"]["temp"]["direct"] == ["temp"]
+    assert result["cases"]["current"]["direct"] == ["a"]
+    assert result["cases"]["current"]["unsupported"] == ["b", "d", "c"]
+    top = audit_direct_failures(records, queries, ranks, k=3)
+    assert top["found"] == top["complete"] == 0
+    assert top["cases"]["current"]["missing"] == ["a"]
+
+
+def test_direct_failure_audit_preserves_duplicates_and_unknown_rankings_as_errors():
+    import pytest
+
+    from benchmarks.memory.evaluate import audit_direct_failures
+
+    queries = [{"text": "serial timeout", "query_id": "q", "memory_types": ["failure"]}]
+    row = {
+        "memory_id": "f", "title": "serial timeout on rig", "status": "active",
+        "memory_type": "failure", "outcome": "failure", "event_time": 1234,
+    }
+    for ranks in ({}, {"q": ["f", "f"]}, {"q": ["unknown"]}):
+        with pytest.raises(ValueError):
+            audit_direct_failures([row], queries, ranks, k=5)
+    with pytest.raises(ValueError):
+        audit_direct_failures([dict(row, title="port disconnected")], queries, {"q": []}, k=5)

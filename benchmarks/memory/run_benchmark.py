@@ -24,6 +24,7 @@ if (HERE.parent.parent / "src/rosclaw/__init__.py").is_file():
 from evaluate import (  # noqa: E402
     SCOPE_KEYS,
     aggregate,
+    audit_direct_failures,
     audit_labels,
     audit_rankings,
     cross_robot_leakage,
@@ -344,6 +345,7 @@ def main() -> int:
                     rankings = {r["query_id"]: r["ranked_ids"] for r in rows}
                     results[name + "_rankings"] = rankings
                     results[name + "_coverage"] = audit_rankings(dataset, queries, answers, rankings, k=5)
+                    results[name + "_direct_failures"] = audit_direct_failures(dataset, queries, rankings, k=5)
                     results[name + "_evidence"] = _evidence_suite(
                         facade, hybrid=index is not None, strict=strict
                     )

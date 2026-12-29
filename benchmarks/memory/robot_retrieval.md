@@ -194,3 +194,23 @@ A missing original remains unverified even if a copy of its payload exists
 inside the fixture. Exit 1 preserves the report for mismatches or incomplete
 source checks. Exit 2 indicates an input or output error. The report never
 qualifies a release.
+
+## Direct symptom checks
+
+The historical generator takes the first 15 failures on the requested robot
+for some metadata queries, irrespective of the symptom. The old labels and
+all original scores stay in the report. Each mode also includes a
+`_direct_failures` audit on the same returned IDs. This diagnostic covers
+all 12 occurrences of five specific failure templates, including repeated
+questions. It matches the literal bilingual symptom in the fixture title
+after removing only the robot or root-cause suffix. For the recent
+overcurrent question the observation must be within 30 days of the frozen
+reference. A high current reading or a spike alone does not establish that
+a limit was exceeded.
+
+Compare `found` with `possible` (sum of each query's capacity at the
+cutoff) and with `required` (all matching query-record pairs). Each case
+reports missing observations, the first direct hit and unsupported results.
+An unsupported result may provide related context. The audit grants no
+credit for it as direct evidence. This diagnostic was designed after
+examining ranking changes and cannot serve as a blind holdout.

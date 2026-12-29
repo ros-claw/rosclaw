@@ -246,3 +246,69 @@ def aggregate(per_query: list[dict[str, Any]]) -> dict[str, Any]:
             "p99": round(percentile(latencies, 99), 2),
         },
     }
+
+
+# Literal symptom titles from the bilingual fixture grammar. Related symptoms
+# such as a current spike without a limit violation are insufficient here.
+_DIRECT_TITLES = {
+    "finger overcurrent": ("finger overcurrent", "手指过流"),
+    "temperature too high": ("temperature too high", "温度过高"),
+    "serial timeout": ("serial timeout", "串口超时"),
+    "camera no frames": ("camera no frames", "相机无帧"),
+    "最近 过流": ("finger overcurrent", "手指过流", "current above limit", "电流超标"),
+}
+
+
+def audit_direct_failures(
+    dataset: list[dict[str, Any]], queries: list[dict[str, Any]], rankings: dict[str, list[str]], k: int,
+) -> dict[str, Any]:
+    """Re-score frozen rankings independently of ID order or historical grades.
+
+    Only the explicit symptom templates are scored. Each matching observation
+    is distinct. A top-k search can cover at most k of them.
+    """
+    if type(k) is not int or k < 1:
+        raise ValueError("positive cutoff required")
+    ids = {row["memory_id"] for row in dataset}
+    keys = {query["query_id"] for query in queries}
+    if len(ids) != len(dataset) or len(keys) != len(queries) or keys != rankings.keys():
+        raise ValueError("duplicated or missing query, record or ranking")
+    reference = max(row["event_time"] for row in dataset)
+    cases = {}
+    required = found = returned = complete = possible = 0
+    for query in queries:
+        text = query["text"]
+        if text not in _DIRECT_TITLES or query.get("memory_types") != ["failure"]:
+            continue
+        key = query["query_id"]
+        ranked = rankings[key]
+        if not isinstance(ranked, list) or len(ranked) != len(set(ranked)) or set(ranked) - ids:
+            raise ValueError(f"invalid ranking for {key}")
+        direct = set()
+        for row in dataset:
+            if not _in_scope(row, query) or row["status"] != "active" or row["outcome"] != "failure":
+                continue
+            if text.startswith("最近") and reference - row["event_time"] > 30 * 86400:
+                continue
+            # Strip only the generated robot or root-cause suffix.
+            symptom = row["title"].split(" on ")[0].split("（")[0].split(" (")[0]
+            if symptom in _DIRECT_TITLES[text]:
+                direct.add(row["memory_id"])
+        if not direct:
+            raise ValueError(f"missing direct evidence for {key}")
+        top = ranked[:k]
+        hits = direct.intersection(top)
+        required += len(direct)
+        found += len(hits)
+        possible += min(k, len(direct))
+        returned += len(top)
+        complete += hits == direct
+        cases[key] = {
+            "direct": sorted(direct), "missing": sorted(direct - hits),
+            "unsupported": [i for i in top if i not in direct],
+            "first_rank": next((n for n, i in enumerate(top, 1) if i in direct), None),
+        }
+    return {
+        "cutoff": k, "reference": reference, "required": required, "possible": possible,
+        "found": found, "returned": returned, "complete": complete, "cases": cases,
+    }
