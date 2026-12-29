@@ -36,6 +36,13 @@ and fills missing settings. It preserves the workspace identity and existing
 choices. ROSClaw ignores the legacy rosclaw.yaml at the project root.
 Select a verification backend explicitly for simulation tasks.
 
+For `rosclaw provider infer --type physical_model` over HTTP, install
+`python -m pip install '.[provider]'` in the same environment from the reviewed
+checkout. If you installed a wheel, use its `[provider]` extra at the same
+version. `MODEL_PROVIDER_UNAVAILABLE` means the client could not import
+`aiohttp` and sent no request. The model runs in a separate worker and returns
+proposals that still require the runtime guard.
+
 Preview the first boot choices with `rosclaw firstboot --dry-run --json`.
 Product telemetry is off by default on all profiles. Check the current
 workspace with `rosclaw feedback telemetry status`. See

@@ -29,7 +29,7 @@ from rosclaw.contracts.perception import (
 from rosclaw.core.async_utils import run_sync
 from rosclaw.provider.core.errors import ManifestValidationError, RuntimeAdapterError
 from rosclaw.provider.core.manifest import ProviderManifest
-from rosclaw.provider.runtimes.http_runtime import HTTPRuntime
+from rosclaw.provider.runtimes.http_runtime import HTTPDependencyError, HTTPRuntime
 from rosclaw.robot_pack.store import RobotPackStore, RobotPackStoreError
 
 _CAPABILITY = "perception.regions"
@@ -106,6 +106,8 @@ async def _evaluate(
             RuntimeAdapterError.KIND_INVALID_RESPONSE: "MODEL_OUTPUT_INVALID",
         }.get(exc.kind, "MODEL_ENDPOINT_FAILED")
         return code, None, None
+    except HTTPDependencyError:
+        return "MODEL_PROVIDER_UNAVAILABLE", None, None
     except RuntimeError:
         return "MODEL_ENDPOINT_FAILED", None, None
     finally:
@@ -308,6 +310,11 @@ def cmd_provider_infer_physical_model(args: argparse.Namespace) -> int:
         "robot_pack": None,
     }
     code, raw, proposal = _infer_physical_model(args, result)
+    if code == "MODEL_PROVIDER_UNAVAILABLE":
+        result["hint"] = (
+            "Cannot import aiohttp. Install rosclaw[provider] for this ROSClaw version "
+            "in the same Python environment."
+        )
     result.update(
         status="blocked" if code else "ok",
         error_code=code,

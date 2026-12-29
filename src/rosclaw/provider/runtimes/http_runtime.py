@@ -17,6 +17,10 @@ def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+class HTTPDependencyError(RuntimeError):
+    """The optional HTTP client could not be imported."""
+
+
 class HTTPRuntime(RuntimeAdapter):
     """Async HTTP runtime adapter using aiohttp."""
 
@@ -44,7 +48,7 @@ class HTTPRuntime(RuntimeAdapter):
         try:
             import aiohttp
         except ImportError as err:
-            raise RuntimeError("HTTPRuntime requires the ROSClaw provider extra.") from err
+            raise HTTPDependencyError("HTTPRuntime requires the ROSClaw provider extra.") from err
         self._session = aiohttp.ClientSession(
             headers=self.headers, auto_decompress=self.max_response_bytes is None
         )

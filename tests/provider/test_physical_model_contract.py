@@ -159,6 +159,7 @@ STANDALONE_CASES = [
     ("timeout", "MODEL_TIMEOUT", 1),
     ("late_success", "MODEL_TIMEOUT", 1),
     ("redirect", "MODEL_ENDPOINT_FAILED", 1),
+    ("missing_http", "MODEL_PROVIDER_UNAVAILABLE", 0),
 ]
 
 PACK_CASES = STANDALONE_CASES + [
@@ -377,6 +378,8 @@ def test_provider_cli_physical_model_contract(
         }.get(fault, PACK_REF)
         argv.extend(["--robot-pack", pack_ref])
     monkeypatch.setattr(sys, "argv", argv)
+    if fault == "missing_http":
+        monkeypatch.setitem(sys.modules, "aiohttp", None)
     status = main()
     output = json.loads(capsys.readouterr().out)
 
@@ -402,6 +405,10 @@ def test_provider_cli_physical_model_contract(
     if reason:
         assert output["error_code"] == reason
         assert output["proposal"] is None
+        if fault == "missing_http":
+            assert "rosclaw[provider]" in output["hint"]
+            assert not http_timeouts and output["raw"] is None
+            assert output == json.loads((tmp_path / "receipt.json").read_text())
         if fault == "malformed":
             assert output["raw"]["regions"][0]["box"][0] == 1.1
         elif fault == "ood":
