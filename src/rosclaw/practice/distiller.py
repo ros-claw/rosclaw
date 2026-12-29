@@ -8,13 +8,14 @@ into SeekDB by ``PracticeFactIngestor``.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from rosclaw.practice.artifact_store import ArtifactStore
 from rosclaw.practice.ids import generate_asset_id, generate_candidate_id
-from rosclaw.practice.storage.events import RecordingStream, owner_fields
+from rosclaw.practice.storage.events import IncidentLinks, RecordingStream, owner_fields
 from rosclaw.practice.storage.layout import PracticeLayout
 
 
@@ -33,6 +34,52 @@ class EpisodeFactBundle:
     events_sha256: str = ""
     event_count: int = 0
     ownership: dict[str, str] = field(default_factory=dict)
+    other_body_cognition: list[dict[str, Any]] = field(default_factory=list)
+
+    def cognitions(self) -> list[dict[str, Any]]:
+        return [self.body_cognition, *self.other_body_cognition] if self.body_cognition else []
+
+
+@dataclass
+class _BodyObservations:
+    contacts: dict[str, int] = field(default_factory=dict)
+    forces: dict[str, dict[str, Any]] = field(default_factory=dict)
+    temperatures: dict[str, float] = field(default_factory=dict)
+    observed_at: str | float | None = None
+
+    def observe(self, kind: str, payload: dict[str, Any]) -> None:
+        event = payload.get("primary_event" if kind == "physical_feedback_event" else "event_type", "unknown")
+        self.contacts[event] = self.contacts.get(event, 0) + 1
+        if kind != "physical_feedback_event":
+            return
+        for dof, value in (payload.get("force_net") or {}).items():
+            if value is not None:
+                stats = self.forces.setdefault(dof, {"sum": 0, "count": 0, "min": value, "max": value})
+                stats["count"] += 1
+                stats["sum"] += value
+                stats["min"] = min(stats["min"], value)
+                stats["max"] = max(stats["max"], value)
+        for dof, value in (payload.get("temperature") or {}).items():
+            if value is not None:
+                self.temperatures[dof] = max(self.temperatures.get(dof, value), value)
+
+    def finish(self, body_id: str | None, digest: str) -> dict[str, Any]:
+        for stats in self.forces.values():
+            stats["mean"] = stats.pop("sum") / stats["count"]
+        traits = {
+            "no_contact": "no_contact_region", "desired_contact": "desired_contact_region",
+            "over_contact": "over_contact_risk", "temperature_limited": "thermal_limit",
+        }
+        return {
+            "cognition_id": f"cog_{digest}",
+            "body_id": body_id,
+            "schema_version": "rosclaw.body.cognition.v1",
+            "updated_at": self.observed_at,
+            "known_traits": [trait for kind, trait in traits.items() if kind in self.contacts],
+            "force_model": self.forces,
+            "thermal_limits": self.temperatures,
+            "contact_distribution": self.contacts,
+        }
 
 
 class EpisodeFactExtractor:
@@ -77,6 +124,10 @@ class EpisodeFactExtractor:
         practice: dict[str, Any], *, body_id: str | None = None
     ) -> EpisodeFactBundle:
         """Read the event stream against a single snapshot of the recording index."""
+        if body_id is not None and (
+            not isinstance(body_id, str) or not body_id.strip() or practice.get("body_id") not in (None, body_id)
+        ):
+            raise ValueError("conflicting primary body")
         body_id = body_id or practice.get("body_id")
         result = EpisodeFactBundle(
             practice_id=practice["practice_id"],
@@ -84,10 +135,8 @@ class EpisodeFactExtractor:
             episode_id=practice.get("episode_id"),
         )
 
-        contact_distribution: dict[str, int] = {}
-        forces: dict[str, dict[str, Any]] = {}
-        temperatures: dict[str, float] = {}
-        observed_at = None
+        bodies: dict[str | None, _BodyObservations] = {}
+        links = IncidentLinks()
         groups = {
             "failure_event": result.failures,
             "how_intervention_event": result.how_interventions,
@@ -102,73 +151,51 @@ class EpisodeFactExtractor:
                 raise ValueError("invalid event envelope")
             event_type = ev["event_type"]
             payload = ev["payload"]
-            body_id = body_id or ev.get("body_id") or payload.get("body_id")
+            body = links.observe(ev, body_id)
+            body_id = body_id or body
             timestamp = ev.get("timestamp_utc")
             if not timestamp and ev.get("timestamp_ns"):
                 timestamp = ev["timestamp_ns"] / 1e9
-            observed_at = timestamp or observed_at
+            if body == body_id or event_type in {"physical_feedback_event", "contact_event"}:
+                if body not in bodies:
+                    bodies[body] = _BodyObservations()
+                if timestamp:
+                    bodies[body].observed_at = timestamp
             if event_type in groups:
+                if body != body_id and event_type in {"failure_event", "how_intervention_event"}:
+                    payload["body_id"] = body
                 payload.setdefault("timestamp", timestamp)
                 groups[event_type].append(payload)
-            elif event_type == "physical_feedback_event":
-                primary = payload.get("primary_event", "unknown")
-                contact_distribution[primary] = contact_distribution.get(primary, 0) + 1
-                for dof, value in (payload.get("force_net") or {}).items():
-                    if value is not None:
-                        stats = forces.setdefault(
-                            dof, {"sum": 0, "count": 0, "min": value, "max": value}
-                        )
-                        stats["count"] += 1
-                        stats["sum"] += value
-                        stats["min"] = min(stats["min"], value)
-                        stats["max"] = max(stats["max"], value)
-                for dof, value in (payload.get("temperature") or {}).items():
-                    if value is not None:
-                        temperatures[dof] = max(temperatures.get(dof, value), value)
-            elif event_type == "contact_event":
-                kind = payload.get("event_type", "unknown")
-                contact_distribution[kind] = contact_distribution.get(kind, 0) + 1
+            elif event_type in {"physical_feedback_event", "contact_event"}:
+                bodies[body].observe(event_type, payload)
 
         result.ownership = owner_fields(stream.identity)
         result.events_sha256 = stream.events_sha256
-        for stats in forces.values():
-            stats["mean"] = stats.pop("sum") / stats["count"]
-
-        known_traits: list[str] = []
-        if "no_contact" in contact_distribution:
-            known_traits.append("no_contact_region")
-        if "desired_contact" in contact_distribution:
-            known_traits.append("desired_contact_region")
-        if "over_contact" in contact_distribution:
-            known_traits.append("over_contact_risk")
-        if "temperature_limited" in contact_distribution:
-            known_traits.append("thermal_limit")
-
-        result.body_cognition = {
-            "cognition_id": f"cog_{result.events_sha256}",
-            "body_id": body_id,
-            "schema_version": "rosclaw.body.cognition.v1",
-            "updated_at": observed_at,
-            "known_traits": known_traits,
-            "force_model": forces,
-            "thermal_limits": temperatures,
-            "contact_distribution": contact_distribution,
-        }
+        primary = bodies.pop(body_id, _BodyObservations())
+        result.body_cognition = primary.finish(body_id, result.events_sha256)
+        for other, stats in bodies.items():
+            if other is None:
+                if stats.contacts:
+                    raise ValueError("unattributed body observations")
+                continue
+            digest = hashlib.sha256((result.events_sha256 + other).encode()).hexdigest()
+            result.other_body_cognition.append(stats.finish(other, digest))
         return result
 
     def _write_distilled_artifacts(self, result: EpisodeFactBundle) -> None:
         session_id = result.session_id
         episode_id = result.episode_id
 
-        if result.body_cognition:
+        for index, cognition in enumerate(result.cognitions()):
             record = self._artifact_store.write_yaml(
-                f"body_cognition_{result.body_cognition['cognition_id']}",
-                result.body_cognition,
+                f"body_cognition_{cognition['cognition_id']}",
+                cognition,
                 session_id=session_id,
                 episode_id=episode_id,
                 artifact_type="body_cognition",
             )
-            result.artifact_refs["body_cognition"] = record.path
+            key = "body_cognition" if index == 0 else f"body_cognition_{index}"
+            result.artifact_refs[key] = record.path
 
         if result.failures:
             record = self._artifact_store.write_yaml(

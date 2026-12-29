@@ -269,10 +269,10 @@ def _prepare_recording(
         add("failures", _failure(failure, robot_id, episode_id, task_id, body_id), i)
     for i, how in enumerate(bundle.how_interventions):
         add("how_interventions", _how_intervention(how, robot_id, episode_id, task_id), i)
-    if bundle.body_cognition:
+    for cognition in bundle.cognitions():
         add(
             "body_cognition",
-            _body_cognition(bundle.body_cognition, robot_id, bundle.session_id, episode_id),
+            _body_cognition(cognition, robot_id, bundle.session_id, episode_id),
         )
     for i, delta in enumerate(bundle.sim2real_deltas):
         add("sim2real_deltas", _sim2real_delta(delta, robot_id, episode_id), i)
@@ -352,7 +352,7 @@ def _failure(
         "episode_id": episode_id,
         "task_id": task_id,
         "robot_id": robot_id,
-        "body_id": body_id or payload.get("body_id"),
+        "body_id": payload.get("body_id") or body_id,
         "failure_type": payload.get("failure_type", "unknown"),
         "root_cause": payload.get("description", "") or payload.get("root_cause", ""),
         "timestamp": _iso_to_timestamp(payload.get("timestamp")),

@@ -3,11 +3,65 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Generator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from rosclaw.contracts.common import recording_domain
 from rosclaw.memory.seekdb_client import SeekDBSQLStore, StructuredStore
 from rosclaw.practice.storage.layout import PracticeLayout
+from rosclaw.utils.files import parse_json_object
+
+
+def _metadata(row: dict[str, Any]) -> dict[str, Any]:
+    metadata = row.get("metadata")
+    if isinstance(metadata, str):
+        return parse_json_object(metadata)
+    if not isinstance(metadata, dict):
+        raise ValueError("missing practice metadata")
+    return metadata
+
+
+def _timestamp(value: Any) -> float:
+    if type(value) not in (float, int) or not math.isfinite(value):
+        raise ValueError("invalid observation time")
+    return float(value)
+
+
+def _linked(how: dict[str, Any], failure: dict[str, Any], episode: dict[str, Any]) -> bool:
+    """A reference is useful only in the episode where both facts were observed."""
+    if (
+        how.get("failure_id") != failure.get("id")
+        or how.get("episode_id") != failure.get("episode_id")
+        or how.get("episode_id") != episode.get("id")
+        or any(how.get(k) != row.get(k) for k in ("task_id", "robot_id") for row in (episode, failure))
+    ):
+        return False
+    try:
+        if _timestamp(failure.get("timestamp")) > _timestamp(how.get("timestamp")):
+            return False
+        h, f, e = map(_metadata, (how, failure, episode))
+        recording_domain(e, f, h)
+    except (ValueError, RecursionError, OverflowError):
+        return False
+    if any(e.get(k) != doc.get(k) for k in ("tenant_id", "project_id", "site_id") for doc in (f, h)):
+        return False
+    for doc in (f, h):
+        for key, expected in (
+            ("failure_id", failure["id"]), ("episode_id", episode["id"]), ("robot_id", episode["robot_id"]),
+            ("task_id", episode.get("task_id")), ("session_id", e.get("session_id")),
+            ("practice_id", e.get("practice_id")), ("body_id", failure.get("body_id")),
+        ):
+            if doc.get(key) is not None and doc[key] != expected:
+                return False
+    if h.get("intervention_id", how["id"]) != how["id"] or h.get("trace_id") != f.get("trace_id"):
+        return False
+    if h.get("body_id", e.get("body_id")) != failure.get("body_id"):
+        return False
+    how["metadata"] = h
+    return True
 
 
 class PracticeQuery:
@@ -108,39 +162,47 @@ class PracticeQuery:
         outcome: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Query how-intervention records from SeekDB.
+        """Limit the results after matching the exact incident and recording."""
+        return self._responses(failure_type, failure_id, None, outcome, limit)
 
-        ``failure_type`` filters by looking up the linked failure record and
-        checking its ``failure_type`` field.
-        """
-        filters: dict[str, Any] = {}
-        if failure_id:
-            filters["failure_id"] = failure_id
-        if outcome:
-            filters["outcome"] = outcome
+    def _responses(
+        self, failure_type: str | None, failure_id: str | None, episode_id: str | None,
+        outcome: str | None, limit: int,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        if isinstance(self._client, SeekDBSQLStore):
+            links = self._client.intervention_links(failure_type, failure_id, episode_id, outcome, limit)
+        else:
+            links = self._memory_links(failure_type, failure_id, episode_id, outcome)
+        result = []
+        with closing(links):
+            for how, failure, episode in links:
+                if _linked(how, failure, episode):
+                    result.append(how)
+                    if len(result) == limit:
+                        break
+        return result
 
-        interventions = self._client.query(
-            "how_interventions",
-            filters=filters if filters else None,
-            order_by="-timestamp",
-            limit=limit,
-        )
+    def _memory_links(
+        self, failure_type: str | None, failure_id: str | None, episode_id: str | None,
+        outcome: str | None,
+    ) -> Generator[tuple[dict, dict, dict], None, None]:
+        def rows(table: str) -> list[dict]:
+            return self._client.query(table, limit=self._client.count(table))
 
-        if failure_type:
-            failure_ids = {i.get("failure_id") for i in interventions if i.get("failure_id")}
-            failures: dict[str, dict[str, Any]] = {}
-            for fid in failure_ids:
-                if not isinstance(fid, str):
-                    continue
-                rows = self._client.query("failures", filters={"id": fid}, limit=1)
-                if rows:
-                    failures[fid] = rows[0]
-            interventions = [
-                i
-                for i in interventions
-                if failures.get(i.get("failure_id") or "", {}).get("failure_type") == failure_type
-            ]
-        return interventions
+        failures = {f["id"]: f for f in rows("failures") if failure_type in (None, f.get("failure_type"))}
+        episodes = {e["id"]: e for e in rows("episodes")}
+        observations = [
+            row for row in rows("how_interventions") if type(row.get("timestamp")) in (int, float)
+        ]
+        for row in sorted(observations, key=lambda r: (-r["timestamp"], r["id"])):
+            fid, eid = row.get("failure_id"), row.get("episode_id")
+            if (
+                failure_id in (None, fid) and episode_id in (None, eid) and outcome in (None, row.get("outcome"))
+                and fid in failures and eid in episodes
+            ):
+                yield row, failures[fid], episodes[eid]
 
     def list_body_cognition(
         self,
@@ -228,12 +290,7 @@ class PracticeQuery:
         if not failures:
             return None
         failure = dict(failures[0])
-        failure["interventions"] = self._client.query(
-            "how_interventions",
-            filters={"failure_id": failure_id},
-            order_by="-timestamp",
-            limit=100,
-        )
+        failure["interventions"] = self._responses(None, failure_id, failure.get("episode_id"), None, 100)
         return failure
 
     def explain_episode(
@@ -246,12 +303,7 @@ class PracticeQuery:
             "failures": self._client.query(
                 "failures", filters={"episode_id": episode_id}, order_by="-timestamp", limit=100
             ),
-            "how_interventions": self._client.query(
-                "how_interventions",
-                filters={"episode_id": episode_id},
-                order_by="-timestamp",
-                limit=100,
-            ),
+            "how_interventions": self._responses(None, None, episode_id, None, 100),
             "body_cognition": self._client.query(
                 "body_cognition",
                 filters={"episode_id": episode_id},

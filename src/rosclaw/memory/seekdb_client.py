@@ -1854,6 +1854,58 @@ class SeekDBSQLStore(StructuredStore):
             cursor.execute(sql, [*params, max(0, limit)])
             return [self._deserialize_record(dict(row)) for row in cursor.fetchall()]
 
+    def intervention_links(
+        self, failure_type: str | None, failure_id: str | None, episode_id: str | None,
+        outcome: str | None, page_size: int,
+    ) -> Generator[tuple[dict, dict, dict], None, None]:
+        """Read related rows together. The caller limits after checking payload provenance."""
+        sql = """
+            SELECT h.*, f.body_id AS incident_body, f.metadata AS incident_metadata,
+                   f.timestamp AS incident_time, e.metadata AS episode_metadata
+            FROM how_interventions h
+            JOIN failures f ON f.id = h.failure_id AND BINARY f.id = BINARY h.failure_id
+            JOIN episodes e ON e.id = h.episode_id AND BINARY e.id = BINARY h.episode_id
+            WHERE BINARY f.episode_id = BINARY h.episode_id
+              AND BINARY h.robot_id = BINARY e.robot_id AND BINARY f.robot_id = BINARY e.robot_id
+              AND BINARY h.task_id <=> BINARY e.task_id AND BINARY f.task_id <=> BINARY e.task_id
+              AND h.timestamp >= f.timestamp"""
+        params: list[Any] = []
+        for column, value in (
+            ("f.failure_type", failure_type), ("h.failure_id", failure_id),
+            ("h.episode_id", episode_id), ("h.outcome", outcome),
+        ):
+            if value is not None:
+                sql += f" AND {column} = BINARY %s"
+                params.append(value)
+        page_size = max(16, min(page_size, 512))
+        # Closing an iterator at the caller's limit is normal completion.
+        # Each page is already fully buffered, so the connection can be reused.
+        with self._connection as connection, connection.cursor() as cursor, contextlib.suppress(GeneratorExit):
+            after: tuple[float, str] | None = None
+            while True:
+                statement = sql
+                values = list(params)
+                if after is not None:
+                    statement += " AND (h.timestamp < %s OR (h.timestamp = %s AND BINARY h.id > %s))"
+                    values.extend((after[0], after[0], after[1]))
+                statement += " ORDER BY h.timestamp DESC, BINARY h.id LIMIT %s"
+                cursor.execute(statement, [*values, page_size])
+                page = cursor.fetchall()
+                for row in page:
+                    incident = {
+                        "body_id": row.pop("incident_body"), "metadata": row.pop("incident_metadata"),
+                        "timestamp": row.pop("incident_time"), "id": row["failure_id"],
+                    }
+                    episode = {"metadata": row.pop("episode_metadata"), "id": row["episode_id"]}
+                    for key in ("robot_id", "task_id"):
+                        incident[key] = episode[key] = row[key]
+                    incident["episode_id"] = row["episode_id"]
+                    raw = row.pop("metadata")
+                    yield {**self._deserialize_record(row), "metadata": raw}, incident, episode
+                if len(page) < page_size:
+                    break
+                after = (page[-1]["timestamp"], page[-1]["id"])
+
     def read_episodes(
         self, body_id: str | None, skill_id: str | None, outcome: str | None, limit: int
     ) -> list[dict]:
@@ -2326,6 +2378,11 @@ class SeekDBSQLStore(StructuredStore):
             if key == "id" and table in {
                 "memory_items", "memory_evidence", "memory_applicability", "experience_graph",
             }:
+                exact = True
+            if table in {
+                "episodes", "failures", "how_interventions", "body_cognition",
+                "skill_candidates", "promotion_results", "sim2real_deltas",
+            } and (key.endswith("_id") or key in {"id", "failure_type", "intervention_type", "outcome"}):
                 exact = True
             # A usage handle and all of its component IDs are opaque. Database
             # defaults may fold case or accents across distinct attempts.

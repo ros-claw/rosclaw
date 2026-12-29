@@ -558,3 +558,4 @@ def test_seekdb_requires_scoped_practice_proof():
     from scripts.ci.verify_seekdb import REQUIRED, SQL
 
     assert (SQL, "test_scoped_practice_rejects_late_owner_changes_before_sql") in REQUIRED
+    assert (SQL, "test_practice_intervention_scope_precedes_the_sql_window") in REQUIRED

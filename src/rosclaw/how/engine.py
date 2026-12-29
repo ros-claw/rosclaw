@@ -240,11 +240,7 @@ class HeuristicEngine:
         evidence = load_episode_evidence(episode_id, data_root)
         if evidence.errors:
             logger.warning("Failed to read episode evidence for HOW advise: %s", evidence.errors)
-        recorded_body = evidence.episode.get("body_id") or evidence.episode.get("robot_id")
-        usable = evidence.found and bool(body_id) and body_id == recorded_body and all(
-            event.get("body_id") in (None, body_id) for event in evidence.events
-        )
-        events = evidence.events if usable else []
+        events = evidence.body_events(body_id)
 
         error_log = f"{failure} on body {body_id} (episode {episode_id})"
         recovery = self._practice_how_intervention(failure, events)
@@ -272,7 +268,7 @@ class HeuristicEngine:
             "intervention": recovery,
             "evidence": {
                 "event_count": len(events),
-                "sources": evidence.sources if usable else [],
+                "sources": sorted({ev["source"] for ev in events if isinstance(ev.get("source"), str)}),
             },
         }
 

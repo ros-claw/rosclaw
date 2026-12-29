@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -256,6 +257,73 @@ def event_identity(
     if "event_id" in event:
         check_event_id(event["event_id"], seen)
     return resolved
+
+
+def _identifier(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("invalid recording identifier")
+    return value
+
+
+@dataclass
+class IncidentLinks:
+    """Remember compact provenance only. Never retain sensor payloads in this index."""
+
+    origins: dict[str, tuple[str | None, str | None, int | None]] = field(default_factory=dict)
+    failures: dict[str, str] = field(default_factory=dict)
+    responses: set[str] = field(default_factory=set)
+
+    def observe(self, event: dict[str, Any], primary: str | None) -> str | None:
+        payload = event.get("payload", {})
+        trace = event.get("trace_id")
+        when = event.get("timestamp_ns")
+        eid = event.get("event_id")
+        kind = event.get("event_type")
+        body = event.get("body_id")
+        if body is not None:
+            _identifier(body)
+        if trace is not None:
+            _identifier(trace)
+        if when is not None and type(when) is not int:
+            raise ValueError("invalid incident timestamp")
+        if kind in ("physical_feedback_event", "contact_event", "failure_event", "how_intervention_event"):
+            if not isinstance(payload, dict):
+                raise ValueError("invalid observation payload")
+            for key, expected in (("body_id", body), ("trace_id", trace)):
+                declared = payload.get(key)
+                if declared is not None and expected not in (None, _identifier(declared)):
+                    raise ValueError("inconsistent observation identity")
+            body = body or payload.get("body_id")
+            trace = trace or payload.get("trace_id")
+        body = body or primary
+        if kind in ("failure_event", "how_intervention_event"):
+            refs = payload.get("evidence_refs", [])
+            if not isinstance(refs, list) or len({_identifier(r) for r in refs}) != len(refs):
+                raise ValueError("invalid incident references")
+            fid = payload.get("failure_id")
+            if kind == "failure_event":
+                # Older anonymous observations have a deterministic SQL ID but cannot
+                # serve as the named antecedent of an intervention.
+                if fid is not None:
+                    if _identifier(fid) in self.failures:
+                        raise ValueError("ambiguous failure identifier")
+                    self.failures[fid] = _identifier(eid)
+            else:
+                response = _identifier(payload.get("intervention_id"))
+                origin = self.failures.get(_identifier(fid))
+                if not origin or response in self.responses or (refs and origin not in refs):
+                    raise ValueError("unlinked or duplicated intervention")
+                self.responses.add(response)
+                refs = refs or [origin]
+            for ref in refs:
+                prior = self.origins.get(ref)
+                if not prior or prior[:2] != (body, trace) or (
+                    prior[2] is not None and when is not None and prior[2] > when
+                ):
+                    raise ValueError("invalid incident evidence origin")
+        if eid:
+            self.origins[eid] = (body, trace, when)
+        return body
 
 
 def check_wire_event(

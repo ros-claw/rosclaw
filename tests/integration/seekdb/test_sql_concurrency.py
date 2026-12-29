@@ -3299,3 +3299,21 @@ def test_scoped_practice_rejects_late_owner_changes_before_sql(store, tmp_path, 
             rows = store.query(table)
             assert len(rows) == count
             assert all(OWNER.items() <= row["metadata"].items() for row in rows)
+
+
+def test_practice_intervention_scope_precedes_the_sql_window(store, tmp_path, capsys):
+    from tests.practice.test_fact_ownership import record
+    from tests.practice.test_linked_facts import (
+        assert_separate_hands,
+        both_hands,
+        verify_intervention_windows,
+    )
+
+    layout = record(tmp_path, capsys, mutate=both_hands)
+    assert_separate_hands(store, layout.data_root)
+    # Stopping after the first valid result must return the same healthy
+    # connection. Closing a partially consumed iterator is not a SQL failure.
+    assert store._pool._idle
+    before = list(store._pool._idle)
+    verify_intervention_windows(store, layout.data_root)
+    assert set(before) == set(store._pool._idle)

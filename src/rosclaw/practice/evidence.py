@@ -23,6 +23,7 @@ from rosclaw.practice.schemas import (
 )
 from rosclaw.practice.storage.catalog import PracticeCatalog
 from rosclaw.practice.storage.events import (
+    IncidentLinks,
     RecordingStream,
     check_wire_event,
     iter_recording_events,
@@ -57,6 +58,17 @@ class PracticeEpisodeEvidence:
     errors: list[str] = field(default_factory=list)
     scope: dict[str, str | None] = field(default_factory=dict)
     evidence_domain: str = "UNKNOWN"
+
+    def body_events(self, body_id: str) -> list[dict[str, Any]]:
+        """Validate references before filtering. A second body may own a different incident."""
+        if not self.found or not body_id:
+            return []
+        primary = self.episode.get("body_id") or self.episode.get("robot_id")
+        links = IncidentLinks()
+        try:
+            return [ev for ev in self.events if links.observe(ev, primary) == body_id]
+        except ValueError:
+            return []
 
     @property
     def event_count(self) -> int:
