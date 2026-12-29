@@ -208,7 +208,41 @@ def test_clean_wheel_install_smoke(tmp_path) -> None:
     subprocess.run(["uv", "venv", "--python", sys.executable, str(clean)], check=True)
     python = clean / "bin" / "python"
     subprocess.run(
-        ["uv", "pip", "install", "--python", str(python), str(core_wheel), str(plugin_wheel)],
+        ["uv", "pip", "install", "--python", str(python), str(core_wheel)],
+        check=True,
+        timeout=90,
+    )
+    # Resolve the installed Runtime's joint constraints before adding any
+    # simulation data. An editable checkout can hide missing wheel resources.
+    subprocess.run(
+        [
+            str(python), "-I", "-c",
+            """
+from importlib.util import find_spec
+from pathlib import Path
+import sys
+from rosclaw.e_urdf import EURDFParser
+from rosclaw.runtime.eurdf_loader import EURDFLoader
+
+assert find_spec("mujoco") is None
+loader = EURDFLoader()
+path = loader.zoo_path / "ur5e" / "robot.urdf"
+assert path.resolve().is_relative_to(Path(sys.prefix))
+assert path.read_bytes() == Path(sys.argv[1]).read_bytes()
+model = EURDFParser(str(path)).get_model()
+limits = model.get_joint_limits()
+assert len(limits) == loader.load("ur5e").embodiment.dof == 6
+assert set(limits) == set(model.get_actuated_joints())
+assert all(lo < hi for lo, hi in limits.values())
+""",
+            str(Path(repo) / "e-urdf-zoo" / "ur5e" / "robot.urdf"),
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["uv", "pip", "install", "--python", str(python), str(plugin_wheel)],
         check=True,
         capture_output=True,
         timeout=90,

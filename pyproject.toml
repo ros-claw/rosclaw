@@ -150,9 +150,14 @@ Documentation = "https://docs.rosclaw.io"
 "Contact" = "https://github.com/ros-claw/rosclaw"
 
 [tool.hatch.build.targets.wheel]
-# Share the lightweight Body profiles with installed clients. Physics assets
-# are distributed by the optional MuJoCo plugin.
-include = ["/src/rosclaw/", "/src/rosclaw_receipts/", "/e-urdf-zoo/*/*.yaml"]
+# Core needs joint limits for the UR5e trajectory guard. Include only the
+# complete URDF, leaving simulation meshes and MJCF to the MuJoCo plugin.
+include = [
+    "/src/rosclaw/",
+    "/src/rosclaw_receipts/",
+    "/e-urdf-zoo/*/*.yaml",
+    "/e-urdf-zoo/ur5e/robot.urdf",
+]
 sources = {"src" = "", "e-urdf-zoo" = "rosclaw/eurdf_zoo_data"}
 # P0-5：构建戳被 .gitignore（不污工作树）——wheel 必须强制包含。
 artifacts = ["**/_build_stamp.json", "/src/rosclaw/skill/templates/default/.rosclaw/lock.yaml"]
