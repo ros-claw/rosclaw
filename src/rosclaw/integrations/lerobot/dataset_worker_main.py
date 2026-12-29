@@ -15,7 +15,6 @@ import argparse
 import inspect
 import json
 import math
-import shutil
 import sys
 import time
 import traceback
@@ -272,12 +271,12 @@ def _op_inspect_api(request: dict[str, Any]) -> dict[str, Any]:  # noqa: ARG001
         )
 
     try:
-        sig = inspect.signature(LeRobotDataset.create)
+        sig = str(inspect.signature(LeRobotDataset.create))
     except Exception as exc:  # noqa: BLE001
         sig = f"(signature unavailable: {exc})"
 
     api_info = {
-        "create_signature": str(sig),
+        "create_signature": sig,
         "has_add_frame": hasattr(LeRobotDataset, "add_frame"),
         "has_save_episode": hasattr(LeRobotDataset, "save_episode"),
         "has_consolidate": hasattr(LeRobotDataset, "consolidate"),
@@ -305,7 +304,7 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
     normalized_path = request.get("normalized_episode_path", "")
     output_dir = request.get("output_dir", "")
     repo_id = request.get("repo_id", "")
-    fps = float(request.get("fps", 10.0))
+    fps = request.get("fps", 10.0)
     robot_type = request.get("robot_type") or "rosclaw"
     writer_cfg = request.get("writer", {})
     validation_cfg = request.get("validation", {})
@@ -340,6 +339,19 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
             "normalized_episode_invalid",
             f"Could not parse normalized episode: {exc}",
             traceback.format_exc(),
+        )
+
+    source_aligned = episode.get("metadata", {}).get("input_timing_mode") == "source_streams"
+    output_root = Path(output_dir)
+    if output_root.exists() or any(p.is_symlink() for p in (output_root, *output_root.parents)):
+        return _error_response(
+            "export_dataset",
+            "source_export_output_exists" if source_aligned else "dataset_output_exists",
+            f"Dataset export requires a new output directory: {output_root}", "",
+        )
+    if type(fps) not in (int, float) or fps < 1 or (isinstance(fps, float) and not fps.is_integer()):
+        return _error_response(
+            "export_dataset", "dataset_fps_invalid", "Dataset FPS must be a positive integer.", "",
         )
 
     base_dir = normalized_file.parent
@@ -384,24 +396,6 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
             "LeRobotDataset.create is not available.",
             "",
         )
-
-    source_aligned = episode.get("metadata", {}).get("input_timing_mode") == "source_streams"
-    output_root = Path(output_dir)
-    if output_root.exists():
-        if source_aligned:
-            return _error_response(
-                "export_dataset", "source_export_output_exists",
-                f"Source export requires a new output directory: {output_root}", "",
-            )
-        try:
-            shutil.rmtree(output_root)
-        except Exception as exc:  # noqa: BLE001
-            return _error_response(
-                "export_dataset",
-                "dataset_create_failed",
-                f"Could not clear existing output dir: {exc}",
-                traceback.format_exc(),
-            )
 
     write_start = time.perf_counter()
     try:

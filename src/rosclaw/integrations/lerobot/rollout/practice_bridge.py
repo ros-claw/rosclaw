@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -14,8 +15,8 @@ from rosclaw.contracts.common import canonical_json, fact_time_key
 from rosclaw.integrations.lerobot.rollout.state import RolloutStopReason
 from rosclaw.practice.config import PracticeSession, PracticeSummary, resolve_data_root
 from rosclaw.practice.schemas import SCHEMA_VERSION, PracticeEventEnvelope, utc_from_ns
-from rosclaw.practice.storage.catalog import PracticeCatalog
-from rosclaw.practice.storage.events import check_event_id, recording_identity
+from rosclaw.practice.storage.catalog import CatalogReadError, PracticeCatalog
+from rosclaw.practice.storage.events import RecordingStream, check_event_id, recording_identity
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.snapshot_files import _token
 from rosclaw.utils.files import open_directory, parse_json_object, publish_bytes, read_regular_file
@@ -351,6 +352,57 @@ def _write_frames_episode(
     ``rosclaw practice export --format lerobot``.  Returns ``None`` when no
     frames can be built.
     """
+    doc = _project_frames(
+        practice_id, events, robot_id=robot_id, task_id=task_id,
+        policy_path=policy_path, episode_id=episode_id,
+    )
+    if doc is None:
+        return None
+    path = layout.frames_episode_path(practice_id)
+    content = json.dumps(doc, ensure_ascii=False, allow_nan=False).encode()
+    with open_directory(path.absolute().parent) as directory:
+        publish_bytes(directory, path.name, content, replace=False)
+    return path
+
+
+def verify_rollout_frames(path: Path, content: bytes, document: dict[str, Any]) -> None:
+    """Check the actual input bytes and reproduce every frame from the sealed proposal trace."""
+    path = path.absolute()
+    layout = PracticeLayout(path.parents[2]) if len(path.parents) >= 3 else None
+    pid = path.parent.name
+    if layout is None or path != layout.frames_episode_path(pid):
+        raise ValueError("missing rollout recording")
+    try:
+        with PracticeCatalog.recording_snapshot(layout.data_root, layout.catalog_db_path) as catalog:
+            record = layout.snapshot_record(catalog, pid)
+            frames = catalog.get_artifact_v2(f"{pid}_frames_episode_json")
+            if (
+                not record or not frames or not record.get("seals")
+                or record.get("evidence_domain") != "FIXTURE"
+                or frames.get("artifact_type") != "frames_episode_json"
+                or frames.get("session_id") != record.get("session_id")
+                or frames.get("episode_id") != record.get("episode_id")
+                or frames.get("sha256") != hashlib.sha256(content).hexdigest()
+                or frames.get("size_bytes") != len(content)
+            ):
+                raise ValueError("unbound rollout frames")
+            layout.local_reference(path, frames.get("path"))
+    except CatalogReadError as exc:
+        raise ValueError("invalid rollout catalog") from exc
+
+    events = list(RecordingStream(record).events())
+    expected = _project_frames(
+        pid, events, robot_id=record["robot_id"], task_id=record["task_id"],
+        policy_path=record.get("policy_id") or "", episode_id=record["episode_id"],
+    )
+    if canonical_json(expected) != canonical_json(document):
+        raise ValueError("rollout frames disagree with recorded observations or proposals")
+
+
+def _project_frames(
+    practice_id: str, events: list[dict[str, Any]], *, robot_id: str, task_id: str,
+    policy_path: str, episode_id: str,
+) -> dict[str, Any] | None:
     observations: dict[int, dict[str, Any]] = {}
     actions: dict[int, dict[str, Any]] = {}
     feedback: dict[str, dict[str, Any]] = {}
@@ -436,7 +488,7 @@ def _write_frames_episode(
             frame["metadata"]["fixture_feedback"] = feedback[ref]
         frames.append(frame)
 
-    episode_doc = {
+    return {
         "schema_version": "rosclaw.practice.episode.normalized.v2",
         "episode_id": episode_id,
         "robot": {
@@ -454,6 +506,3 @@ def _write_frames_episode(
             "first_timestamp_ns": first_ts,
         },
     }
-    path = layout.frames_episode_path(practice_id)
-    path.write_text(json.dumps(episode_doc, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-    return path

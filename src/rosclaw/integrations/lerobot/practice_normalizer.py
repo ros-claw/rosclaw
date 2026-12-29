@@ -378,6 +378,9 @@ class NormalizedPracticeEpisode:
     operator: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     source_alignment: dict[str, Any] | None = field(default=None, repr=False)
+    # Set only after verifying the exact bytes and projecting the original events.
+    # Never deserialize this trust decision from an episode supplied by the caller.
+    rollout_digest: str | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -444,20 +447,32 @@ def normalize_practice_episode(
             f"Episode file not found: {episode_file}",
         )
 
-    try:
-        raw = json.loads(episode_file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise NormalizationError(
-            "practice_episode_invalid",
-            f"Invalid JSON in episode file: {episode_file}",
-            str(exc),
-        ) from exc
+    from rosclaw.utils.files import parse_json_object, read_regular_file
 
-    if not isinstance(raw, dict):
+    rollout = episode_file.name == "frames_episode.json" and base_dir.parent.name == "sessions"
+    try:
+        content = read_regular_file(episode_file.absolute())
+        raw = parse_json_object(content)
+        metadata = raw.get("metadata")
+        if rollout or (isinstance(metadata, dict) and metadata.get("source") == "lerobot_rollout"):
+            from rosclaw.integrations.lerobot.rollout.practice_bridge import verify_rollout_frames
+
+            rollout = True
+            verify_rollout_frames(episode_file, content, raw)
+            if (
+                (task and task != raw["task"]["text"])
+                or (robot_id and robot_id != raw["robot"]["robot_id"])
+                or body_profile
+            ):
+                raise ValueError("cannot relabel the recorded rollout")
+    except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+        if rollout:
+            raise NormalizationError(
+                "rollout_evidence_invalid", "Cannot verify frames against the original rollout."
+            ) from exc
         raise NormalizationError(
-            "practice_episode_invalid",
-            "Episode file must contain a JSON object.",
-        )
+            "practice_episode_invalid", f"Cannot read episode file: {episode_file}", str(exc),
+        ) from exc
 
     episode = NormalizedPracticeEpisode.from_dict(raw)
     if raw.get("schema_version") == SOURCE_BUNDLE_SCHEMA_VERSION:
@@ -477,7 +492,11 @@ def normalize_practice_episode(
         episode.robot.robot_id = robot_id
     if body_profile:
         episode.robot.body_profile = body_profile
-    if fps is not None and episode.source_alignment is None:
+    if rollout:
+        import hashlib
+
+        episode.rollout_digest = hashlib.sha256(content).hexdigest()
+    elif fps is not None and episode.source_alignment is None:
         episode.fps = fps
 
     if not episode.task.text:

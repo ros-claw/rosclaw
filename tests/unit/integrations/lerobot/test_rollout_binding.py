@@ -4,6 +4,10 @@ import json
 
 import pytest
 
+from rosclaw.integrations.lerobot.practice_normalizer import (
+    NormalizationError,
+    normalize_practice_episode,
+)
 from rosclaw.integrations.lerobot.rollout.practice_bridge import finalize_rollout_practice_session
 from rosclaw.integrations.lerobot.rollout.recorder import RolloutRecorder
 from rosclaw.integrations.lerobot.rollout.state import RolloutStopReason
@@ -197,6 +201,94 @@ def test_second_recorder_cannot_append_to_preexisting_trace(tmp_path):
     assert trace.read_bytes() == before
 
 
+def _proposal_trace(tmp_path):
+    trace = tmp_path / "source"
+    rec = RolloutRecorder(trace, **SCOPE)
+    rec.record_session_created({"session_id": "worker"})
+    for step in (0, 1):
+        parent = rec.record_observation_validated(
+            {"session_id": "worker", "features": {"observation.state": {"values": [step]}}},
+            {"status": "ok"},
+            frame_id=str(step),
+        )
+        rec.record_inference(
+            {
+                "proposal_id": f"proposal-{step}",
+                "session_id": "worker",
+                "step_index": step,
+                "action": {"values": [step + 2]},
+                "policy": {"path": "local-policy"},
+            },
+            0.1,
+            parent_event_id=parent,
+            frame_id=str(step),
+        )
+    rec.record_summary(RESULT)
+    return trace, rec.read_trace()
+
+
+@pytest.mark.parametrize(
+    "fault", ["valid", "relocated", "action", "resealed", "raw", "manifest", "missing", "domain",
+              "detached", "substitute", "robot", "task", "linked"]
+)
+def test_normalizer_checks_rollout_before_training(tmp_path, fault):
+    import hashlib
+    import shutil
+
+    trace, _ = _proposal_trace(tmp_path)
+    root = tmp_path / "data"
+    pid = finalize_rollout_practice_session(trace, RESULT, data_root=root)
+    if fault == "relocated":
+        moved = tmp_path / "moved"
+        root.rename(moved)
+        root = moved
+    layout = PracticeLayout(root)
+    path = layout.frames_episode_path(pid)
+    original = path.read_bytes()
+    overrides = {}
+    if fault in {"action", "resealed", "domain", "substitute"}:
+        raw = json.loads(original)
+        raw["frames"][0]["action"] = [99]
+        if fault == "domain":
+            raw["metadata"]["evidence_domain"] = "REAL"
+        if fault == "substitute":
+            raw["metadata"] = {}
+        payload = json.dumps(raw).encode()
+        path.write_bytes(payload)
+        if fault == "resealed":
+            with PracticeCatalog(layout.catalog_db_path) as catalog:
+                artifact = catalog.get_artifact_v2(f"{pid}_frames_episode_json")
+                artifact.update(sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload))
+                artifact["metadata"] = artifact.pop("metadata_json")
+                catalog.insert_artifact_v2(artifact)
+    elif fault == "raw":
+        raw_path = layout.events_jsonl_path(pid)
+        raw_path.write_bytes(raw_path.read_bytes() + b" ")
+    elif fault == "manifest":
+        layout.manifest_path(pid).unlink()
+    elif fault == "missing":
+        layout.catalog_db_path.unlink()
+    elif fault == "detached":
+        path = shutil.copy(path, tmp_path / "orphan.json")
+    elif fault == "linked":
+        path.unlink()
+        temp = tmp_path / "replaced.json"
+        temp.write_bytes(original)
+        path.symlink_to(temp)
+    elif fault in {"robot", "task"}:
+        overrides["robot_id" if fault == "robot" else "task"] = "other"
+    if fault in {"valid", "relocated"}:
+        episode = normalize_practice_episode(path)
+        assert episode.episode_id == SCOPE["episode_id"]
+        assert episode.metadata["evidence_domain"] == "FIXTURE"
+        assert episode.frames[0].action == [2]
+        return
+    with pytest.raises(NormalizationError) as error:
+        normalize_practice_episode(path, **overrides)
+    assert error.value.code == "rollout_evidence_invalid"
+    assert layout.catalog_db_path.exists() == (fault != "missing")
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -222,29 +314,7 @@ def test_second_recorder_cannot_append_to_preexisting_trace(tmp_path):
     ],
 )
 def test_observation_and_proposal_need_the_same_step_and_model(tmp_path, fault):
-    trace = tmp_path / "source"
-    rec = RolloutRecorder(trace, **SCOPE)
-    rec.record_session_created({"session_id": "worker"})
-    for step in (0, 1):
-        parent = rec.record_observation_validated(
-            {"session_id": "worker", "features": {"observation.state": {"values": [step]}}},
-            {"status": "ok"},
-            frame_id=str(step),
-        )
-        rec.record_inference(
-            {
-                "proposal_id": f"proposal-{step}",
-                "session_id": "worker",
-                "step_index": step,
-                "action": {"values": [step + 2]},
-                "policy": {"path": "local-policy"},
-            },
-            0.1,
-            parent_event_id=parent,
-            frame_id=str(step),
-        )
-    rec.record_summary(RESULT)
-    rows = rec.read_trace()
+    trace, rows = _proposal_trace(tmp_path)
     obs, action = rows[3:5]
     proposal = action["payload"]["inference"]
     if fault == "frame":
@@ -421,3 +491,91 @@ def test_failed_offline_projection_leaves_no_committed_rows(tmp_path, monkeypatc
     monkeypatch.undo()
     assert finalize_rollout_practice_session(trace, RESULT, data_root=root) == "trial"
     assert PracticeVerifier(root).verify("trial", strict=True).passed
+
+
+@pytest.mark.parametrize("case", ["valid", "modified", "existing", "output_in_session", "cwd_shadow", "rate", "override", "worker_declined", "fractional_override"])
+def test_rollout_cli_never_marks_proposals_as_executed(
+    tmp_path, monkeypatch, capsys, case,
+):
+    from pathlib import Path
+
+    from rosclaw.cli import main
+    from rosclaw.integrations.lerobot.dataset_worker_schema import (
+        DatasetInfo,
+        DatasetValidationResult,
+        DatasetWorkerResponse,
+    )
+
+    root = tmp_path / "data"
+    layout = PracticeLayout(root)
+    import time
+    from types import SimpleNamespace
+
+    interval_ns = 200_000_000 if case == "rate" else 250_000_000
+    clock = iter(range(1_800_000_000_000_000_000, 1_900_000_000_000_000_000, interval_ns))
+    monkeypatch.setattr(
+        "rosclaw.integrations.lerobot.rollout.recorder.time",
+        SimpleNamespace(time_ns=clock.__next__, monotonic_ns=time.monotonic_ns),
+    )
+    trace, _ = _proposal_trace(tmp_path)
+    pid = finalize_rollout_practice_session(trace, RESULT, data_root=root)
+    frames = layout.frames_episode_path(pid)
+    output = tmp_path / "dataset"
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path / "home"))
+    if case == "modified":
+        frames.write_bytes(frames.read_bytes() + b" ")
+    elif case == "existing":
+        output.mkdir()
+    elif case == "output_in_session":
+        output = layout.session_dir(pid) / "other"
+    elif case == "cwd_shadow":
+        monkeypatch.chdir(tmp_path)
+        Path(pid).mkdir()
+        fake = json.loads(frames.read_bytes())
+        fake["metadata"] = {}
+        fake["frames"][0]["action"] = [-8]
+        (Path(pid) / "episode.json").write_text(json.dumps(fake))
+
+    calls = []
+
+    def export(**options):
+        staged = json.loads(Path(options["normalized_episode_path"]).read_bytes())
+        calls.append((staged, options["fps"]))
+        output.mkdir(exist_ok=True)
+        if case == "worker_declined":
+            return DatasetWorkerResponse(status="error", op="export_dataset")
+        return DatasetWorkerResponse(
+            status="ok", op="export_dataset", output_dir=str(output), repo_id=options["repo_id"],
+            dataset=DatasetInfo(num_episodes=1, num_frames=2, fps=options["fps"]),
+            validation=DatasetValidationResult(load_ok=True, index_ok=True),
+        )
+
+    monkeypatch.setattr("rosclaw.integrations.lerobot.cli.run_dataset_export", export)
+    override = {"override": ["--fps", "4"], "fractional_override": ["--fps", "2.2"]}
+    monkeypatch.setattr("sys.argv", [
+        "rosclaw", "practice", "export", pid, "--data-root", str(root),
+        "--format", "lerobot", "--writer", "real", "--output", str(output), "--json", *override.get(case, []),
+    ])
+    rc = main()
+    if case == "worker_declined":
+        assert rc != 0 and len(calls) == 1
+        assert not list(output.iterdir())
+        return
+    if case in {"modified", "existing", "output_in_session", "fractional_override"}:
+        assert rc != 0 and not calls
+        assert not (output / "rosclaw_export_report.json").exists()
+        return
+    assert rc == 0
+    ((episode, fps),) = calls
+    assert episode["frames"][0]["action"] == [2]
+    assert episode["fps"] == json.loads(frames.read_bytes())["fps"]
+    assert fps == {"rate": 3, "override": 4}.get(case, 2)
+    report = json.loads((output / "rosclaw_export_report.json").read_bytes())
+    assert report["source"]["practice_id"] == pid
+    assert report["synchronization"]["recorded_fps"] == episode["fps"]
+    assert report["synchronization"]["target_fps"] == fps
+    assert report["synchronization"]["recorded_offsets_sec"] == [0, interval_ns * 2 / 1e9]
+    assert report["source"]["evidence_domain"] == "FIXTURE"
+    assert report["safety"]["contains_executed_actions"] is False
+    assert report["safety"]["action_source"] == "policy_proposal"
+    assert json.loads(capsys.readouterr().out)["safety"] == report["safety"]

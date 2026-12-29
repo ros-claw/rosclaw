@@ -842,24 +842,12 @@ def cmd_practice_export(args: argparse.Namespace) -> int:
 
     if args.format == "lerobot":
         practice_id = args.practice_id or episode_id
-        if practice_id:
-            episode_dir = Path(practice_id)
-            if not episode_dir.is_dir():
-                candidate = Path(args.data_root) / practice_id
-                episode_dir = candidate
-                # Practice sessions live under <data_root>/sessions/<id>; fall
-                # back to that layout when the flat path does not resolve.
-                sessions_candidate = Path(args.data_root) / "sessions" / practice_id
-                if not (candidate / "episode.json").exists() and sessions_candidate.is_dir():
-                    episode_dir = sessions_candidate
-            # Rollout-imported sessions carry a frame-level episode built from
-            # the trace; prefer it over the summary-only episode.json.
-            if episode_dir.is_dir():
-                frames_file = episode_dir / "frames_episode.json"
-                if frames_file.exists():
-                    episode_dir = frames_file
-        else:
-            episode_dir = Path(args.data_root)
+        from rosclaw.integrations.lerobot.cli import _resolve_episode_path
+
+        episode_dir = _resolve_episode_path(argparse.Namespace(
+            episode_dir=episode_dir_arg if not args.practice_id else None,
+            episode_id=practice_id or args.data_root, data_root=args.data_root,
+        ))
 
         has_writer_arg = hasattr(args, "writer")
         if not has_writer_arg:
@@ -4244,7 +4232,7 @@ def _main() -> int:
         "--repo-id", required=True, help="Dataset repo id (e.g., local/rosclaw_minimal)"
     )
     lerobot_export_dataset_parser.add_argument(
-        "--fps", type=float, default=None, help="Frames per second (source bundle FPS or 10 by default)"
+        "--fps", type=float, default=None, help="Positive integer playback FPS (defaults to recording rate rounded to nearest integer)"
     )
     lerobot_export_dataset_parser.add_argument(
         "--task", default=None, help="Override task text for the exported episode"
@@ -5276,7 +5264,7 @@ def _main() -> int:
         "--fps",
         type=float,
         default=None,
-        help="Frames per second for real writer (default: inferred or 10)",
+        help="Positive integer playback FPS for real writer (default: inferred or 10)",
     )
     practice_export_parser.add_argument(
         "--task", default=None, help="Override task text for the exported episode"

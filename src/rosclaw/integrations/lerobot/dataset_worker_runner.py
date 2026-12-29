@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -100,8 +101,8 @@ class LeRobotDatasetWorkerRunner:
 
         try:
             normalized_path_in_temp = self._copy_normalized_bundle(request.normalized_episode_path)
-            request_copy = DatasetWorkerRequest.from_dict(request.to_dict())
-            request_copy.normalized_episode_path = str(normalized_path_in_temp)
+            # Preserve the original JSON type of fps. Coercion would accept True as 1 Hz.
+            request_copy = replace(request, normalized_episode_path=str(normalized_path_in_temp))
 
             request_path.write_text(
                 json.dumps(request_copy.to_dict(), indent=2),
@@ -189,7 +190,7 @@ class LeRobotDatasetWorkerRunner:
                     response = self._enforce_profile_completeness(request, response)
                     if not response.ok:
                         return response
-                    response = self._write_sidecars(request, response)
+                    response = self._write_sidecars(request_copy, response)
                 return response
 
             return _runtime_error_response(
@@ -341,12 +342,9 @@ class LeRobotDatasetWorkerRunner:
         return response
 
     def _copy_normalized_bundle(self, normalized_episode_path: str) -> Path:
-        """Copy the normalized episode JSON and referenced images into the temp dir.
+        """Stage a private copy without using image references as destination names."""
+        from rosclaw.utils.files import read_regular_file
 
-        The worker resolves image paths relative to the JSON file's parent
-        directory, so we mirror the original directory structure under the temp
-        dir and update the JSON path accordingly.
-        """
         if not self._temp_dir:
             raise RuntimeError("Temp dir not created")
 
@@ -358,28 +356,30 @@ class LeRobotDatasetWorkerRunner:
             raise FileNotFoundError(f"Normalized episode file not found: {src_json}")
 
         dest_json = self._temp_dir / "normalized_episode.json"
-        shutil.copy2(src_json, dest_json)
-
+        payload = read_regular_file(src_json.absolute())
         try:
-            data = json.loads(src_json.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+            data = json.loads(payload)
+        except (ValueError, UnicodeError):
+            dest_json.write_bytes(payload)
             return dest_json
 
-        base_dir = src_json.parent
-        metadata = data.get("metadata") or {}
-        source_dir = metadata.get("source_dir")
-        if source_dir:
-            candidate = Path(source_dir)
-            if candidate.exists():
-                base_dir = candidate
+        metadata = data.setdefault("metadata", {})
+        base_dir = Path(metadata.get("source_dir") or src_json.parent)
+        staged: dict[Path, str] = {}
         for frame in data.get("frames", []):
             images = frame.get("observation", {}).get("images", {})
-            for _camera_name, rel_path in images.items():
-                src_image = base_dir / rel_path
-                if src_image.exists():
-                    dest_image = self._temp_dir / rel_path
-                    dest_image.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_image, dest_image)
+            for camera, reference in images.items():
+                source = Path(os.path.abspath(base_dir / reference))
+                if source not in staged:
+                    name = f"image-{len(staged)}"
+                    content = read_regular_file(source)
+                    with (self._temp_dir / name).open("xb") as image:
+                        image.write(content)
+                    staged[source] = name
+                images[camera] = staged[source]
+
+        metadata["source_dir"] = str(self._temp_dir)
+        dest_json.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
         return dest_json
 

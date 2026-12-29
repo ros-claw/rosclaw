@@ -652,12 +652,16 @@ def _resolve_episode_path(args: argparse.Namespace) -> Path:
     if not episode_id:
         raise ValueError("Episode identifier or path is required.")
     candidate = Path(episode_id)
+    if not args.episode_dir and candidate.name == str(episode_id) and candidate.name != "..":
+        data_root = resolve_data_root(getattr(args, "data_root", None))
+        for path in (data_root / "sessions" / candidate, data_root / candidate):
+            if path.exists() or path.is_symlink():
+                candidate = path
+                break
     if candidate.is_dir():
-        return candidate
-    data_root = resolve_data_root(getattr(args, "data_root", None))
-    from_data_root = data_root / episode_id
-    if from_data_root.is_dir():
-        return from_data_root
+        frames = candidate / "frames_episode.json"
+        if frames.exists() or frames.is_symlink():
+            return frames
     return candidate
 
 
@@ -704,6 +708,25 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
         return 1
 
     alignment = normalized.source_alignment
+    rate = normalized.fps
+    if normalized.rollout_digest is not None:
+        from rosclaw.practice.storage.layout import PracticeLayout
+
+        if not dry_run:
+            try:
+                PracticeLayout(episode_path.absolute().parents[2]).check_export_path(
+                    normalized.metadata["practice_id"], output_dir,
+                )
+            except ValueError as exc:
+                print(f"[rosclaw-lerobot] {exc}", file=sys.stderr)
+                return 1
+        # The writer supports a fixed integer rate. Preserve the raw timing in
+        # the report even when an operator selects a different playback rate.
+        rate = max(1, int(normalized.fps + 0.5)) if fps is None else fps
+    if rate < 1 or not float(rate).is_integer():
+        print("[rosclaw-lerobot] Dataset FPS must be a positive integer.", file=sys.stderr)
+        return 1
+
     if dry_run:
         try:
             prof = resolve_profile(
@@ -757,10 +780,10 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             print(f"[rosclaw-lerobot] Dry-run inference failed: {exc}", file=sys.stderr)
             return 1
 
-    if alignment is not None and (output_dir.exists() or output_dir.is_symlink()):
+    if output_dir.exists() or any(p.is_symlink() for p in (output_dir, *output_dir.parents)):
         error = {
-            "code": "source_export_output_exists",
-            "message": f"Source export requires a new output directory: {output_dir}",
+            "code": "source_export_output_exists" if alignment is not None else "dataset_output_exists",
+            "message": f"Dataset export requires a new output directory: {output_dir}",
         }
         if args.json:
             print(json.dumps({"status": "error", "error": error}))
@@ -778,7 +801,7 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 normalized_episode_path=str(normalized_path),
                 output_dir=str(output_dir),
                 repo_id=repo_id,
-                fps=normalized.fps if alignment is not None else (10.0 if fps is None else fps),
+                fps=rate,
                 use_videos=use_videos,
                 visual_storage_mode=visual_storage_mode,
                 profile=profile,
@@ -823,8 +846,27 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 report.source["alignment_sidecar"] = "meta/rosclaw/source_alignment.json"
             report.synchronization = alignment["synchronization"]
             report.missingness = alignment["missingness"]
-        if alignment is None or response.ok:
-            write_dataset_export_report(report, output_dir)
+        if normalized.rollout_digest is not None:
+            report.source.update(
+                type="rosclaw_rollout", practice_id=normalized.metadata["practice_id"],
+                evidence_domain="FIXTURE", frames_sha256=normalized.rollout_digest,
+            )
+            report.safety.update(
+                contains_executed_actions=False, action_source="policy_proposal",
+                execution_context="fixture", actions_are_historical=False,
+            )
+            report.synchronization = {
+                "recorded_fps": normalized.fps,
+                "target_fps": rate,
+                "first_timestamp_ns": normalized.metadata["first_timestamp_ns"],
+                "recorded_offsets_sec": [frame.timestamp for frame in normalized.frames],
+            }
+        if response.ok:
+            try:
+                write_dataset_export_report(report, output_dir)
+            except (OSError, ValueError) as exc:
+                report.status = "error"
+                report.error = {"code": "dataset_report_write_failed", "message": str(exc)}
 
         if args.json:
             payload = {
@@ -832,6 +874,9 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
                 "output_dir": str(output_dir),
                 "repo_id": repo_id,
                 "dataset": report.dataset,
+                "source": report.source,
+                "safety": report.safety,
+                "synchronization": report.synchronization,
                 "validation": report.validation,
                 "feature_groups": report.feature_groups,
                 "sidecar_files": response.sidecar_files,
@@ -840,7 +885,6 @@ def cmd_lerobot_export_dataset(args: argparse.Namespace) -> int:
             }
             if alignment is not None:
                 payload.update({
-                    "synchronization": report.synchronization,
                     "missingness": report.missingness,
                     "profile": report.profile,
                 })
@@ -1766,7 +1810,7 @@ def cmd_lerobot_rollout_rh56_shadow(args: argparse.Namespace) -> int:
         )
     import yaml as _yaml
 
-    contract_doc = {}
+    contract_doc: dict[str, Any] = {}
     contract_path = Path(args.policy_path) / "policy_contract.yaml"
     if contract_path.exists():
         with contextlib.suppress(Exception):

@@ -13,8 +13,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from rosclaw.firstboot.workspace import get_rosclaw_home
+from rosclaw.utils.files import open_directory, publish_bytes, read_json_object
 
 DATASET_EXPORT_SCHEMA_VERSION = "rosclaw.lerobot.dataset_export.v1.2"
 LEGACY_SCHEMA_VERSIONS = [
@@ -142,66 +144,44 @@ def write_dataset_export_report(
     suffix: str = "",
 ) -> Path:
     """Write a report to the output directory and update the latest report link."""
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    report_path = Path(output_dir) / "rosclaw_export_report.json"
+    data = json.dumps(report.to_dict(), indent=2, ensure_ascii=False, allow_nan=False).encode()
+    with open_directory(report_path.absolute().parent, create=True) as directory:
+        publish_bytes(directory, report_path.name, data, replace=False)
 
-    report_path = output_dir / "rosclaw_export_report.json"
-    report_path.write_text(json.dumps(report.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-
-    export_dir = get_dataset_export_dir()
-    export_dir.mkdir(parents=True, exist_ok=True)
-
-    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", report.target.get("repo_id", "unknown"))
-    filename = f"{timestamp}_{safe_name}.json"
+    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+    label = report.target.get("repo_id", "unknown")
     if suffix:
-        filename = f"{timestamp}_{safe_name}_{suffix}.json"
-
-    persistent_path = export_dir / filename
-    persistent_path.write_text(json.dumps(report.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-
-    latest_link = export_dir / "latest.json"
-    try:
-        if latest_link.exists() or latest_link.is_symlink():
-            latest_link.unlink()
-        latest_link.symlink_to(persistent_path.name)
-    except OSError:
-        latest_link.write_text(json.dumps({"latest_report": persistent_path.name}, indent=2), encoding="utf-8")
+        label += "_" + suffix
+    safe_name = re.sub(r"[^a-zA-Z0-9_.-]", "_", label)[:160]
+    filename = f"{timestamp}_{uuid4().hex}_{safe_name}.json"
+    with open_directory(get_dataset_export_dir().absolute(), create=True) as archive:
+        publish_bytes(archive, filename, data, replace=False)
+        pointer = json.dumps({"latest_report": filename}).encode()
+        publish_bytes(archive, "latest.json", pointer)
 
     return report_path
 
 
 def read_latest_dataset_export_report() -> DatasetExportReport | None:
-    """Return the most recent dataset export report, or None if none exists."""
-    export_dir = get_dataset_export_dir()
-    latest_link = export_dir / "latest.json"
-    if latest_link.is_symlink():
-        target = latest_link.resolve()
-        if target.exists():
-            return _read_report_file(target)
-        return None
-
-    if latest_link.exists():
-        try:
-            redirect = json.loads(latest_link.read_text(encoding="utf-8"))
-            target = export_dir / redirect.get("latest_report", "")
-            if target.exists():
-                return _read_report_file(target)
-        except Exception:  # noqa: BLE001
-            pass
-
-    reports = sorted(export_dir.glob("*.json"), reverse=True)
-    for candidate in reports:
-        if candidate.name != "latest.json":
-            return _read_report_file(candidate)
-    return None
-
-
-def _read_report_file(path: Path) -> DatasetExportReport | None:
+    """Follow the current pointer or a legacy relative link within this archive."""
+    export_dir = get_dataset_export_dir().absolute()
+    latest = export_dir / "latest.json"
+    name: str | None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return DatasetExportReport.from_dict(data)
-    except Exception:  # noqa: BLE001
+        if latest.is_symlink():
+            name = str(latest.readlink())
+        elif latest.exists():
+            name = read_json_object(latest).get("latest_report")
+        else:
+            name = max((p.name for p in export_dir.glob("*.json")), default=None)
+        if (
+            not isinstance(name, str) or Path(name).name != name or name == latest.name
+            or not name.endswith(".json")
+        ):
+            return None
+        return DatasetExportReport.from_dict(read_json_object(export_dir / name))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         return None
 
 
@@ -231,7 +211,7 @@ def get_dataset_export_validation_status(
     if report.status != "ok":
         message = "Latest dataset export failed."
         if report.error and report.error.get("message"):
-            message = report.error.get("message")
+            message = str(report.error["message"])
         return {
             "state": "failed",
             "message": message,
@@ -401,7 +381,11 @@ def report_from_worker_response(
             "num_episodes": validation.get("num_episodes"),
             "sample_keys": validation.get("sample_keys", []),
         },
-        safety=build_safety_block(),
+        safety={
+            **build_safety_block(),
+            "contains_executed_actions": None,
+            "action_source": "unverified_recording",
+        },
         limitations=build_limitations_block(feature_names),
         timing=timing,
         error=error,
