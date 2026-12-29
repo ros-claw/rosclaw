@@ -130,3 +130,29 @@ def test_segment_rejects_malformed_nonfinite_and_extreme_endpoints(invalid):
     space = CircleSpace(np.ones((64, 64), bool), 0.05, [0, 0], 0.20)
     assert not space.safe_segment(invalid, [1, 1])
     assert not space.safe_segment([1, 1], invalid)
+
+
+@pytest.mark.parametrize("shift", [0.0, -9000.0, 9000.0])
+def test_free_capsule_excludes_outlying_row_and_rechecks_current_mask(monkeypatch, shift):
+    # The adjacent row is separated from the swept disk by 2.5 cm. A full
+    # free-window certificate should not need two more neighborhood scans.
+    free = np.ones((64, 64), dtype=bool)
+    free[25, 30] = False
+    space = CircleSpace(free, 0.05, [shift, shift], 0.20)
+    start = space.origin + [0.5, 1.525]
+    finish = space.origin + [2.5, 1.525]
+    calls = []
+    original = space.safe_point
+
+    def observe(point):
+        calls.append(point)
+        return original(point)
+
+    monkeypatch.setattr(space, "safe_point", observe)
+    assert oracle(space, start, finish)
+    assert space.safe_segment(start, finish)
+    assert not calls
+    free[26, 30] = False
+    assert not oracle(space, start, finish)
+    assert not space.safe_segment(start, finish)
+    assert not space.safe_segment(finish, start)

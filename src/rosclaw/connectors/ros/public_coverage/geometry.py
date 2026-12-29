@@ -165,22 +165,48 @@ class CircleSpace:
 
     def safe_segment(self, start, finish):
         start, finish = np.asarray(start, dtype=float), np.asarray(finish, dtype=float)
+        if start.shape != (2,) or finish.shape != (2,):
+            return False
+        x, y = float(start[0]), float(start[1])
+        u, v = float(finish[0]), float(finish[1])
+        if not all(map(math.isfinite, (x, y, u, v))):
+            return False
+        ox, oy = float(self.origin[0]), float(self.origin[1])
+        xmin, xmax = min(x, u) - ox, max(x, u) - ox
+        ymin, ymax = min(y, v) - oy, max(y, v) - oy
+        height, width = self.free.shape
+        step = self.resolution
         if (
-            start.shape != (2,)
-            or finish.shape != (2,)
-            or not np.isfinite(start).all()
-            or not np.isfinite(finish).all()
+            min(xmin, ymin) <= self.radius
+            or xmax >= width * step - self.radius
+            or ymax >= height * step - self.radius
         ):
             return False
-        relative = np.asarray([start, finish]) - self.origin
-        extent = np.asarray(self.free.shape[::-1]) * self.resolution
-        if not ((relative > self.radius) & (relative < extent - self.radius)).all():
-            return False
+
+        # The capsule is contained in the endpoint box expanded by the
+        # contact radius. Pad outwards on both sides before taking floors
+        # so even a lower grid-line tangency includes the preceding cell.
+        # Restrict this shortcut to metric maps where the 1 nm padding
+        # dominates rounding. Read the current mask for every query.
+        reach = math.hypot(self.radius, 1e-7)
+        pad = reach + 1e-9
+        if (
+            step >= 0.001
+            and max(width, height) * step <= 20000
+            and max(abs(ox), abs(oy), abs(x), abs(y), abs(u), abs(v)) <= 10000
+            and min(xmin, ymin) > pad
+            and xmax < width * step - pad
+            and ymax < height * step - pad
+        ):
+            left, right = math.floor((xmin - pad) / step), math.floor((xmax + pad) / step)
+            bottom, top = math.floor((ymin - pad) / step), math.floor((ymax + pad) / step)
+            if self.free[bottom : top + 1, left : right + 1].all():
+                return True
+
         # Enumerate closed cells on both sides of a bounding grid line. A
         # lower cell whose upper edge is tangent must not disappear from the
         # slice. Include the existing squared-distance tolerance in this
         # broad phase; the exact capsule predicate below remains unchanged.
-        reach = math.hypot(self.radius, 1e-7)
         lower = np.maximum(
             0,
             np.floor((np.minimum(start, finish) - reach - self.origin) / self.resolution).astype(
@@ -196,18 +222,6 @@ class CircleSpace:
             + 2,
         )
         cells = np.argwhere(~self.free[lower[1] : upper[1], lower[0] : upper[0]])
-        # A free bounding rectangle contains the entire swept capsule.
-        # Certify exterior clearance separately, away from all rounding
-        # and contact boundaries. Border/large-coordinate cases retain
-        # the original exact endpoint predicates below. No map is cached.
-        if (
-            not len(cells)
-            and self.resolution >= 0.001
-            and np.max(np.abs(np.asarray([self.origin, start, finish]))) <= 10000
-            and (relative > reach + 1e-9).all()
-            and (relative < extent - reach - 1e-9).all()
-        ):
-            return True
         if not self.safe_point(start) or not self.safe_point(finish):
             return False
         if not len(cells):
