@@ -757,11 +757,14 @@ jobs:
           import json
           import os
           import zipfile
+          from pathlib import Path
 
           wheels = glob.glob("dist/rosclaw-*.whl")
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as wheel:
               names = set(wheel.namelist())
+              urdf = "rosclaw/eurdf_zoo_data/ur5e/robot.urdf"
+              assert wheel.read(urdf) == Path("e-urdf-zoo/ur5e/robot.urdf").read_bytes()
               assert json.loads(wheel.read("rosclaw/_build_stamp.json")) == {"commit": os.environ["GITHUB_SHA"]}
           required = {
               "rosclaw/_build_stamp.json",
@@ -814,7 +817,7 @@ jobs:
               for n in names
           )
           profiles = {n for n in names if n.startswith("rosclaw/eurdf_zoo_data/")}
-          assert profiles == {
+          assert profiles == {urdf} | {
               path.replace("e-urdf-zoo/", "rosclaw/eurdf_zoo_data/", 1)
               for path in glob.glob("e-urdf-zoo/*/*.yaml")
           }
@@ -851,6 +854,7 @@ jobs:
               (stamp,) = [n for n in names if n.endswith("/src/rosclaw/_build_stamp.json")]
               assert json.load(sdist.extractfile(stamp)) == {"commit": os.environ["GITHUB_SHA"]}
           required_fragments = (
+              "e-urdf-zoo/ur5e/robot.urdf",
               "src/rosclaw/skill/templates/default/.rosclaw/lock.yaml",
               "src/rosclaw/daemon/cli.py",
               "src/rosclaw/native_archive.py",

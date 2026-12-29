@@ -11,7 +11,9 @@
 !worker_plugins/lerobot_policy_rosclaw_rh56/policies/rh56_reference_policy_v1/**
 !worker_plugins/lerobot_policy_rosclaw_rh56/src/lerobot_policy_rosclaw_rh56/**
 !e-urdf-zoo/*/*.yaml
+!e-urdf-zoo/ur5e/robot.urdf
 !src/rosclaw/**
+!src/rosclaw_receipts/**
 **/__pycache__
 **/*.pyc
 **/.env*

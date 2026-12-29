@@ -13,7 +13,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES
+from rosclaw.e_urdf import EURDFParser
+from rosclaw.runtime.eurdf_loader import EURDFLoader
 from rosclaw.version_diag import wheel_commit
+from rosclaw_receipts import CONTRACT_FILES
 
 
 def cli(*args: str) -> dict:
@@ -24,6 +27,14 @@ async def verify(expected_commit: str, previous: str | None) -> None:
     assert os.getuid() != 0 and wheel_commit() == expected_commit
     for extra in ("mujoco", "scipy", "powercontext", "pyseekdb", "torch", "openai"):
         assert find_spec(extra) is None, extra
+    core = distribution("rosclaw")
+    for name in CONTRACT_FILES:
+        assert core.locate_file(f"rosclaw_receipts/{name}").is_file(), name
+    loader = EURDFLoader()
+    urdf = loader.zoo_path / "ur5e" / "robot.urdf"
+    assert urdf.samefile(core.locate_file("rosclaw/eurdf_zoo_data/ur5e/robot.urdf"))
+    model = EURDFParser(str(urdf)).get_model()
+    assert len(model.get_joint_limits()) == loader.load("ur5e").embodiment.dof == 6
     suite = cli("simforge", "suite", "validate")
     assert suite["valid"] and len(suite["validated_tasks"]) == 5
     status = cli("daemon", "status", "--json")

@@ -51,3 +51,15 @@ def test_default_stack_runs_the_installed_daemon_and_probes_its_socket():
 def test_core_images_can_build_without_simulator_or_agent_packages(name):
     image = (Path(__file__).resolve().parents[2] / name).read_text()
     assert not any(token in image for token in (".[dev]", ".[sim]", "rosclaw-sandbox-mujoco"))
+
+
+def test_default_docker_context_keeps_core_wheel_includes():
+    root = Path(__file__).resolve().parents[2]
+    project = tomllib.loads((root / "pyproject.toml").read_text())
+    includes = project["tool"]["hatch"]["build"]["targets"]["wheel"]["include"]
+    # The default context starts empty. Match directory includes recursively
+    # and keep file patterns narrow so plugin meshes stay out of Core.
+    rules = (root / "Dockerfile.dockerignore").read_text().splitlines()
+    assert rules[0] == "**"
+    expected = {f"!{p.lstrip('/')}" + ("**" if p.endswith("/") else "") for p in includes}
+    assert expected <= set(rules)

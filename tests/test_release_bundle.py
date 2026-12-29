@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -142,7 +144,6 @@ def test_legacy_directory_survives_failed_public_check(tmp_path, monkeypatch):
 @pytest.mark.parametrize("stop_after", ["current", "bin/rosclaw", "previous"])
 def test_next_locked_operation_recovers_process_death(tmp_path, layout, stop_after):
     """Exit without running any Python cleanup, then reopen the same prefix."""
-    import subprocess
 
     bundle = manager()
     prefix = prefix_at(tmp_path)
@@ -270,3 +271,57 @@ def test_daemon_rejects_retired_or_uncommitted_environment(tmp_path):
     (pending / "pending").unlink()
     with _hold_bundle_release(prefix / "current/.venv"):
         pass
+
+
+@pytest.mark.parametrize("checkout", [False, True], ids=["source-archive", "git"])
+def test_core_staging_preserves_only_required_zoo_inputs(tmp_path, checkout):
+    """Exercise the real staging entry point outside the developer checkout."""
+    root = Path(__file__).resolve().parents[1]
+    repo = tmp_path / "source tree"
+    script = Path("scripts/release/stage_core.sh")
+    (repo / script.parent).mkdir(parents=True)
+    shutil.copyfile(root / script, repo / script)
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
+        shutil.copyfile(root / name, repo / name)
+    for name in (
+        "src/rosclaw",
+        "configs",
+        "worker_plugins",
+        "benchmarks",
+        "plugins/rosclaw-harness",
+        "plugins/powercontext-physical",
+    ):
+        directory = repo / name
+        directory.mkdir(parents=True)
+        (directory / "fixture").touch()
+    zoo = Path("e-urdf-zoo")
+    required = [zoo / "ur5e/robot.urdf", zoo / "ur5e/robot.eurdf.yaml", zoo / "limo/safety.yaml"]
+    for path in required:
+        (repo / path.parent).mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / path, repo / path)
+    (repo / zoo / "ur5e/robot.mjcf.xml").touch()
+    (repo / zoo / "other").mkdir()
+    (repo / zoo / "other/robot.urdf").touch()
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "ROSCLAW_RELEASE_"))}
+    env.update(GIT_CEILING_DIRECTORIES=str(tmp_path), GIT_CONFIG_GLOBAL=os.devnull)
+    if checkout:
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, env=env, text=True).strip()
+
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "v1")
+        commit = git("rev-parse", "HEAD")
+    else:
+        commit = "e" * 40
+        (repo / "src/rosclaw/_build_stamp.json").write_text(json.dumps({"commit": commit}))
+
+    stage = tmp_path / "outside"
+    output = subprocess.check_output(
+        ["bash", repo / script, sys.executable, stage, "source"], cwd=tmp_path, env=env, text=True
+    )
+    assert output.strip() == commit
+    files = {p.relative_to(stage): p.read_bytes() for p in (stage / zoo).rglob("*") if p.is_file()}
+    assert files == {p: (repo / p).read_bytes() for p in required}

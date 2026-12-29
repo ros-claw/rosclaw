@@ -106,7 +106,13 @@ if [[ ${2:-} ]]; then
   .venv/bin/python -I - <<'PYCORE'
 import importlib.util
 import os
+from pathlib import Path
+import sys
+from rosclaw.runtime.eurdf_loader import EURDFLoader
 from rosclaw.version_diag import installed_stamp
+urdf = EURDFLoader().zoo_path / "ur5e" / "robot.urdf"
+assert urdf.resolve().is_relative_to(Path(sys.prefix))
+assert urdf.read_bytes() == Path("e-urdf-zoo/ur5e/robot.urdf").read_bytes()
 assert installed_stamp()[1] == os.environ["GITHUB_SHA"]
 for module in ("mujoco", "torch", "pyseekdb", "openai", "pytest"):
     assert importlib.util.find_spec(module) is None, module

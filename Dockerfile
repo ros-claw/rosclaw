@@ -27,7 +27,7 @@ stamp.unlink(missing_ok=True)
 if commit := os.getenv("ROSCLAW_BUILD_COMMIT"):
     if not re.fullmatch("[0-9a-f]{40}", commit):
         raise ValueError("Expected a full Git commit ID")
-    stamp.write_text(json.dumps({"commit": commit}))
+    stamp.write_text(json.dumps({"commit": commit}) + "\n")
 PY
 RUN pip install --no-cache-dir --no-compile . && pip check
 
