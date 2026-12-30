@@ -824,6 +824,34 @@ def _decode_fact(table: str, row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def validate_receipt_payload(row: dict[str, Any], payload: dict[str, Any]) -> None:
+    """Check terminal receipt semantics after validating the source-specific envelope."""
+    from rosclaw.kernel.contracts import (
+        TERMINAL_ACTION_STATES,
+        ActionState,
+        EvidenceDomain,
+        ExecutionMode,
+        evidence_domain_for_mode,
+    )
+
+    if (
+        type(row["source_sequence"]) is not int
+        or not 1 <= row["source_sequence"] < 2**63
+        or not row["action_id"].strip()
+        or not row["body_id"]
+        or any(payload.get(k) != row[k] for k in ("action_id", "body_id", "evidence_domain"))
+    ):
+        raise ValueError("receipt does not match its physical fact")
+    domain = EvidenceDomain(row["evidence_domain"])
+    if "final_state" in payload and ActionState(payload["final_state"]) not in TERMINAL_ACTION_STATES:
+        raise ValueError("receipt does not have a terminal state")
+    if "mode" in payload and payload.get("execution_mode", payload["mode"]) != payload["mode"]:
+        raise ValueError("inconsistent receipt modes")
+    for key in ("mode", "execution_mode"):
+        if key in payload and evidence_domain_for_mode(ExecutionMode(payload[key])) != domain:
+            raise ValueError("receipt execution mode disagrees with its evidence domain")
+
+
 def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
     """Apply one identity and content check at ingestion, recovery and retrieval."""
     if table not in FACT_TABLES or not isinstance(row, dict):
@@ -843,32 +871,10 @@ def validate_physical_fact(table: str, row: dict[str, Any]) -> None:
     check_json_fields(payload)
     fact_time_key(row["recorded_at"])
     if table == "daemon_receipt_facts":
-        from rosclaw.kernel.contracts import (
-            TERMINAL_ACTION_STATES,
-            ActionState,
-            EvidenceDomain,
-            ExecutionMode,
-            evidence_domain_for_mode,
-        )
-
         keys = ("scope_id", "source_id", "source_sequence")
-        if (
-            not re.fullmatch("[0-9a-f]{64}", row["source_id"])
-            or type(row["source_sequence"]) is not int
-            or not 1 <= row["source_sequence"] < 2**63
-            or not row["action_id"].strip()
-            or not row["body_id"]
-            or any(payload.get(k) != row[k] for k in ("action_id", "body_id", "evidence_domain"))
-        ):
+        if not re.fullmatch("[0-9a-f]{64}", row["source_id"]):
             raise ValueError("receipt does not match its physical fact")
-        domain = EvidenceDomain(row["evidence_domain"])
-        if "final_state" in payload and ActionState(payload["final_state"]) not in TERMINAL_ACTION_STATES:
-            raise ValueError("receipt does not have a terminal state")
-        if "mode" in payload and payload.get("execution_mode", payload["mode"]) != payload["mode"]:
-            raise ValueError("inconsistent receipt modes")
-        for key in ("mode", "execution_mode"):
-            if key in payload and evidence_domain_for_mode(ExecutionMode(payload[key])) != domain:
-                raise ValueError("receipt execution mode disagrees with its evidence domain")
+        validate_receipt_payload(row, payload)
     else:
         keys = ("scope_id", "practice_id", "episode_id")
         if (

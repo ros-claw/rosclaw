@@ -572,11 +572,15 @@ def _search_episodes(store: PhysicalFactReader, query: PhysicalMemoryQuery, scop
         before=search.before,
         limit=search.candidate_limit,
     )
+    # A reader that ignored LIMIT may hide a conflicting version beyond the cut.
+    # Refuse the page without scanning unbounded data or returning a partial winner.
+    if len(candidates) > search.candidate_limit:
+        return {"status": "CANDIDATE_WINDOW_LIMIT"}
     if any(row.get(key) != value for row in candidates for key, value in filters.items()):
         return {"status": "FACT_SCOPE_MISMATCH"}
     matches = []
     seen: dict[str, str] = {}
-    for row in candidates[: search.candidate_limit]:
+    for row in candidates:
         match = receipt_match(row, summary=True)
         if match["status"] != "FOUND":
             return match
@@ -694,6 +698,29 @@ def retrieve_physical(
                 lambda: _read_procedure(facade, procedure_registry, query, trusted_scope_id),
             )
         )
+
+    def exact_fact(selected_id: str) -> dict[str, Any]:
+        assert store is not None
+        return _read_receipt(facade, store, query, trusted_scope_id, selected_id)
+
+    return run_physical_reads(
+        facade, query, trusted_scope_id, reads, deadline,
+        exact_fact=exact_fact, artifact_lookup=artifact_lookup,
+    )
+
+
+def run_physical_reads(
+    facade: MemoryRetrievalFacade,
+    query: PhysicalMemoryQuery,
+    trusted_scope_id: str,
+    reads: list[_Read],
+    deadline: float,
+    *,
+    archive_sha256: str | None = None,
+    exact_fact: Callable[[str], dict[str, Any]] | None = None,
+    artifact_lookup: ArtifactLookup | None = None,
+) -> dict[str, Any]:
+    """One budget and evidence policy for live and explicitly archived reads."""
     selected = reads[: query.max_experts]
     omissions = {read.expert: "EXPERT_BUDGET" for read in reads[query.max_experts :]}
     futures = {read.expert: _bounded_read(read) for read in selected if monotonic() < deadline}
@@ -719,8 +746,14 @@ def retrieve_physical(
         "hits": [],
         "omissions": omissions,
     }
-    if _size(report) > query.max_bytes and report["current_body"] is not None:
-        report["current_body"] = None
+    body_field = "current_body"
+    if archive_sha256 is not None:
+        body_field = "snapshot_body"
+        report["schema_version"] = "rosclaw.physical-archive-result.v1"
+        report["archive_sha256"] = archive_sha256
+        report[body_field], report["current_body"] = report["current_body"], None
+    if _size(report) > query.max_bytes and report[body_field] is not None:
+        report[body_field] = None
         omissions["body"] = "CONTEXT_BUDGET_INSUFFICIENT"
     for expert, result in results.items():
         if result.get("omission"):
@@ -741,11 +774,19 @@ def retrieve_physical(
                 "value": match["value"],
             }
             if expert == "task-episodic":
-                for key in ("receipt_kind", "dispatch_acceptance", "get_execution_receipt"):
-                    hit[key] = match[key]
-                if report["current_body"] is not None:
+                if archive_sha256 is None:
+                    for key in ("receipt_kind", "dispatch_acceptance", "get_execution_receipt"):
+                        hit[key] = match[key]
+                if report[body_field] is not None:
                     hit["experts"].append("body")
-                    hit["compatibility"] = facade.body_history_compatibility(match, report["current_body"])
+                    body = report[body_field]
+                    hit["compatibility"] = facade.body_history_compatibility(match, body)
+                    if archive_sha256 is not None:
+                        hit["snapshot_compatibility"] = (
+                            facade.body_snapshot_compatibility(match, body)
+                            if body.get("observation_state") in ("live", "replay")
+                            else "CURRENT_OBSERVATION_UNAVAILABLE"
+                        )
             if len(report["hits"]) >= query.top_k:
                 omissions.setdefault(expert, "TOP_K_BUDGET")
                 break
@@ -757,14 +798,10 @@ def retrieve_physical(
                     # Never label an older, shorter episode as the newest.
                     break
     if query.include_powercontext:
-        def exact_fact(selected_id: str) -> dict[str, Any]:
-            if action_id is not None:
-                return results["task-episodic"]
-            assert store is not None
-            return _read_receipt(facade, store, query, trusted_scope_id, selected_id)
-
-        _link_artifact(report, query, exact_fact, artifact_lookup, deadline)
-    if report["hits"] or report["current_body"] is not None:
+        assert exact_fact is not None and archive_sha256 is None
+        lookup = (lambda _: results["task-episodic"]) if query.action_id is not None else exact_fact
+        _link_artifact(report, query, lookup, artifact_lookup, deadline)
+    if report["hits"] or report[body_field] is not None:
         report["status"] = "PARTIAL" if omissions else "FOUND"
     else:
         report["status"] = "ABSTAIN"

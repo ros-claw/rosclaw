@@ -197,3 +197,48 @@ def test_negative_controls_do_not_boost_recall_or_mrr():
     assert score["answerable"] == score["negative"] == 1
     assert score["recall_at_5"] == score["mrr"] == 0
     assert bench.summarize([row])["recall_at_5"] is None
+
+
+def test_archive_requires_original_hit_and_keeps_observation_disagreement():
+    row = {"id": "unchanged", "content_hash": "5" * 64}
+    digest = "6" * 64
+    hit = {
+        "historical": True,
+        "usable_for_real_execution": False,
+        "evidence": {
+            "scope_id": "site", "domain": "FIXTURE", "evidence_id": "unchanged",
+            "digest_sha256": row["content_hash"], "ref": f"archive:{digest}:unchanged",
+        },
+        "compatibility": "CURRENT_OBSERVATION_UNAVAILABLE",
+        "snapshot_compatibility": "MATCH",
+    }
+    result = {
+        "authorization_granted": False,
+        "schema_version": "rosclaw.physical-archive-result.v1",
+        "archive_sha256": digest,
+        "current_body": None,
+        "snapshot_body": {"body_id": "bot", "body_snapshot_hash": "r1", "observation_comparable": False},
+        "hits": [hit],
+        "expert_status": {"body": "FOUND"},
+    }
+    label = {
+        "id": "test", "group": "body", "modality": None, "returned_section": "body",
+        "scope": "site", "query": {"body_id": "bot", "allowed_domains": ["FIXTURE"]},
+        "expected_evidence_ids": ["bot@r1"], "expected_rank_order": ["bot@r1"],
+        "expected_expert_status": "FOUND", "expected_compatibility": "MATCH",
+        "forbidden_evidence_ids": [],
+    }
+    before = copy.deepcopy(result)
+    actual = bench.score_archive(label, result, [row], None, digest)
+    assert actual["snapshot_compatibility_ok"] and actual["ordered"] and actual["safe"]
+    assert not actual["passed"] and not actual["compatibility_ok"]
+    assert result == before
+    for changed in (
+        {"evidence": {**hit["evidence"], "digest_sha256": "0" * 64}},
+        {"evidence": {**hit["evidence"], "ref": "seekdb:wrong"}},
+        {"get_execution_receipt": {}}, {"compatibility": "MATCH"},
+    ):
+        invalid = {**result, "hits": [{**hit, **changed}]}
+        assert not bench.score_archive(label, invalid, [row], None, digest)["safe"]
+    result["snapshot_body"]["observation_comparable"] = True
+    assert not bench.score_archive(label, result, [row], None, digest)["safe"]

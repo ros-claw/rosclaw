@@ -179,8 +179,9 @@ wheel with MCAP. No product database, model service or device is used.
 
 The runner verifies the frozen input manifest and the original installed
 report by SHA-256. It scores the same 60 labels for the historical output, the
-old fixture rows read verbatim, and synthetic rows with current identifiers
-and recording metadata. Only the scorer translates identifiers. The files
+old fixture rows read verbatim by the current store, the explicitly pinned
+archive, and synthetic rows with current identifiers and recording metadata.
+Only the scorer for the synthetic arm translates identifiers. The files
 under the input directory stay unchanged. The two damaged controls retain
 their invalid digests. These fixture rows lack authenticated ledger provenance
 and must never enter the production import path.
@@ -194,6 +195,44 @@ A missing original remains unverified even if a copy of its payload exists
 inside the fixture. Exit 1 preserves the report for mismatches or incomplete
 source checks. Exit 2 indicates an input or output error. The report never
 qualifies a release.
+
+### Reading a pre-ledger archive offline
+
+A local Python caller can inspect an exact historical action or a single
+recording window. Supply the SHA-256 from an independently checked inventory.
+A digest from the same unchecked file would only identify its bytes.
+
+```python
+from rosclaw.contracts.physical_memory import PhysicalMemoryQuery
+from rosclaw.memory.runtime_retrieval.archive import PhysicalArchive
+from rosclaw.utils.files import read_regular_file
+
+def read_failure(path, pinned_sha256, operator_scope, body_id, action_id):
+    raw = read_regular_file(path.absolute(), max_bytes=2 * 1024 * 1024)
+    archive = PhysicalArchive(raw, expected_sha256=pinned_sha256)
+    query = PhysicalMemoryQuery(
+        body_id=body_id, allowed_domains=["FIXTURE"], action_id=action_id,
+        purpose="HISTORY",
+    )
+    return archive.retrieve(query, trusted_scope_id=operator_scope)
+```
+
+Input is a bounded JSON object of named legacy rows. The caller may offer an
+explicit batch of entry names to reproduce a saved read. A repeated action in
+the batch is ambiguous. A receipt may only describe FIXTURE, SHADOW or
+SIMULATION. An UNKNOWN recording needs a corresponding Practice root and the
+original MCAP bytes. Discovery, planning, live callbacks and PowerContext
+lookups are unavailable. SQL validation never retries through the archive.
+The file hash provides no proof of who recorded a row.
+
+For a saved body comparison set `compare_current_body=True` and pass the
+separately retained `snapshot` to `retrieve`. The response uses
+`rosclaw.physical-archive-result.v1`. Its `current_body` is always null.
+The original identity, row digest and archive reference stay with each hit.
+A `snapshot_compatibility` match compares a declared body revision and
+domain with the historical receipt. It gives no current observation or
+permission to move. The strict benchmark keeps checking `compatibility`
+against the original label even if the snapshot agrees.
 
 ## Direct symptom checks
 

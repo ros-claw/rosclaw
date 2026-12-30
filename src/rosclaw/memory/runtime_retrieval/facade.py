@@ -238,6 +238,14 @@ class MemoryRetrievalFacade:
 
     @staticmethod
     def body_history_compatibility(history: dict[str, Any], live: dict[str, Any]) -> str:
+        result = MemoryRetrievalFacade.body_snapshot_compatibility(history, live)
+        if result == "MATCH" and not comparable_observation(live):
+            return "CURRENT_OBSERVATION_UNAVAILABLE"
+        return result
+
+    @staticmethod
+    def body_snapshot_compatibility(history: dict[str, Any], live: dict[str, Any]) -> str:
+        """Compare the bound identity only. This does not establish freshness."""
         if not body_in_scope(live, history["scope_id"]):
             return "CURRENT_BODY_SCOPE_MISMATCH"
         revision = history["value"].get("body_snapshot_hash")
@@ -255,8 +263,6 @@ class MemoryRetrievalFacade:
             return "DOMAIN_UNKNOWN"
         if active_domain != history["evidence_domain"]:
             return "DOMAIN_MISMATCH"
-        if not comparable_observation(live):
-            return "CURRENT_OBSERVATION_UNAVAILABLE"
         return "MATCH"
 
     def retrieve_active_procedure(

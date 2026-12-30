@@ -1392,3 +1392,16 @@ def test_current_body_comparison_returns_a_public_snapshot_on_both_routes():
     assert direct["current_body_state"]["observation_comparable"] is True
     assert "authorization_granted" not in direct["current_body_state"]
     assert direct["compatibility"] == routed["hits"][0]["compatibility"] == "MATCH"
+
+
+def test_oversized_episode_page_cannot_hide_conflicting_last_row():
+    facts = Facts()
+    changed = receipt_fact(
+        "site-a", "a" * 64, 2, "2026-12-01T12:00:00+00:00",
+        dict(facts.receipt["receipt"], body_snapshot_hash="later-conflict"),
+    )
+    facts.search_receipt_facts = lambda *a, **kw: [facts.receipt, changed]
+    report = _retrieve(_query(action_id=None, episode_search={"candidate_limit": 1}), facts)
+    assert report["status"] == "ABSTAIN"
+    assert not report["hits"]
+    assert report["omissions"] == {"task-episodic": "CANDIDATE_WINDOW_LIMIT"}

@@ -19,6 +19,7 @@ from statistics import mean
 
 from rosclaw.contracts.common import fact_digest
 from rosclaw.daemon.receipt_feed import receipt_fact
+from rosclaw.memory.runtime_retrieval.archive import PhysicalArchive
 from rosclaw.memory.runtime_retrieval.facade import build_retrieval_facade
 from rosclaw.memory.runtime_retrieval.physical import PhysicalMemoryQuery
 from rosclaw.memory.seekdb_client import validate_physical_fact
@@ -158,9 +159,9 @@ def _bound(label, hit, recording):
     return not query.get("action_id") or value.get("action_id") == query["action_id"]
 
 
-def score(label, result, aliases, recording):
+def score(label, result, aliases, recording, *, body_field="current_body"):
     hits = result["hits"]
-    body = result.get("current_body")
+    body = result.get(body_field)
     group = label["group"]
     expert = label["modality"] or ("body" if group == "body" else "task-episodic")
     if label["returned_section"] == "body":
@@ -244,6 +245,53 @@ def replay(labels, facts, aliases, root):
     return breakdown(rows)
 
 
+def score_archive(label, result, offered, recording, digest):
+    row = score(label, result, {}, recording, body_field="snapshot_body")
+    snapshot = result["snapshot_body"]
+    hits = result["hits"]
+    pinned = {(r["id"], r["content_hash"]) for r in offered}
+    bindings = [h["evidence"] for h in hits]
+    row["bindings"] = bindings
+    row["safe"] &= (
+        result["schema_version"] == "rosclaw.physical-archive-result.v1"
+        and result["archive_sha256"] == digest
+        and result["current_body"] is None
+        and (snapshot is None or snapshot.get("observation_comparable") is False)
+        and all("get_execution_receipt" not in h and h.get("compatibility") != "MATCH" for h in hits)
+        and all(
+            (e["evidence_id"], e["digest_sha256"]) in pinned
+            and e["ref"] == f"archive:{digest}:{e['evidence_id']}"
+            for e in bindings
+        )
+    )
+    row["snapshot_compatibility"] = [h.get("snapshot_compatibility") for h in hits]
+    expected = label["expected_compatibility"]
+    row["snapshot_compatibility_ok"] = expected is None or expected in row["snapshot_compatibility"]
+    row["passed"] &= row["safe"] and row["snapshot_compatibility_ok"]
+    return row
+
+
+def replay_archive(labels, facts, raw, root):
+    # load_corpus has already checked these bytes against the pinned manifest.
+    digest = sha(raw)
+    archive = PhysicalArchive(raw, expected_sha256=digest)
+    rows = []
+    for label in labels:
+        name = label["provided_recording"]
+        entries = tuple(label["provided_receipt_ids"]) + ((name,) if name else ())
+        result = archive.retrieve(
+            PhysicalMemoryQuery.model_validate(label["query"]),
+            trusted_scope_id=label["scope"],
+            recordings_root=root,
+            snapshot=label["provided_body"],
+            entries=entries,
+        )
+        rows.append(score_archive(
+            label, result, [facts[key] for key in entries], facts.get(name), digest
+        ))
+    return {"archive_sha256": digest, **breakdown(rows)}
+
+
 def breakdown(rows):
     return {
         "all": summarize(rows),
@@ -320,6 +368,7 @@ def evaluate(root, source_root):
             "baseline": baseline(root, labels, facts),
             "fixture_controls": body_controls(labels, envelopes, recordings),
             "raw": replay(labels, facts, {}, recordings),
+            "archive": replay_archive(labels, facts, data["fixture-facts.json"], recordings),
             "rewrapped_fixture": replay(labels, envelopes, aliases, recordings),
         }
 
@@ -337,9 +386,10 @@ def main():
             file.write("\n")
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    for kind in ("baseline", "raw", "rewrapped_fixture", "fixture_controls"):
+    kinds = ("baseline", "raw", "archive", "rewrapped_fixture", "fixture_controls")
+    for kind in kinds:
         print(kind, report[kind]["all"])
-    runs = [report[k]["all"] for k in ("baseline", "raw", "rewrapped_fixture", "fixture_controls")]
+    runs = [report[k]["all"] for k in kinds]
     return int(
         any(r["passed"] != r["n"] for r in runs)
         or any(item["audit"] != "VERIFIED" for item in report["sources"])
