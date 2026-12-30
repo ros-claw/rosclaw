@@ -52,6 +52,19 @@ The hashes check consistency only. Independent identities, raw trace replay,
 comparable source access, time windows and release qualification require separate
 verification. The evaluator always sets release_authorized to false.
 
+## Check individual costs before interpreting group savings
+
+For each complete comparison, `task_costs.by_task` reports candidate minus
+baseline in tokens and milliseconds, including retries on both sides. Positive
+values identify increases. Inspect `slower` and `more_tokens` even when the
+group totals fall. The two lists can contain different tasks.
+
+`no_increase` is true only if both arms succeeded on every task and neither
+cost rose on any task. It is null if either arm has a failure. Missing trials
+still suppress the whole comparison. These are observed differences in one
+paired run. Timing noise can affect the lists. The report makes no automatic
+promotion decision.
+
 ## Observing when the on-demand policy took effect
 
 For a new H6 versus H5 timing study, freeze `require_timelines: true` in

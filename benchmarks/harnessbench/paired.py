@@ -359,6 +359,27 @@ def _timings(tasks: list[str], cells: dict[str, dict[str, Outcome]]) -> dict[str
     return {"by_task": by_task, "counts": counts, "matched_advice": matched}
 
 
+def _task_costs(
+    tasks: list[str], candidate: dict[str, Outcome], baseline: dict[str, Outcome], clean: bool
+) -> dict[str, Any]:
+    """Count retries on both sides. A cheaper failure is not an improvement."""
+    by_task = {}
+    for key in tasks:
+        new, old = candidate[key].attempts, baseline[key].attempts
+        by_task[key] = {
+            "token_delta": sum(a.tokens for a in new) - sum(a.tokens for a in old),
+            "latency_delta_ms": sum(a.latency_ms for a in new) - sum(a.latency_ms for a in old),
+        }
+    slower = [k for k in tasks if by_task[k]["latency_delta_ms"] > 0]
+    more_tokens = [k for k in tasks if by_task[k]["token_delta"] > 0]
+    return {
+        "by_task": by_task,
+        "slower": slower,
+        "more_tokens": more_tokens,
+        "no_increase": not (slower or more_tokens) if clean else None,
+    }
+
+
 def _group(tasks: list[str], cells: dict[str, dict[str, Outcome]], seed: int) -> dict[str, Any]:
     stats = {arm: _arm(tasks, rows) for arm, rows in cells.items()}
     scores = {a: {k: cells[a][k].score for k in tasks} for a in ARMS if not stats[a]["missing"]}
@@ -373,6 +394,7 @@ def _group(tasks: list[str], cells: dict[str, dict[str, Outcome]], seed: int) ->
         # Never call an interrupted, early-exit or lower-quality run a saving.
         clean = stats[a]["successes"] == stats[b]["successes"] == len(tasks)
         comparisons[pair] = delta | {
+            "task_costs": _task_costs(tasks, cells[a], cells[b], clean),
             "savings": 1 - stats[a]["observed_tokens"] / before if clean and before else None,
             "token_delta": stats[a]["observed_tokens"] - before,
             "latency_delta_ms": stats[a]["totals"]["latency_ms"] - stats[b]["totals"]["latency_ms"],

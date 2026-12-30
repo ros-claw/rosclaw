@@ -526,3 +526,45 @@ def test_same_advice_keeps_timeouts_costs_and_unchanged_outputs_separate():
     assert timing["by_task"]["K06"]["output_changed"] is False
     assert timing["by_task"]["K07"]["status"] == "earlier_difference"
     assert group["comparisons"]["H6-H5"]["losses"] == ["K01"]
+
+
+def test_lower_total_cost_does_not_hide_a_slower_task_or_more_tokens():
+    plan, rows = study(2)
+    for row in rows:
+        if row["arm"] == "H2":
+            cost = (21, 30) if row["task_key"] == "K01" else (1, 55)
+            row["attempts"][0].update(latency_ms=cost[0], prompt=cost[1])
+    report = analyze(plan, rows)
+    main = report["groups"]["main"]["comparisons"]["H2-H1"]
+    assert main["savings"] > 0 and main["latency_delta_ms"] == -18
+    costs = main["task_costs"]
+    assert costs["by_task"] == {
+        "K01": {"latency_delta_ms": 1, "token_delta": -20},
+        "K02": {"latency_delta_ms": -19, "token_delta": 5},
+    }
+    assert costs["slower"] == ["K01"]
+    assert costs["more_tokens"] == ["K02"]
+    assert not costs["no_increase"]
+    assert not report["release_authorized"]
+
+
+def test_task_costs_include_retries_and_withhold_no_increase_on_failure():
+    plan, rows = study(2)
+    trial = next(r for r in rows if r["arm"] == "H6" and r["task_key"] == "K01")
+    first = trial["attempts"][0]
+    retry = copy.deepcopy(first)
+    retry.update(attempt=2, trace_digest=key("retry"), background=3, reconstruction=8)
+    trial["attempts"].append(retry)
+    trial.update(score=0, failure_class="timeout", decision="timeout", output_digest=None)
+    main = analyze(plan, rows[::-1])["groups"]["main"]["comparisons"]
+    pair = main["H6-H5"]
+    assert pair["task_costs"]["by_task"]["K01"] == {"latency_delta_ms": 20, "token_delta": 71}
+    assert pair["task_costs"]["no_increase"] is None
+    assert pair["savings"] is None
+    assert main["H2-H1"]["task_costs"]["no_increase"] is True
+    for comparison in main.values():
+        for name in ("latency_delta_ms", "token_delta"):
+            assert (
+                sum(c[name] for c in comparison["task_costs"]["by_task"].values())
+                == comparison[name]
+            )
