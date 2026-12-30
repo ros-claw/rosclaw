@@ -42,7 +42,7 @@ class Images:
         self.root = root
         self.facts = {}
 
-    def seal(self, frames, practice_id="run", **context):
+    def seal(self, frames, practice_id="run", *, event_type="camera.rgbd_frame", **context):
         path = PracticeLayout(self.root).mcap_path(practice_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         with McapWriter(path) as writer:
@@ -56,7 +56,7 @@ class Images:
                         robot_id="lab",
                         practice_id=practice_id,
                         body_id="cam1",
-                        event_type="camera.rgbd_frame",
+                        event_type=event_type,
                         payload=payload,
                     )
                 )
@@ -1226,3 +1226,57 @@ def test_large_best_sample_cannot_promote_smaller_runner_up(tmp_path):
     report = _across(db, max_bytes=4100)
     assert report["status"] == "ABSTAIN" and not report["hits"]
     assert report["omissions"] == {"visual": "CONTEXT_BUDGET_INSUFFICIENT"}
+
+
+def _color_only(frame):
+    return {k: v for k, v in frame.items() if k not in DATA or k in ("rgb8", "width", "height")}
+
+
+def test_color_recordings_retrieve_bound_regions_without_claiming_rgbd(tmp_path):
+    db = Images(tmp_path)
+    key = db.seal([_color_only(_annotated())], event_type="camera.rgb_frame", clock_id="utc")
+    page = db.search({}, recording_window=None, recording_search=None, recording_streams={})
+    (stream,) = page["hits"][0]["value"]["recording_streams"]["streams"]
+    assert stream["event_type"] == "camera.rgb_frame"
+    window = stream["recording_window"]
+    found = _across(db)
+    assert found["hits"][0]["evidence"]["evidence_id"] == key
+    match = _sample(found)
+    assert match["pixel_data"] == "RGB_ONLY"
+    assert match["inference"]["regions"] == _detection()["regions"]
+    assert "pixels" not in match and "depth" not in match
+    assert _sample(db.search({}, recording_window=window))["pixel_data"] == "RGB_ONLY"
+    blocked = db.search({"event_id": "cam-0", "pixels_uv": [[0, 0]]}, recording_window=window)
+    assert not blocked["hits"] and blocked["omissions"] == {"visual": "RGBD_PLANES_MISSING"}
+
+
+@pytest.mark.parametrize("rgb_is_seed", [True, False])
+def test_similarity_accepts_color_features_and_never_substitutes_depth(tmp_path, rgb_is_seed):
+    db = Images(tmp_path)
+    rgb = db.seal([_color_only(_embedded([1, 0]))], "rgb", event_type="camera.rgb_frame")
+    rgbd = db.seal([_embedded([1, 0.1])], "rgbd")
+    seed = rgb if rgb_is_seed else rgbd
+    match = _sample(_compare(db, seed))
+    assert match["pixel_data"] == ("INLINE" if rgb_is_seed else "RGB_ONLY")
+    assert 0 < match["similarity"]["cosine_distance"] < 0.01
+    blocked = _compare(db, seed, depth_uv=[1, 0], max_depth_delta_m=0.1)
+    assert not blocked["hits"] and blocked["omissions"] == {"visual": "RGBD_DEPTH_UNVERIFIED"}
+
+
+@pytest.mark.parametrize("patch", [
+    {"rgb8": None}, {"rgb8": base64.b64encode(RGB[::-1]).decode()},
+    {"rgb_encoding": "bgr8"}, {"width": 1}, {"depth_16uc1_le": DATA["depth_16uc1_le"]},
+    {"body_revision": "rev2"}, {"proposal": _detection(index=1)}, {"depth_ref": "other"},
+])
+def test_rgb_replay_rejects_unbound_or_mislabeled_color_proposals(tmp_path, patch):
+    db = Images(tmp_path)
+    db.seal([_color_only(_annotated()) | patch], event_type="camera.rgb_frame", clock_id="utc")
+    report = _across(db)
+    assert not report["hits"] and report["omissions"] == {"visual": "VISUAL_PROPOSAL_UNVERIFIED"}
+
+
+def test_missing_depth_in_rgbd_recording_is_never_reinterpreted_as_color(tmp_path):
+    db = Images(tmp_path)
+    db.seal([_color_only(_annotated())], clock_id="utc")
+    report = _across(db)
+    assert not report["hits"] and report["omissions"] == {"visual": "VISUAL_PROPOSAL_UNVERIFIED"}

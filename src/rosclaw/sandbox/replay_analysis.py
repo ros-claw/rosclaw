@@ -37,6 +37,7 @@ _OBSERVATION_EVENTS = frozenset(
         "dds.imu",
         "dds.foot_contact",
         "dds.odometry",
+        "camera.rgb_frame",
         "camera.rgbd_frame",
     }
 )

@@ -17,7 +17,7 @@ from rosclaw.contracts.perception import (
 )
 from rosclaw.contracts.physical_memory import RecordingSearch as RecordingSearch
 from rosclaw.contracts.physical_memory import RecordingWindow, VisualReference
-from rosclaw.practice.schemas import decode_rgbd_planes
+from rosclaw.practice.schemas import decode_rgb_plane, decode_rgbd_planes
 
 
 class RecordingStreamsPage:
@@ -145,7 +145,7 @@ class VisualComparison:
         self.depth: tuple[float, list[float], str] | None = None
 
     def compare(
-        self, event: dict[str, Any], rgb: bytes, depth: bytes, digest: str, asset: str
+        self, event: dict[str, Any], rgb: bytes, depth: bytes | None, digest: str, asset: str
     ) -> dict[str, Any] | None:
         ref = self.selector
         is_reference = (
@@ -157,6 +157,8 @@ class VisualComparison:
         _check_frame(event, feature, feature.scope, feature.source_timestamp_ns, digest)
         evidence: dict[str, Any] = {}
         if ref.depth_uv is not None and ref.max_depth_delta_m is not None:
+            if depth is None:
+                raise _DepthUnavailableError
             payload = event["payload"]
             try:
                 samples = _sample_pixels(payload, [ref.depth_uv], rgb, depth)
@@ -258,19 +260,31 @@ class RecordingMatches:
                     return
                 detail = {"position_xyz_m": position, "distance_m": distance}
             case "visual":
-                if kind != "camera.rgbd_frame":
+                if kind not in ("camera.rgb_frame", "camera.rgbd_frame"):
                     return
                 dimensions = {name: payload.get(name) for name in ("width", "height")}
                 if any(type(v) is not int or not 1 <= v <= 65535 for v in dimensions.values()):
                     return
                 detail = dimensions
-                inline = (
-                    payload.get("rgb8") is not None and payload.get("depth_16uc1_le") is not None
-                )
+                color_only = kind == "camera.rgb_frame"
+                has_rgb = isinstance(payload.get("rgb8"), str)
+                has_depth = payload.get("depth_16uc1_le") is not None
+                inline = has_rgb and has_depth and not color_only
                 detail["pixel_data"] = "INLINE" if inline else "UNAVAILABLE"
+                conflicting_depth = color_only and any(
+                    payload.get(key) is not None
+                    for key in ("depth_ref", "depth_16uc1_le", "depth_unit_m", "depth_encoding")
+                )
+                if color_only and has_rgb and not conflicting_depth:
+                    detail["pixel_data"] = "RGB_ONLY"
                 if self.comparison or self.query.object_label is not None or self.query.pixels_uv:
                     try:
-                        rgb, depth = decode_rgbd_planes(payload)
+                        if color_only:
+                            if conflicting_depth:
+                                raise ValueError("unexpected depth in color event")
+                            rgb, depth = decode_rgb_plane(payload), None
+                        else:
+                            rgb, depth = decode_rgbd_planes(payload)
                         digest = hashlib.sha256(rgb).hexdigest()
                         if self.comparison:
                             similarity = self.comparison.compare(
@@ -285,6 +299,9 @@ class RecordingMatches:
                                 return
                             detail["inference"] = inference
                         if self.query.pixels_uv:
+                            if depth is None:
+                                self.missing = "RGBD_PLANES_MISSING"
+                                return
                             detail.update(
                                 _sample_pixels(
                                     payload,

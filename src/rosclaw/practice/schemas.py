@@ -203,21 +203,29 @@ class OdometryPayload(BaseModel):
     angular_velocity_xyz: list[float] | None = None
 
 
-def decode_rgbd_planes(payload: dict[str, Any]) -> tuple[bytes, bytes]:
-    """Decode the two tightly packed raw planes. Never follow external references."""
-    if payload.get("rgb_encoding", "rgb8") != "rgb8" or payload.get("depth_encoding", "16UC1") != "16UC1":
+def _decode_plane(encoded: Any, size: int) -> bytes:
+    if not isinstance(encoded, str) or not encoded or len(encoded) != 4 * ((size + 2) // 3):
+        raise ValueError("incorrect plane length")
+    raw = base64.b64decode(encoded, validate=True)
+    if len(raw) != size:
+        raise ValueError("incorrect decoded plane length")
+    return raw
+
+
+def decode_rgb_plane(payload: dict[str, Any]) -> bytes:
+    """Read tightly packed RGB8. Never follow external references."""
+    if payload.get("rgb_encoding", "rgb8") != "rgb8":
         raise ValueError("unexpected inline encoding")
-    pixels = payload["width"] * payload["height"]
+    return _decode_plane(payload.get("rgb8"), payload["width"] * payload["height"] * 3)
 
-    def plane(encoded: Any, size: int) -> bytes:
-        if not isinstance(encoded, str) or not encoded or len(encoded) != 4 * ((size + 2) // 3):
-            raise ValueError("incorrect plane length")
-        raw = base64.b64decode(encoded, validate=True)
-        if len(raw) != size:
-            raise ValueError("incorrect decoded plane length")
-        return raw
 
-    return plane(payload.get("rgb8"), pixels * 3), plane(payload.get("depth_16uc1_le"), pixels * 2)
+def decode_rgbd_planes(payload: dict[str, Any]) -> tuple[bytes, bytes]:
+    """A color plane alone cannot stand in for an aligned RGB-D pair."""
+    if payload.get("depth_encoding", "16UC1") != "16UC1":
+        raise ValueError("unexpected inline encoding")
+    return decode_rgb_plane(payload), _decode_plane(
+        payload.get("depth_16uc1_le"), payload["width"] * payload["height"] * 2
+    )
 
 
 class RGBDFramePayload(BaseModel):

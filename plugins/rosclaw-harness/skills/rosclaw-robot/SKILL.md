@@ -138,6 +138,8 @@ Choose the selector that matches the observation.
   `recent_recordings` with the hit's evidence ID as `recording_id`. Keep the
   same window and add the matched `event_id` and `pixels_uv=[[column,row]]`
   inside `recording_search` for the second query. Stop on ABSTAIN.
+  For `RGB_ONLY`, use recorded labels or color similarity only. Report depth
+  as unavailable. Omit pixel sampling and never relax requested depth gates.
 
 For a model detection use modality `visual` and the exact `object_label`.
 Keep the hit's recording ID for event readback. State any limits in `omissions`.

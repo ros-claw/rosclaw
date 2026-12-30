@@ -1055,6 +1055,14 @@ reports what the model proposed at capture, including its provenance and
 historical validity limit. It establishes neither current presence nor
 permission to act.
 
+An existing RGB-only stream may be replayed as `camera.rgb_frame`. Its
+payload carries `width`, `height` and inline `rgb8` (base64, row-major,
+three bytes per pixel). Omit depth fields. Supply the same capture context
+and revisions as for RGB-D, plus the bound `proposal` or `visual_embedding`
+for the query. The reader reports `RGB_ONLY` and permits historical detection
+and color similarity. It cannot supply `pixels_uv`, metric coordinates or
+depth comparisons. A damaged `camera.rgbd_frame` must stay labeled RGB-D.
+
 ### Find similar views
 
 For cameras with recorded visual embeddings, select a reference event in
