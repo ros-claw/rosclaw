@@ -57,6 +57,10 @@ def test_packages_use_the_configured_workspace_and_daemon_socket(tmp_path: Path)
         env = config["mcpServers"]["rosclaw"]["env"]
         assert env["ROSCLAW_DAEMON_SOCKET"] == str(socket)
         assert env["ROSCLAW_HOME"] == str(workspace)
+        if plugin == plugins[0]:
+            forwarded = config["mcpServers"]["rosclaw"]["env_vars"]
+            assert "ROSCLAW_DAEMON_UID" in forwarded
+            assert set(env).isdisjoint(forwarded)
 
 
 def test_installed_command_pins_environment_and_only_writes_requested_guide(tmp_path):
@@ -133,13 +137,14 @@ def test_published_memory_example_matches_physical_contract(tmp_path):
     assert "final_state" not in arguments["episode_search"]
 
 
-def test_codex_forwards_memory_configuration_by_name_only(tmp_path, monkeypatch):
+def test_codex_forwards_daemon_and_memory_configuration_by_name_only(tmp_path, monkeypatch):
     import tomllib
 
     from rosclaw.agent.detectors import build_project_profile
     from rosclaw.agent.templates import render_codex_config_toml
 
     names = {
+        "ROSCLAW_DAEMON_UID", "ROSCLAW_DAEMON_SOCKET", "ROSCLAW_HOME",
         "ROSCLAW_MEMORY_SCOPE", "ROSCLAW_MEMORY_SEEKDB_URL", "ROSCLAW_PRACTICE_DATA_ROOT",
         "ROSCLAW_PC_SOCKET", "ROSCLAW_PC_SCOPE", "ROSCLAW_PC_READ_TOKEN",
     }

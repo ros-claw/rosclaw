@@ -6,7 +6,7 @@ import json
 import shlex
 from typing import TYPE_CHECKING, Any
 
-from rosclaw.agent.plugins import MEMORY_ENV_VARS
+from rosclaw.agent.plugins import CODEX_STDIO_ENV_VARS
 from rosclaw.agent.tool_catalog import READINESS_GUIDE, compact_safety_level, default_tool_names
 
 if TYPE_CHECKING:
@@ -150,11 +150,9 @@ enabled_tools = [
             ]
         )
         forwarded = [
-            "ROSCLAW_DAEMON_SOCKET",
-            "ROSCLAW_HOME",
             "ROSCLAW_PROFILE",
             "ROSCLAW_LOG_LEVEL",
-            *MEMORY_ENV_VARS,
+            *CODEX_STDIO_ENV_VARS,
         ]
         server = f"""[mcp_servers.rosclaw]
 command = {command}

@@ -3,7 +3,7 @@
 [mcp_servers.rosclaw]
 command = ".venv/bin/python"
 args = ["-m", "rosclaw.entrypoint", "mcp", "serve", "--transport", "stdio", "--project", ".", "--log-level", "ERROR"]
-env_vars = ["ROSCLAW_DAEMON_SOCKET", "ROSCLAW_HOME", "ROSCLAW_PROFILE", "ROSCLAW_LOG_LEVEL"]
+env_vars = ["ROSCLAW_DAEMON_SOCKET", "ROSCLAW_DAEMON_UID", "ROSCLAW_HOME", "ROSCLAW_PROFILE", "ROSCLAW_LOG_LEVEL"]
 enabled = true
 required = false
 startup_timeout_sec = 30.0

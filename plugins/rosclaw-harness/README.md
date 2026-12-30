@@ -24,6 +24,14 @@ non-default `ROSCLAW_HOME`.
 
 ## Codex CLI
 
+For a separate daemon service account, set `ROSCLAW_DAEMON_UID` to its numeric
+UID in the environment that starts Codex. First run
+`rosclaw daemon security-check --json` in that environment. The plugin and
+project stdio configuration forward the variable by name. The plugin also
+forwards `ROSCLAW_DAEMON_SOCKET` and `ROSCLAW_HOME` unless you pinned their
+paths with the flags above. Regenerate and reinstall older configurations
+that omit the UID, then restart Codex.
+
 For a dedicated robot workspace, add `--require-codex-mcp` to the generation
 command above. Codex then waits for ROSClaw tools before the first turn, even
 on a cold Python installation. If the interpreter disappears or the MCP

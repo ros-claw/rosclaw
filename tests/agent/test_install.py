@@ -302,7 +302,7 @@ def test_checked_in_codex_and_agent_guides_match_the_harness():
     config = tomllib.loads((REPOSITORY_ROOT / ".codex/config.toml").read_text())
     server = config["mcp_servers"]["rosclaw"]
     assert server["enabled_tools"] == list(HARNESS_TOOL_NAMES)
-    assert "ROSCLAW_DAEMON_SOCKET" in server["env_vars"]
+    assert {"ROSCLAW_DAEMON_SOCKET", "ROSCLAW_DAEMON_UID"} <= set(server["env_vars"])
     assert server["args"][server["args"].index("--transport") + 1] == "stdio"
     for name in ("AGENTS.md", "CLAUDE.md", "ROSCLAW.md", ".agents/skills/rosclaw/SKILL.md"):
         guide = (REPOSITORY_ROOT / name).read_text()

@@ -11,8 +11,11 @@ from typing import Any
 
 from rosclaw import __version__
 
-# Forward operator configuration at launch without persisting database values.
-MEMORY_ENV_VARS = (
+# Resolve operator configuration in the launching host, never the package builder.
+CODEX_STDIO_ENV_VARS = (
+    "ROSCLAW_DAEMON_SOCKET",
+    "ROSCLAW_DAEMON_UID",
+    "ROSCLAW_HOME",
     "ROSCLAW_MEMORY_SCOPE",
     "ROSCLAW_MEMORY_SEEKDB_URL",
     "ROSCLAW_PRACTICE_DATA_ROOT",
@@ -87,7 +90,8 @@ def build_harness_plugins(
             "env": env,
         }
         if client == "codex":
-            server["env_vars"] = MEMORY_ENV_VARS
+            # An explicit workspace or socket stays pinned even on a different host.
+            server["env_vars"] = [name for name in CODEX_STDIO_ENV_VARS if name not in env]
             if require_codex_mcp:
                 server["required"] = True
         configuration = {"mcpServers": {"rosclaw": server}}
