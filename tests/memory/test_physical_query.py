@@ -1025,6 +1025,37 @@ def test_cli_resolves_practice_before_listing_streams(
     (hit,) = json.loads(capsys.readouterr().out)["hits"]
     assert hit["value"]["recording_streams"]["streams"]
     assert hit["evidence"]["evidence_id"] == base["recording_id"]
+    args += ["--expected-recording-fact-sha256", hit["evidence"]["digest_sha256"]]
+    monkeypatch.setattr("sys.argv", ["rosclaw", *args])
+    assert _dispatch(args) == 0
+    assert json.loads(capsys.readouterr().out)["hits"] == [hit]
+    args[-1] = "a" * 64
+    monkeypatch.setattr("sys.argv", ["rosclaw", *args])
+    assert _dispatch(args) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert not result["hits"] and result["omissions"] == {"recording": "FACT_DIGEST_MISMATCH"}
+
+
+def test_recording_pin_is_for_one_recording_only_and_never_selects_a_receipt():
+    facts = Facts()
+    pin = facts.recording["content_hash"]
+    for other in ({}, {"recent_recordings": True}):
+        with pytest.raises(ValueError):
+            _query(expected_recording_fact_sha256=pin, **other)
+    args = {
+        "recording_id": facts.recording["id"],
+        "expected_fact_sha256": facts.receipt["content_hash"],
+        "allowed_domains": ["FIXTURE", "UNKNOWN"],
+    }
+    report = _retrieve(_query(expected_recording_fact_sha256=pin, **args), facts)
+    assert report["status"] == "FOUND" and len(report["hits"]) == 2
+    for bad in ("", "x" * 64, "0" * 63):
+        with pytest.raises(ValueError):
+            _query(expected_recording_fact_sha256=bad, **args)
+    report = _retrieve(_query(expected_recording_fact_sha256="0" * 64, **args), facts)
+    assert report["status"] == "PARTIAL"
+    assert report["omissions"] == {"recording": "FACT_DIGEST_MISMATCH"}
+    assert [h["experts"] for h in report["hits"]] == [["task-episodic"]]
 
 
 @pytest.mark.parametrize("selector", ["recording_id", "practice_id", "recent_recordings"])

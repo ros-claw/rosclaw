@@ -194,6 +194,9 @@ def test_archived_window_requires_original_practice_location_and_bytes(tmp_path)
             "calibration_revision": "cal",
         },
     )
+    pinned = q.model_copy(update={"expected_recording_fact_sha256": "a" * 64})
+    result = archive(rec=row).retrieve(pinned, trusted_scope_id="lab", recordings_root=tmp_path)
+    assert not result["hits"] and result["omissions"] == {"recording": "FACT_DIGEST_MISMATCH"}
     for sample, status in [
         (row, "RECORDING_INTEGRITY_ERROR"),
         ({**row, "content_hash": "1" * 64}, "FACT_INTEGRITY_ERROR"),

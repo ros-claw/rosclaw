@@ -626,6 +626,8 @@ JSON 输出中的 `committed` 表示数据库已确认提交，`replayed` 表示
 运行 `rosclaw db practice-recordings --follow` 可[持续同步封存的 MCAP 录制](INSTALL.md#follow-sealed-recordings)。
 在 `query_memory` 中指定本体、`UNKNOWN` 域和 `recent_recordings` 即可查到最近录制的 ID。
 已知采集批次名时，可直接用 `practice_id` 和 `recording_streams={}` 查看数据流。
+再次读取时，将同一命中的 `evidence.digest_sha256` 填入 `expected_recording_fact_sha256`，
+和录制 ID 一起传入，避免误用其他版本的记录。
 支持[读取历史 RGB-D 像素](INSTALL.md#sample-historical-rgb-d)、查询记录的物体框和
 [按参考画面寻找相似帧](INSTALL.md#find-similar-views)。特征由外部模型提供，只有原图、
 传感器上下文、模型及预处理信息可核对的帧才参与比较。

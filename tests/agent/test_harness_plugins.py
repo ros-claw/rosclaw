@@ -12,6 +12,8 @@ def test_packages_share_one_skill_and_use_host_mcp_formats(tmp_path: Path) -> No
     codex, claude = build_harness_plugins(tmp_path, sys.executable, "1.3.0", module=True)
     skill = Path("skills/rosclaw-robot/SKILL.md")
     assert (codex / skill).read_bytes() == (claude / skill).read_bytes()
+    for term in ("expected_recording_fact_sha256", "FACT_DIGEST_MISMATCH", "matches_truncated"):
+        assert term in (codex / skill).read_text()
 
     codex_manifest = json.loads((codex / ".codex-plugin/plugin.json").read_text())
     codex_mcp = json.loads((codex / codex_manifest["mcpServers"]).read_text())

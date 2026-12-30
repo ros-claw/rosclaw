@@ -908,6 +908,13 @@ The harness tool `query_memory` takes the same selector as JSON.
 ```
 
 Use a hit's `evidence.evidence_id` as `recording_id` for an exact read.
+Save the same hit's `evidence.digest_sha256` as `RECORDING_FACT_SHA256`.
+Pass it as `expected_recording_fact_sha256` with that ID or an exact
+`practice_id` on each subsequent read. It covers the entire recording fact,
+including the asset digest. On `FACT_DIGEST_MISMATCH` stop and rediscover the
+recording before proceeding. Never silently drop the pin. When resizing
+a query, retain the pin, context and time window. A byte limit can truncate
+a recording's ranked matches. Check `matches_truncated` and `omissions`.
 For a mock or fixture import use `--domain FIXTURE` and
 `allowed_domains=["FIXTURE"]` throughout. `UNKNOWN` selects unlabeled
 recordings, including older sessions with no domain marker. The SQL
@@ -921,7 +928,8 @@ the recording reader and trusted asset root on the read side too.
 
 ```bash
 rosclaw memory physical --body "$BODY_ID" --domain UNKNOWN \
-  --recording-id "$RECORDING_ID" --recording-streams
+  --recording-id "$RECORDING_ID" --recording-streams \
+  --expected-recording-fact-sha256 "$RECORDING_FACT_SHA256"
 ```
 
 For MCP, replace `recent_recordings` with `recording_id` and `recording_streams={}`.
@@ -1051,8 +1059,10 @@ permission to act.
 
 For cameras with recorded visual embeddings, select a reference event in
 the same context. Copy its `log_time_ns_decimal` string to `log_time_ns` and
-its hit's `evidence.evidence_id` to `recording_id`. For example, replace the
-sample identifiers in this `recording_search` value. You may replace the
+its hit's `evidence.evidence_id` and `evidence.digest_sha256` to the two fields
+inside `similar_to` below. Replace all sample identifiers. A separate top-level
+`expected_recording_fact_sha256` pins an exact candidate and must be omitted
+for `recent_recordings`. You may replace the
 reference `recording_id` field with the exact `practice_id` if known.
 
 ```json
@@ -1060,6 +1070,7 @@ reference `recording_id` field with the exact `practice_id` if known.
   "modality": "visual",
   "similar_to": {
     "recording_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "expected_recording_fact_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "event_id": "cam-0",
     "log_time_ns": "1800000000000000003",
     "max_cosine_distance": 0.2

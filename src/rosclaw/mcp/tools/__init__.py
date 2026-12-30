@@ -275,25 +275,26 @@ async def query_memory(
 # Publish the full selector schema. Validate once inside the tool so rejected
 # requests retain the normal trace, audit record and structured MCP error.
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
-    """Physical history only. No document or free-text search. If a document is absent,
-    report it as unknown. Supply query as an object with body_id and allowed_domains.
+    """Physical history only. Report absent documents as unknown. No free-text search.
+    Supply query as an object with body_id and allowed_domains.
     For actions choose one execution domain and either action_id or episode_search.
-    To read a specific indexed hit, pair action_id with its evidence.digest_sha256
-    as expected_fact_sha256. Keep body and domain fixed.
+    Pin an action_id with evidence.digest_sha256 as expected_fact_sha256.
+    Keep body and domain fixed.
     Preserve capability_id, fault_code and time filters. Omit episode_search.final_state
     unless explicitly requested. For newest use top_k=1. Cite hits[0].value.action_id,
     final_state, fault_code and hits[0].evidence.evidence_id directly. Only for original
     errors use the hit's get_execution_receipt arguments. include_powercontext verifies
     the first action's artifact and original Source. Stop on ABSTAIN. Report missing sources separately.
-    Never repeat a search for unrelated material or infer permission from a hit.
+    Never infer permission or retry unrelated searches.
 
     Recordings use UNKNOWN for unlabeled or FIXTURE for mocks. Discover streams with
     practice_id or recording_id and recording_streams={}. With recording_window
     omit recording_streams. Copy nanoseconds as decimal strings. Use recent_recordings and
     recording_search across batches. Spatial requires near_xyz_m and radius_m inside
     recording_search and map_revision in the window. Use motion-contact for IMU or feet.
-    For visual discovery omit event_id and pixels_uv. Then select one recording_id
-    and event_id before sampling pixels. See the robot skill for examples.
+    Omit event_id and pixels_uv for discovery. For pixels select recording_id and event_id.
+    For readback copy evidence.digest_sha256 to
+    expected_recording_fact_sha256. Pin the reference separately inside similar_to.
     """
     from rosclaw.memory.physical_cli import query_configured_physical_memory
     from rosclaw.memory.runtime_retrieval.physical import fit_physical_report

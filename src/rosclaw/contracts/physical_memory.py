@@ -57,6 +57,9 @@ class VisualReference(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
     recording_id: Digest | None = None
+    expected_recording_fact_sha256: Digest | None = Field(
+        default=None, description="Pin the reference hit's evidence.digest_sha256, not the asset hash."
+    )
     practice_id: PracticeId | None = None
     event_id: Identifier
     log_time_ns: LogTime
@@ -222,6 +225,10 @@ class PhysicalMemoryQuery(BaseModel):
         default=None, description="Exact capture batch name within this body and scope. Use UNKNOWN or FIXTURE."
     )
     recording_id: Digest | None = None
+    expected_recording_fact_sha256: Digest | None = Field(
+        default=None,
+        description="With recording_id or practice_id, pin this hit's evidence.digest_sha256 for readback.",
+    )
     recording_streams: RecordingStreams | None = Field(
         default=None,
         description="Only to list streams in one practice_id or recording_id. Omit for recording_window, recording_search or recent_recordings.",
@@ -279,6 +286,8 @@ class PhysicalMemoryQuery(BaseModel):
         if self.practice_id and not self.recording_domains:
             raise ValueError("practice_id requires UNKNOWN or FIXTURE")
         exact = self.recording_id or self.practice_id
+        if self.expected_recording_fact_sha256 is not None and not exact:
+            raise ValueError("a recording digest requires one recording_id or practice_id")
         if self.recent_recordings and (exact or not self.recording_domains):
             raise ValueError("recent recordings require UNKNOWN or FIXTURE and exclude exact recording IDs")
         if self.recording_window is not None and not exact:

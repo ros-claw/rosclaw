@@ -121,6 +121,12 @@ and `recording_streams={}`. Choose the requested stream in
 row's exact `recording_window`. Keep all revisions and decimal time strings.
 An earlier page is available when `earlier_end_ns` is present and non-null.
 
+For each follow-up, pair `recording_id` or `practice_id` with the same hit's
+`evidence.digest_sha256` as `expected_recording_fact_sha256`. For similarity,
+pin the reference inside `similar_to`. Only pin the outer recording for an
+exact candidate. Never substitute the asset hash. Stop on `FACT_DIGEST_MISMATCH`.
+Report `matches_truncated` and omissions before drawing conclusions.
+
 Choose the selector that matches the observation.
 
 - For a position, keep `map_revision` in the window. In `recording_search` set

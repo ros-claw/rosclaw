@@ -229,6 +229,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path, hands
         assert "recording_window" in selectors["recording_streams"]["description"]
         assert "omit recording_streams" in selectors["recording_window"]["description"].lower()
         assert "practice_id" in memory_hint and "practice_id" in selectors
+        pin = "expected_recording_fact_sha256"
+        assert pin in memory_hint
+        for fields in (selectors, schema["$defs"]["VisualReference"]["properties"]):
+            assert "evidence.digest_sha256" in fields[pin]["description"]
         assert "SHADOW" in selectors["allowed_domains"]["items"]["enum"]
         assert schema["$defs"]["EpisodeSearch"]["properties"]["candidate_limit"]["maximum"] == 100
         filters = schema["$defs"]["EpisodeSearch"]["properties"]

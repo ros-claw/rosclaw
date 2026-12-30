@@ -117,6 +117,7 @@ def cmd_memory_physical(args: argparse.Namespace) -> int:
             recent_recordings=getattr(args, "recent_recordings", False),
             practice_id=getattr(args, "practice_id", None),
             recording_id=args.recording_id,
+            expected_recording_fact_sha256=getattr(args, "expected_recording_fact_sha256", None),
             recording_streams=(
                 RecordingStreams.model_validate_json(args.recording_streams)
                 if getattr(args, "recording_streams", None) is not None
@@ -393,6 +394,10 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     )
     p.add_argument(
         "--practice-id", help="Exact capture batch name, requiring --domain UNKNOWN or FIXTURE"
+    )
+    p.add_argument(
+        "--expected-recording-fact-sha256",
+        help="Require the hit's evidence.digest_sha256 with --recording-id or --practice-id",
     )
     p.add_argument(
         "--recording-streams",

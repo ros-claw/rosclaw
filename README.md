@@ -834,7 +834,9 @@ through `query_memory` using `recent_recordings` and the `UNKNOWN` domain
 for unlabeled captures. Use `FIXTURE` for new mock sessions and fixture
 imports. A successful mock episode cannot establish hardware success.
 If you know the capture batch name, use `practice_id` and `recording_streams={}`
-to go straight to its sensor streams. You can [sample historical RGB-D
+to go straight to its sensor streams. For follow-up reads, pass the hit's
+`evidence.digest_sha256` as `expected_recording_fact_sha256` with its ID.
+You can [sample historical RGB-D
 pixels](INSTALL.md#sample-historical-rgb-d), inspect recorded detections
 or [find similar views](INSTALL.md#find-similar-views) using features produced
 by an external model worker.

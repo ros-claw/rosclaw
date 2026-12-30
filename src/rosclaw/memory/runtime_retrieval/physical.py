@@ -137,6 +137,7 @@ def _load_recording(
         seed = query.model_copy(update={
             "recent_recordings": False,
             "recording_id": ref.recording_id,
+            "expected_recording_fact_sha256": ref.expected_recording_fact_sha256,
             "practice_id": ref.practice_id,
             "recording_window": window.model_copy(
                 update={"start_ns": ref.log_time_ns, "end_ns": ref.log_time_ns}
@@ -185,12 +186,15 @@ def _recording_candidates(
     rows = store.recent_recordings(
         scope_id=scope, body_id=query.body_id, limit=limit + 1, domains=query.recording_domains
     )
+    if len(rows) > limit + 1:
+        # A reader that ignores the bounded page could hide a conflicting identity.
+        return {"status": "CANDIDATE_WINDOW_LIMIT"}
     matches = []
     omission = "CANDIDATE_WINDOW_LIMIT" if len(rows) > limit else None
     # Check the bounded page, including the lookahead, before spending
     # any decode budget. A repeated row cannot count as another capture.
     distinct: dict[str, dict[str, Any]] = {}
-    for row in rows[: limit + 1]:
+    for row in rows:
         if budget.expired():
             return {"status": "TIMEOUT"}
         # Readers may reuse mutable asset metadata while other windows decode.
@@ -300,6 +304,9 @@ def _recording_match(
     comparison: VisualComparison | None,
 ) -> dict[str, Any]:
     digest = fact["content_hash"]
+    expected = query.expected_recording_fact_sha256
+    if expected is not None and expected != digest:
+        return {"status": "FACT_DIGEST_MISMATCH"}
     asset = fact["asset"]
     result: dict[str, Any] = {
         "status": "FOUND",
@@ -792,11 +799,16 @@ def run_physical_reads(
                 break
             report["hits"].append(hit)
             if _size(report) > query.max_bytes:
-                report["hits"].pop()
                 omissions.setdefault(expert, "CONTEXT_BUDGET_INSUFFICIENT")
-                if expert == "task-episodic":
-                    # Never label an older, shorter episode as the newest.
-                    break
+                search = query.recording_search
+                if (
+                    search is None
+                    or expert != search.modality
+                    or not _fit_ranked_window(report, hit, query.max_bytes)
+                ):
+                    report["hits"].pop()
+                # A shorter, lower-ranked recording or episode must not take its place.
+                break
     if query.include_powercontext:
         assert exact_fact is not None and archive_sha256 is None
         lookup = (lambda _: results["task-episodic"]) if query.action_id is not None else exact_fact
@@ -806,6 +818,26 @@ def run_physical_reads(
     else:
         report["status"] = "ABSTAIN"
     return fit_physical_report(report, query.max_bytes)
+
+
+def _fit_ranked_window(report: dict[str, Any], hit: dict[str, Any], limit: int) -> bool:
+    """Keep the longest ranked prefix that fits, with its full context and provenance."""
+    window = hit["value"].get("window")
+    if not window or not window.get("matches"):
+        return False
+    matches = window["matches"]
+    # Only shrink the response, never the evidence returned by the reader.
+    reduced = {**window, "matches": [], "matches_truncated": True}
+    hit["value"] = {**hit["value"], "window": reduced}
+    report["status"] = "PARTIAL"
+    remaining = limit - _size(report)
+    for sample in matches:
+        # _size uses JSON's default comma + space separator.
+        remaining -= _size(sample) + (2 if reduced["matches"] else 0)
+        if remaining < 0:
+            break
+        reduced["matches"].append(sample)
+    return bool(reduced["matches"])
 
 
 def fit_physical_report(report: dict[str, Any], limit: int) -> dict[str, Any]:

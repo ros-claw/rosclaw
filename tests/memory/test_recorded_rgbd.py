@@ -1119,3 +1119,110 @@ def test_inclusive_orthogonal_distance_boundary(tmp_path):
     [hit] = _compare(db, seed, max_cosine_distance=1)["hits"]
     [match] = hit["value"]["window"]["matches"]
     assert match["similarity"]["cosine_distance"] == 1
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+def test_recording_readback_does_not_follow_replaced_evidence(tmp_path, by_name):
+    db = Images(tmp_path)
+    key = db.seal([_annotated(confidence=0.99)], "first", clock_id="utc")
+    db.find_practice_recordings = lambda **kw: [db.facts[key]]
+    hit = _across(db)["hits"][0]
+    selector = {"event_id": "cam-0", "pixels_uv": [[0, 0]]}
+    args = {
+        "recording_id": None if by_name else key,
+        "practice_id": "first" if by_name else None,
+        "recording_window": _utc_window(),
+        "expected_recording_fact_sha256": hit["evidence"]["digest_sha256"],
+    }
+    assert _sample(db.search(selector, **args))["event_id"] == "cam-0"
+    wrong = args | {"expected_recording_fact_sha256": db.facts[key]["asset"]["sha256"]}
+    assert db.search(selector, **wrong)["omissions"] == {"visual": "FACT_DIGEST_MISMATCH"}
+    assert db.seal([_annotated(confidence=0.75)], "first", clock_id="utc") == key
+    stale = db.search(selector, **args)
+    assert stale["status"] == "ABSTAIN" and not stale["hits"]
+    assert stale["omissions"] == {"visual": "FACT_DIGEST_MISMATCH"}
+    # A changed scope takes precedence over any digest comparison.
+    db.facts[key]["scope_id"] = "other"
+    assert db.search(selector, **args)["omissions"] == {"visual": "FACT_SCOPE_MISMATCH"}
+
+
+def test_visual_reference_and_candidate_have_independent_fact_pins(tmp_path):
+    db = Images(tmp_path)
+    seed = db.seal([_embedded([1, 0])], "seed")
+    candidate = db.seal([_embedded([1, 0.1])], "candidate")
+    digests = [db.facts[key]["content_hash"] for key in (seed, candidate)]
+    ref = {
+        "recording_id": seed,
+        "event_id": "cam-0",
+        "log_time_ns": str(STAMP),
+        "max_cosine_distance": 0.1,
+        "expected_recording_fact_sha256": digests[0],
+    }
+
+    def match(reference, target):
+        return db.search(
+            {"similar_to": reference},
+            recording_id=candidate,
+            expected_recording_fact_sha256=target,
+        )
+
+    assert _sample(match(ref, digests[1]))["similarity"]["reference_fact_sha256"] == digests[0]
+    assert _sample(match({k: v for k, v in ref.items() if not k.startswith("expected_")}, digests[1]))
+    assert match(ref, digests[0])["omissions"] == {"visual": "FACT_DIGEST_MISMATCH"}
+    assert _sample(_compare(db, seed, expected_recording_fact_sha256=digests[0]))
+    db.seal([_embedded([1, 0.05])], "seed")
+    for stale in (match(ref, digests[1]), _compare(db, seed, expected_recording_fact_sha256=digests[0])):
+        assert not stale["hits"] and stale["omissions"] == {"visual": "FACT_DIGEST_MISMATCH"}
+
+
+def test_ranked_recording_budget_preserves_best_evidence_first(tmp_path):
+    db = Images(tmp_path)
+    db.seal([_annotated(index=i, confidence=0.99) for i in range(4)], "best", clock_id="utc")
+    db.seal([_annotated(confidence=0.75)], "runner-up", clock_id="utc")
+    full = _across(db)
+    assert full["status"] == "FOUND"
+    best = full["hits"][0]
+    assert best["value"]["practice_id"] == "best"
+    for budget in (4100, 5100):
+        report = _across(db, max_bytes=budget)
+        assert len(json.dumps(report, ensure_ascii=False).encode()) <= budget
+        assert report["status"] == "PARTIAL"
+        assert report["omissions"] == {"visual": "CONTEXT_BUDGET_INSUFFICIENT"}
+        (hit,) = report["hits"]
+        assert hit["evidence"] == best["evidence"]
+        window = hit["value"]["window"]
+        assert window["match_count"] == 4 and window["matches_truncated"]
+        count = len(window["matches"])
+        assert 0 < count < 4
+        assert window["matches"] == best["value"]["window"]["matches"][:count]
+    assert _across(db, max_bytes=1024)["status"] == "ABSTAIN"
+
+
+def test_oversized_recording_page_cannot_hide_conflicting_row(tmp_path):
+    db = Images(tmp_path)
+    key = db.seal([_annotated()], clock_id="utc")
+    row = db.facts[key]
+    changed = dict(row, manifest_sha256="9" * 64)
+    changed["content_hash"] = _canonical_sha256(
+        {k: v for k, v in changed.items() if k != "content_hash"}
+    )
+    from rosclaw.memory.seekdb_client import validate_physical_fact
+
+    validate_physical_fact("practice_recording_facts", changed)
+    db.recent_recordings = lambda **kw: [row] * kw["limit"] + [changed]
+    report = _across(db)
+    assert not report["hits"] and report["status"] == "ABSTAIN"
+    assert report["omissions"] == {"visual": "CANDIDATE_WINDOW_LIMIT"}
+
+
+def test_large_best_sample_cannot_promote_smaller_runner_up(tmp_path):
+    db = Images(tmp_path)
+    best = _annotated(confidence=0.99)
+    best["proposal"]["regions"] *= 40
+    db.seal([best], "best", clock_id="utc")
+    db.seal([_annotated(confidence=0.75)], "runner-up", clock_id="utc")
+    full = _across(db, max_bytes=16000)
+    assert [h["value"]["practice_id"] for h in full["hits"]] == ["best", "runner-up"]
+    report = _across(db, max_bytes=4100)
+    assert report["status"] == "ABSTAIN" and not report["hits"]
+    assert report["omissions"] == {"visual": "CONTEXT_BUDGET_INSUFFICIENT"}
