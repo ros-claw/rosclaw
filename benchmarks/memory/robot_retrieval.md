@@ -253,3 +253,17 @@ reports missing observations, the first direct hit and unsupported results.
 An unsupported result may provide related context. The audit grants no
 credit for it as direct evidence. This diagnostic was designed after
 examining ranking changes and cannot serve as a blind holdout.
+
+## Fault attribution in historical reports
+
+A record can mention both CH340 and FTDI while reporting a different error
+for each. A search for “CH340 EIO” may still return this record for manual
+inspection. Failure reasoning and intervention with a literal device, code
+or measurement abstain on reports containing multiple distinct device IDs.
+Even a correct pair in such a report needs a separately bound observation.
+The rule trades recall for fewer cross-device suggestions. Identifier
+recognition is limited to the configured lexicon and model number syntax.
+
+The legacy analogy reader requires the error description itself to support
+the query. Tags still affect ranking and can disqualify a contradiction.
+They cannot add a missing device, code or measurement to the observation.

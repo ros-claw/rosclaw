@@ -36,6 +36,7 @@ from typing import Any
 
 from rosclaw.memory.document import (
     aliases_for,
+    device_identifiers,
     extract_exact_terms,
     fault_identifiers,
     historical_note,
@@ -353,7 +354,7 @@ class QueryTerms:
             for raw in _SESSION_C.findall(text):
                 self._temperatures.add((raw.replace("−", "-").removeprefix("+"), "°C"))
         self.identifiers = fault_identifiers(text)
-        self.devices = self.identifiers - set(self.exact.get("error_codes", ()))
+        self.devices = device_identifiers(self.identifiers)
         hands = self.exact.get("hands") or []
         bodies = self.exact.get("bodies") or []
         self.wanted_body = bodies[0] if len(bodies) == 1 else None
@@ -457,6 +458,11 @@ class QueryTerms:
         return self.supports_failure_text(text, structured=True)
 
     def _consistent_report(self, text: str) -> bool:
+        # A title and document can name several devices but give no typed
+        # link from a code or reading to its owner. Never combine the two
+        # observations for diagnosis, even when every literal is present.
+        if (self.identifiers or self.measurements) and len(device_identifiers(fault_identifiers(text))) > 1:
+            return False
         return (
             not self.denied and not unconfirmed_observation(text)
             and not historical_note(text) and self.matches_literals(text)

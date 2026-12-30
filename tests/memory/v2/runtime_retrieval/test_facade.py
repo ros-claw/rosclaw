@@ -935,3 +935,55 @@ def test_event_fallback_cannot_ignore_an_instance_conflict():
     ):
         assert not request.supports_failure_text(report)
     assert request.supports_failure_text("rh56_right_01 right middle joint_not_reached")
+
+
+def test_fault_search_does_not_join_devices_to_another_devices_observation():
+    cases = (
+        ("serial", "CH340 EIO", "CH340 EIO -110", "CH340 EBUSY；FTDI EIO"),
+        ("camera", "D405 -17.0℃", "D405 温度 -17.0°C", "D405 12℃，D455-2 -17.0°C"),
+        ("suffix", "D455-2 ENOSPC", "D455-2 ENOSPC", "D455-2 connected, D455 ENOSPC"),
+        ("title", "FTDI EIO", "FTDI EIO", "CH340 EIO"),
+    )
+    for case, text, direct, other in cases:
+        rows = []
+        for key, report in (("mixed", other), ("bound", direct)):
+            row = _failure_row(key, "test-device")
+            row.update(title="FTDI" if case == "title" else "log", document=report, failure_type=None)
+            rows.append(row)
+        source = InMemoryStructuredStore()
+        source.connect()
+        for row in rows:
+            source.insert("memory_items", row)
+        native = FakeNativeStore(
+            collections={PHYSICAL: rows}, registry_rows=_pointer_and_build_rows(physical=PHYSICAL)
+        )
+        for facade in (
+            build_retrieval_facade(source_store=source),
+            build_retrieval_facade(native_store=native, provider_resolver=_resolver()),
+        ):
+            query = MemoryQuery(text=text, robot_id="r1", outcome="failure", require_term_match=True)
+            assert len(facade.retrieve(query).candidates) == 2
+            for purpose in (RetrievalPurpose.KNOW_REASONING, RetrievalPurpose.HOW_INTERVENTION):
+                result = facade.retrieve(query, purpose=purpose)
+                assert [c.memory_id for c in result.candidates] == ["bound"], (case, purpose)
+
+
+def test_event_tags_cannot_supply_missing_device_fault_or_measurement():
+    from rosclaw.memory.interface import MemoryInterface
+
+    for detail, tags in (
+        ("CH340 EBUSY, FTDI EIO", []),
+        ("CH340", ["EIO"]),
+        ("EIO", ["CH340"]),
+        ("CH340 EIO", ["FTDI"]),
+        ("CH340 EIO", ["false alarm"]),
+        ("CH340 EIO -110", ["mA"]),
+    ):
+        memory = MemoryInterface.in_memory("r1")
+        memory._client.connect()
+        memory.store_experience(
+            "mixed", "failure", "serial", outcome="failure", error_details=detail, tags=tags,
+            metadata={"recovery_hint": "must not be used"},
+        )
+        text = "CH340 EIO -110 mA" if tags == ["mA"] else "CH340 EIO"
+        assert memory.find_analogy(text) is None, (detail, tags)

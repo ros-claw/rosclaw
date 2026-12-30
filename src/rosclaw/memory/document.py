@@ -139,6 +139,12 @@ def fault_identifiers(text: str) -> set[str]:
     return {match.upper() for match in _fault_pattern().findall(text)}
 
 
+def device_identifiers(identifiers: set[str]) -> set[str]:
+    """Keep full model revisions. Negative errno values and public codes are not devices."""
+    codes = exact_term_config()["error_codes"]
+    return {name for name in identifiers if not name.startswith("-") and name not in codes}
+
+
 @lru_cache(maxsize=1)
 def _entity_patterns() -> dict[str, tuple[re.Pattern[str], dict[str, set[str]]]]:
     """Match the longest alias at each position. Preserve ambiguous aliases."""

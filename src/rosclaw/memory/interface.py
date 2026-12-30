@@ -566,8 +566,8 @@ class MemoryInterface(LifecycleMixin):
     def find_analogy(self, error_log: str, limit: int = 3) -> dict | None:
         """Find similar past failures and their recovery actions as analogy.
 
-        Searches the experience_graph for failures with similar error_details
-        or tags, returns the recovery hint from the most similar one.
+        Require a matching failure description before using tags for ranking.
+        Return the recovery hint from the most similar supported observation.
 
         This is the canonical API used by HOW.knowledge_fallback() when
         no heuristic rule matches the failure.
@@ -628,14 +628,17 @@ class MemoryInterface(LifecycleMixin):
         if not query_tokens:
             return None
 
-        # Search in error_details and tags (not just instruction)
+        # Tags may narrow or disqualify a reported failure. They cannot
+        # supply a missing device, fault or unit to an unrelated observation.
         keywords = set(query_tokens)
         scored = []
         for exp in all_failures:
             error_text = str(exp.get("error_details") or "")
             tags_text = " ".join(exp.get("tags") or [])
             text = error_text + " " + tags_text
-            if not terms.supports_failure_text(text):
+            if not terms.supports_failure_text(error_text) or (
+                tags_text and not terms.supports_failure_text(text)
+            ):
                 continue
             exp_tokens = set(self._tokenize(text))
             overlap = len(keywords & exp_tokens)

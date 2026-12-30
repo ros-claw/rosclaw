@@ -3317,3 +3317,26 @@ def test_practice_intervention_scope_precedes_the_sql_window(store, tmp_path, ca
     before = list(store._pool._idle)
     verify_intervention_windows(store, layout.data_root)
     assert set(before) == set(store._pool._idle)
+
+
+def test_fault_history_refuses_cross_device_suggestions_across_episodes(store):
+    from rosclaw.memory.interface import MemoryInterface
+
+    memory = MemoryInterface("bench", seekdb_client=store)
+    memory.initialize()
+    try:
+        for key, detail, tags in (
+            ("direct", "CH340 EIO -110", ["serial"]),
+            ("conflict", "CH340 EBUSY, FTDI EIO", []),
+            ("tag-only", "CH340", ["EIO"]),
+        ):
+            memory.store_experience(
+                key, "failure", "serial", outcome="failure", error_details=detail, tags=tags,
+                metadata={"recovery_hint": key},
+            )
+        assert memory.find_analogy("CH340 EIO")["id"] == "direct"
+        assert memory.find_analogy("FTDI EBUSY") is None
+        assert memory.delete_experience("direct")
+        assert memory.find_analogy("CH340 EIO") is None
+    finally:
+        memory.stop()

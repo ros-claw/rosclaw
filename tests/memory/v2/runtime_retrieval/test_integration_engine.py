@@ -361,3 +361,25 @@ def _check_scoped_requests(client, provider, monkeypatch):
         assert response.retrieval_mode == (hybrid_mode_for(FAKE_PROFILE.profile_id) if provider else MODE_ACTIVE_BM25)
         assert set(received[-1]) == expected
         assert {item.memory_id for item in response.candidates} == expected
+
+
+def test_real_bm25_rejects_cross_device_code_attribution(active_collection):
+    client, _ = active_collection
+    rows = [
+        {
+            **_records()[0], "id": key, "title": "serial", "document": text,
+            "failure_type": None, "evidence_refs": '["observed"]',
+        }
+        for key, text in (("pair", "CH340 EBUSY and FTDI EIO"), ("single", "CH340 EIO -110"))
+    ]
+    manager = VersionedCollectionManager(client, FakeProvider(FAKE_PROFILE))
+    manager.build("memory_items", rows, analyzer="ik")
+    manager.activate("memory_items", analyzer="ik")
+    facade = build_retrieval_facade(native_store=client)
+    for text, expected in (("CH340 EIO", ["single"]), ("FTDI EBUSY", [])):
+        result = facade.retrieve(
+            MemoryQuery(text=text, robot_id="r1", outcome="failure"),
+            purpose=RetrievalPurpose.KNOW_REASONING,
+        )
+        assert result.retrieval_mode == MODE_ACTIVE_BM25
+        assert [hit.memory_id for hit in result.candidates] == expected
