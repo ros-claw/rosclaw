@@ -115,7 +115,9 @@ def test_search_mismatch_is_not_ready(check, monkeypatch, status):
         ("duplicate_key", "SEARCH_UNVERIFIED"),
     ],
 )
-def test_search_worker_must_serve_same_verified_revision(tmp_path, monkeypatch, fault, expected):
+def test_search_worker_must_serve_same_verified_revision(
+    pc_socket_path, monkeypatch, fault, expected
+):
     import json
     import socketserver
     import threading
@@ -163,7 +165,7 @@ def test_search_worker_must_serve_same_verified_revision(tmp_path, monkeypatch, 
         def log_message(self, *args):
             pass
 
-    endpoint = str(tmp_path / "pc.sock")
+    endpoint = str(pc_socket_path)
     monkeypatch.setenv("ROSCLAW_PC_SCOPE", "pc-lab")
     monkeypatch.setenv("ROSCLAW_PC_SOCKET", endpoint)
     monkeypatch.setenv("ROSCLAW_PC_READ_TOKEN", "viewer")

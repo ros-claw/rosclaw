@@ -9,6 +9,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -95,6 +96,13 @@ def _bundled_seekdb_binary() -> str | None:
     if binary.exists() and os.access(binary, os.X_OK):
         return str(binary)
     return None
+
+
+@pytest.fixture
+def pc_socket_path():
+    """Keep the Unix address short even under deep TMPDIR and pytest node paths."""
+    with TemporaryDirectory(prefix="rc-pc-", dir="/tmp") as directory:
+        yield Path(directory) / "pc.sock"
 
 
 @pytest.fixture

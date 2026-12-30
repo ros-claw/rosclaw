@@ -389,7 +389,7 @@ def test_exact_budget_keeps_an_existing_hit_when_artifact_metadata_will_not_fit(
     ],
 )
 def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
-    tmp_path, monkeypatch, capsys, fault
+    pc_socket_path, monkeypatch, capsys, fault
 ):
     import socketserver
     from http.server import BaseHTTPRequestHandler
@@ -557,7 +557,7 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
         def log_message(self, *args):
             pass
 
-    endpoint = str(tmp_path / "pc.sock")
+    endpoint = str(pc_socket_path)
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "lab")
     monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@localhost/lab")
     monkeypatch.setenv("ROSCLAW_PC_SOCKET", endpoint)

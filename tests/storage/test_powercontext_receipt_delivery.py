@@ -414,7 +414,7 @@ def test_source_cannot_acknowledge_contradictory_content_identity(locator, field
         ("outage", OSError),
     ],
 )
-def test_socket_writer_checks_missing_source_before_post(tmp_path, locator, fault, expected):
+def test_socket_writer_checks_missing_source_before_post(pc_socket_path, locator, fault, expected):
     import json
     import socketserver
     import threading
@@ -425,7 +425,7 @@ def test_socket_writer_checks_missing_source_before_post(tmp_path, locator, faul
 
     pytest.importorskip("httpx2")
     requests = []
-    endpoint = tmp_path / "pc.sock"
+    endpoint = pc_socket_path
     success = json.dumps(record(locator)).encode()
 
     class Handler(BaseHTTPRequestHandler):
