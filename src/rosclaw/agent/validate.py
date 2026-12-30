@@ -23,6 +23,9 @@ class ValidationResult:
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     secrets: list[tuple[Path, int, str]] = field(default_factory=list)
+    # Probe only the configuration we actually validated. Do not log its environment.
+    server: dict[str, Any] = field(default_factory=dict, repr=False)
+    tools: list[str] = field(default_factory=list)
 
 
 # Simple heuristic patterns for secrets. These are intentionally conservative:
@@ -62,7 +65,7 @@ def scan_for_secrets(root: Path, paths: list[Path]) -> list[tuple[Path, int, str
             continue
         try:
             text = file_path.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeError):
             continue
         lines = text.splitlines()
         rel = file_path.relative_to(root) if file_path.is_relative_to(root) else file_path
@@ -113,59 +116,72 @@ def _check_alternate_servers(path: Path, servers: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _read_server(
+    path: Path, errors: list[str], *, codex: bool = False, require_stdio: bool = False
+) -> dict[str, Any]:
+    key = "mcp_servers" if codex else "mcpServers"
+    try:
+        if codex:
+            with path.open("rb") as file:
+                data = tomllib.load(file)
+        else:
+            data = read_json_object(path)
+    except FileNotFoundError:
+        errors.append(f"Missing {path}")
+        return {}
+    except (OSError, ValueError, RecursionError) as exc:
+        kind = "TOML" if codex else "JSON"
+        errors.append(f"Invalid {kind} in {path}: {exc}")
+        return {}
+
+    servers = data.get(key)
+    if not isinstance(servers, dict) or not servers:
+        errors.append(f"{path} has no {key} configured")
+        return {}
+    errors.extend(_check_alternate_servers(path, servers))
+    server = servers.get("rosclaw")
+    if not isinstance(server, dict):
+        errors.append(f"{path} is missing a valid {key}.rosclaw table")
+        return {}
+    if server.get("enabled", True) is not True or server.get("disabled", False) is not False:
+        errors.append(f"{path} disables the rosclaw server")
+
+    transport = "http" if "url" in server else "stdio"
+    if require_stdio and (transport != "stdio" or not _has_rosclaw_stdio_command(server)):
+        errors.append(f"{path} requires a ROSClaw stdio harness")
+    if server.get("type", transport) != transport:
+        errors.append(f"{path} has inconsistent MCP transport settings")
+    if transport == "http":
+        url = server["url"]
+        if not isinstance(url, str) or not url.strip() or "command" in server:
+            errors.append(f"{path} requires a URL without a stdio command")
+    elif not _has_rosclaw_stdio_command(server):
+        errors.append(f"{path} has no ROSClaw command or URL")
+    else:
+        env = server.get("env", {})
+        if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
+            errors.append(f"{path} has invalid MCP environment variables")
+        if not all(isinstance(v, str) for v in server["args"]):
+            errors.append(f"{path} has invalid MCP command arguments")
+    if codex and (
+        server.get("enabled_tools") != list(default_tool_names(transport))
+        or server.get("disabled_tools")
+    ):
+        errors.append(f"{path} does not enforce the canonical tool allowlist")
+    return {**server, "type": transport}
+
+
 def validate_mcp_json(path: Path, *, require_stdio: bool = False) -> list[str]:
     """Validate the ROSClaw project registration without starting a server."""
     errors: list[str] = []
-    try:
-        data = read_json_object(path)
-    except FileNotFoundError:
-        return [f"Missing {path}"]
-    except (OSError, ValueError, RecursionError) as exc:
-        return [f"Invalid JSON in {path}: {exc}"]
-    servers = data.get("mcpServers")
-    if not isinstance(servers, dict) or not servers:
-        errors.append(f"{path} has no mcpServers configured")
-    elif "rosclaw" not in servers:
-        errors.append(f"{path} is missing the rosclaw server")
-    else:
-        errors.extend(_check_alternate_servers(path, servers))
-        server = servers["rosclaw"]
-        if not isinstance(server, dict):
-            errors.append(f"{path} rosclaw server must be a JSON object")
-        elif require_stdio and (
-            not _has_rosclaw_stdio_command(server)
-            or "url" in server
-            or server.get("type", "stdio") != "stdio"
-        ):
-            errors.append(f"{path} requires a ROSClaw stdio harness")
-        elif not _has_rosclaw_stdio_command(server) and not isinstance(server.get("url"), str):
-            errors.append(f"{path} rosclaw server has no ROSClaw command or URL")
+    _read_server(path, errors, require_stdio=require_stdio)
     return errors
 
 
 def validate_codex_config(path: Path) -> list[str]:
     """Validate the project-scoped Codex ROSClaw MCP table."""
     errors: list[str] = []
-    if not path.exists():
-        return [f"Missing {path}"]
-    try:
-        with path.open("rb") as file:
-            data = tomllib.load(file)
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        return [f"Invalid TOML in {path}: {exc}"]
-
-    servers = data.get("mcp_servers")
-    if isinstance(servers, dict):
-        errors.extend(_check_alternate_servers(path, servers))
-    server = servers.get("rosclaw") if isinstance(servers, dict) else None
-    if not isinstance(server, dict):
-        return [f"{path} is missing mcp_servers.rosclaw"]
-    if not _has_rosclaw_stdio_command(server) and not isinstance(server.get("url"), str):
-        errors.append(f"{path} has no ROSClaw command or URL")
-    enabled_tools = server.get("enabled_tools")
-    transport = "http" if "url" in server else "stdio"
-    if enabled_tools != list(default_tool_names(transport)):
-        errors.append(f"{path} does not enforce the canonical tool allowlist")
+    _read_server(path, errors, codex=True)
     return errors
 
 
@@ -191,7 +207,7 @@ def validate_markdown(path: Path, label: str) -> list[str]:
         return errors
     try:
         content = path.read_text(encoding="utf-8")
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         errors.append(f"Could not read {path}: {e}")
         return errors
     if not _has_managed_block(content):
@@ -205,7 +221,7 @@ def validate_skill(path: Path) -> list[str]:
         return [f"Missing {path}"]
     try:
         content = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return [f"Could not read {path}: {exc}"]
     if not content.startswith("---\n") or "\nname: rosclaw\n" not in content:
         return [f"{path} is missing the ROSClaw skill frontmatter"]
@@ -215,29 +231,35 @@ def validate_skill(path: Path) -> list[str]:
 def validate_context_snapshot(path: Path) -> list[str]:
     """Validate the context.snapshot.json file."""
     errors: list[str] = []
+    _snapshot_tools(path, errors)
+    return errors
+
+
+def _snapshot_tools(path: Path, errors: list[str]) -> list[str]:
     if not path.exists():
         errors.append(f"Missing {path}")
-        return errors
+        return []
     data = _load_json(path)
     if not isinstance(data, dict):
         errors.append(f"{path} must be a JSON object")
-        return errors
+        return []
     if data.get("schema_version") != "rosclaw.agent.context.v2":
         errors.append(f"{path} has unexpected schema_version")
     tool_section = data.get("tools")
     tools = tool_section.get("available", []) if isinstance(tool_section, dict) else []
     runtime = data.get("runtime")
     transport = runtime.get("transport", "stdio") if isinstance(runtime, dict) else "stdio"
-    if tools != list(default_tool_names(transport)):
+    if transport not in ("stdio", "http", "sse") or tools != list(default_tool_names(transport)):
         errors.append(f"{path} has an outdated MCP tool catalog. Run rosclaw agent install again.")
-    return errors
+        return []
+    return tools
 
 
 def _load_json(path: Path) -> Any:
     try:
         with path.open("r", encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -265,6 +287,8 @@ def validate_project(
     project_root: Path,
     generated_paths: dict[str, Path],
     skip_secrets: bool = False,
+    *,
+    target: str = "universal",
 ) -> ValidationResult:
     """Run all post-init validation checks and return a structured result."""
     errors: list[str] = []
@@ -274,10 +298,15 @@ def validate_project(
         if not path.exists():
             errors.append(f"Required file {key} is missing: {path}")
 
+    server: dict[str, Any] = {}
     if ".mcp.json" in generated_paths:
-        errors.extend(validate_mcp_json(generated_paths[".mcp.json"]))
+        server = _read_server(generated_paths[".mcp.json"], errors)
     if ".codex/config.toml" in generated_paths:
-        errors.extend(validate_codex_config(generated_paths[".codex/config.toml"]))
+        codex = _read_server(generated_paths[".codex/config.toml"], errors, codex=True)
+        if codex and server and codex["type"] != server["type"]:
+            errors.append("Codex and .mcp.json disagree on MCP transport")
+        if target == "codex":
+            server = codex
     if ".claude/settings.json" in generated_paths:
         errors.extend(validate_claude_settings(generated_paths[".claude/settings.json"]))
     if "AGENTS.md" in generated_paths:
@@ -288,8 +317,11 @@ def validate_project(
         errors.extend(validate_markdown(generated_paths["ROSCLAW.md"], "ROSCLAW.md"))
     if ".agents/skills/rosclaw/SKILL.md" in generated_paths:
         errors.extend(validate_skill(generated_paths[".agents/skills/rosclaw/SKILL.md"]))
+    tools: list[str] = []
     if "context.snapshot.json" in generated_paths:
-        errors.extend(validate_context_snapshot(generated_paths["context.snapshot.json"]))
+        tools = _snapshot_tools(generated_paths["context.snapshot.json"], errors)
+        if server and tools and tools != list(default_tool_names(server["type"])):
+            errors.append("MCP transport disagrees with the tool catalog in context.snapshot.json")
 
     secrets: list[tuple[Path, int, str]] = []
     if not skip_secrets:
@@ -301,7 +333,14 @@ def validate_project(
             )
 
     ok = len(errors) == 0
-    return ValidationResult(ok=ok, errors=errors, warnings=warnings, secrets=secrets)
+    return ValidationResult(
+        ok=ok,
+        errors=errors,
+        warnings=warnings,
+        secrets=secrets,
+        server=server if ok else {},
+        tools=tools,
+    )
 
 
 def check_merge_conflicts(

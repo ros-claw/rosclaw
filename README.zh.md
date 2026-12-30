@@ -471,8 +471,12 @@ ROSClaw 仍然是独立的 CLI、Python package、MCP server 和机器人基础�
 批准前会把项目 MCP server 标为 pending；可运行
 `claude mcp get rosclaw` 检查。
 
-请在启动 Agent 所使用的同一环境和 `PATH` 中运行 MCP probe。该检查会
-实际执行配置中的 `rosclaw` 命令，并核对该版本的工具目录。
+对 stdio，`doctor` 只检查注册配置，不启动进程。请在可信项目中使用启动
+Agent 的同一环境和 `PATH` 运行
+`rosclaw agent test codex --project-root . --quick --mcp-probe`。
+它会启动 `.codex/config.toml` 中的命令，核对工具目录并调用三个只读工具。
+使用 `claude-code` 或 `universal` 时探测的是 `.mcp.json`。握手成功时仍可能报告
+daemon 不可用或缺少观测。
 
 ---
 

@@ -597,9 +597,13 @@ check it with `rosclaw agent doctor codex --project-root .`. Claude Code shows
 the project server as pending until the user approves it; check it with
 `claude mcp get rosclaw`.
 
-Run the MCP probe from the same environment and `PATH` used to launch the
-Agent. The probe executes the configured `rosclaw` command and requires the
-tool catalog supported by that snapshot.
+For stdio, `doctor` checks registration without starting a process. From the
+same environment and `PATH` as your Agent, run
+`rosclaw agent test codex --project-root . --quick --mcp-probe` in a trusted
+project. This launches the command in `.codex/config.toml`, checks the tool
+catalog and calls three read-only tools. Use `claude-code` or `universal` to
+probe `.mcp.json`. A successful handshake can still report an unavailable
+daemon or missing observations.
 
 ---
 

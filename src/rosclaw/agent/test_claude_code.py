@@ -16,8 +16,7 @@ from typing import Any
 from rosclaw.agent.detectors import build_project_profile
 from rosclaw.agent.harness_readiness import inspect_codex_project_trust
 from rosclaw.agent.install import AGENT_TARGETS
-from rosclaw.agent.merge import read_json_if_exists
-from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES, default_tool_names
+from rosclaw.agent.tool_catalog import HARNESS_TOOL_NAMES
 from rosclaw.agent.validate import agent_target_paths, validate_project
 
 _SHELL_DEFAULT_PATTERN = re.compile(r"\$\{([^}:]+):-([^}]+)\}")
@@ -63,9 +62,10 @@ def _assess_probe_payload(
             code in _EXPECTED_READINESS_CODES
             or (
                 tool_name in {"get_runtime_status", "get_robot_state", "list_body_capabilities"}
-                and (code == "DAEMON_UNAVAILABLE" or (
-                    tool_name != "get_runtime_status" and code == "SENSE_NOT_CONFIGURED"
-                ))
+                and (
+                    code == "DAEMON_UNAVAILABLE"
+                    or (tool_name != "get_runtime_status" and code == "SENSE_NOT_CONFIGURED")
+                )
                 and details.get("operation") == tool_name
                 and details.get("execution_mode") == "UNKNOWN"
                 and details.get("trust_level") == "UNAVAILABLE"
@@ -112,10 +112,9 @@ async def _probe_stdio_mcp(
     except Exception as exc:  # noqa: BLE001
         return McpProbeResult(False, errors=[f"MCP SDK unavailable: {exc}"])
 
-    command, args, env = _stdio_command(server_config, project_root)
-    params = StdioServerParameters(command=command, args=args, env=env)
-
     try:
+        command, args, env = _stdio_command(server_config, project_root)
+        params = StdioServerParameters(command=command, args=args, env=env, cwd=str(project_root))
         async with Client(params) as session:
             tools_response = await session.list_tools()
             discovered = sorted(tool.name for tool in tools_response.tools)
@@ -138,7 +137,9 @@ async def _probe_stdio_mcp(
                 if not isinstance(payload, dict):
                     errors.append(f"{tool_name} returned a non-object MCP envelope")
                     continue
-                if result.structured_content != payload or result.is_error != (payload.get("ok") is False):
+                if result.structured_content != payload or result.is_error != (
+                    payload.get("ok") is False
+                ):
                     errors.append(f"{tool_name} returned inconsistent MCP result fields")
                 error, readiness_limit = _assess_probe_payload(tool_name, payload)
                 if error:
@@ -193,7 +194,6 @@ def cmd_agent_test_claude_code(args: argparse.Namespace) -> int:
     print(f"Agent target: {target}")
     print(f"Project root: {profile.project_root}")
     print(f"Robot ID: {profile.robot_id or '(none detected)'}")
-    print(f"MCP transport: {profile.default_transport}")
     print()
 
     generated_paths = agent_target_paths(profile.project_root, target)
@@ -207,6 +207,7 @@ def cmd_agent_test_claude_code(args: argparse.Namespace) -> int:
     validation = validate_project(
         profile.project_root,
         generated_paths,
+        target=target,
         skip_secrets=True,
     )
     for error in validation.errors:
@@ -214,18 +215,10 @@ def cmd_agent_test_claude_code(args: argparse.Namespace) -> int:
     if not validation.ok:
         all_ok = False
 
-    mcp_data = read_json_if_exists(generated_paths[".mcp.json"])
-    server_config = mcp_data.get("mcpServers", {}).get("rosclaw", {})
-    transport = server_config.get("url") or server_config.get("command")
-    print(f"MCP server config: {transport or 'not configured'}")
-
-    snapshot = read_json_if_exists(generated_paths["context.snapshot.json"])
-    tools = snapshot.get("tools", {}).get("available", [])
-    print(f"Tools advertised: {len(tools)}")
-    missing = [t for t in default_tool_names(profile.default_transport) if t not in tools]
-    if missing:
-        print(f"Missing tools: {missing}")
-        all_ok = False
+    server_config = validation.server
+    if server_config:
+        print(f"MCP transport: {server_config['type']}")
+        print(f"Tools advertised: {len(validation.tools)}")
 
     if target == "codex":
         trust = inspect_codex_project_trust(profile.project_root)
@@ -236,6 +229,9 @@ def cmd_agent_test_claude_code(args: argparse.Namespace) -> int:
             )
             all_ok = False
 
+    if args.mcp_probe and not all_ok:
+        print("MCP stdio probe: skipped (resolve onboarding errors first)")
+        return 1
     if args.mcp_probe:
         probe = _run_mcp_probe(server_config, project_root=profile.project_root)
         print(f"MCP stdio probe: {'OK' if probe.ok else 'FAILED'}")

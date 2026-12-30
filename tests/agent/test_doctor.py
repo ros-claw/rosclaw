@@ -146,3 +146,120 @@ async def test_doctor_fails_when_configured_server_is_unreachable(
     )
 
     assert cmd_agent_doctor_claude_code(_make_doctor_args(tmp_path)) == 1
+
+
+async def test_stdio_doctor_reports_configuration_without_claiming_a_handshake(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _bootstrap_project(tmp_path)
+    assert cmd_agent_install(_make_install_args(tmp_path)) == 0
+    capsys.readouterr()
+    assert cmd_agent_doctor_claude_code(_make_doctor_args(tmp_path)) == 0
+    output = capsys.readouterr().out
+    assert "MCP server reachable: not checked" in output
+    assert "--mcp-probe" in output
+
+
+@pytest.mark.parametrize(
+    ("name", "broken"),
+    [
+        (".mcp.json", '{"mcpServers": []}'),
+        (".mcp.json", '{"mcpServers": {"rosclaw": null}}'),
+        (".mcp.json", '{"mcpServers": {"rosclaw": {"url": ""}}}'),
+        (".rosclaw/agent/context.snapshot.json", '{"tools": null}'),
+        (".rosclaw/agent/context.snapshot.json", '{"tools": {"available": null}}'),
+    ],
+)
+async def test_invalid_registration_is_diagnosed_without_contacting_a_server(
+    tmp_path: Path, name: str, broken: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bootstrap_project(tmp_path)
+    assert cmd_agent_install(_make_install_args(tmp_path)) == 0
+    (tmp_path / name).write_text(broken)
+    monkeypatch.setattr(
+        doctor_module, "_check_server_reachable", lambda _: pytest.fail("invalid registration")
+    )
+    assert cmd_agent_doctor_claude_code(_make_doctor_args(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("state", ["untrusted", "disabled", "broken", "restricted", "valid"])
+async def test_codex_probe_respects_selected_registration_and_trust(
+    tmp_path: Path, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rosclaw.agent.test_claude_code as probes
+
+    _bootstrap_project(tmp_path)
+    assert cmd_agent_install(_make_install_args(tmp_path)) == 0
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    config = tmp_path / ".codex/config.toml"
+    if state != "untrusted":
+        (home / "config.toml").write_text(
+            f'[projects."{tmp_path.resolve()}"]\ntrust_level = "trusted"\n'
+        )
+    if state == "disabled":
+        config.write_text(config.read_text().replace("enabled = true", "enabled = false"))
+    if state == "restricted":
+        config.write_text(
+            config.read_text().replace("enabled = true", 'disabled_tools = ["query_memory"]')
+        )
+    if state == "broken":
+        config.write_text("malformed [")
+    calls = []
+
+    def probe(server: dict, *, project_root: Path) -> probes.McpProbeResult:
+        calls.append(server["env"]["ROSCLAW_AGENT_CLIENT"])
+        assert project_root == tmp_path
+        return probes.McpProbeResult(True)
+
+    monkeypatch.setattr(probes, "_run_mcp_probe", probe)
+    args = _make_doctor_args(tmp_path, agent="codex")
+    args.quick = args.mcp_probe = True
+    expected = 0 if state == "valid" else 1
+    assert cmd_agent_doctor_claude_code(args) == expected
+    assert probes.cmd_agent_test_claude_code(args) == expected
+    assert calls == (["codex"] if state == "valid" else [])
+
+
+@pytest.mark.parametrize("url", ["https://[::1]:9443/mcp", "http://localhost:9094/mcp"])
+def test_http_doctor_checks_the_configured_endpoint_without_following_redirects(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    calls = []
+
+    class Check:
+        status = 302
+
+        def __init__(self, host: str, port: int, timeout: float) -> None:
+            calls.append((host, port, timeout))
+
+        def request(self, method: str, path: str) -> None:
+            calls.append((method, path))
+
+        def getresponse(self):
+            return self
+
+        def close(self) -> None:
+            calls.append("closed")
+
+    tls = url.startswith("https")
+    monkeypatch.setattr(doctor_module, "HTTPSConnection" if tls else "HTTPConnection", Check)
+    monkeypatch.setenv("ROSCLAW_MCP_URL", url)
+    result = doctor_module._check_server_reachable(
+        {"type": "http", "url": "${ROSCLAW_MCP_URL:-http://127.0.0.1:9090/mcp}"}
+    )
+    assert result == (False, "HTTP 302 from /health")
+    assert calls == [
+        ("::1", 9443, 2.0) if tls else ("localhost", 9094, 2.0),
+        ("GET", "/health"),
+        "closed",
+    ]
+
+
+def test_bad_port_does_not_leak_url_or_report_success() -> None:
+    ok, message = doctor_module._check_server_reachable(
+        {"type": "http", "url": "http://localhost:invalid/mcp?private=value"}
+    )
+    assert ok is False
+    assert "private" not in message
