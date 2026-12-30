@@ -52,12 +52,15 @@ SIGN
   tar -xzf signed/*.tar.gz -C candidate --strip-components=1
   cmp "$wheel" "candidate/vendor/wheels/$(basename "$wheel")"
   reject 'release bundles require an external key' candidate/install.sh --allow-untrusted-dev
-  candidate/install.sh --require-release
+  pin="$(sha256sum candidate/manifest.json | cut -d' ' -f1)"
+  candidate/install.sh --require-release --expected-manifest-sha256 "$pin"
   active="$(realpath "$ROSCLAW_PREFIX/current")"
   reject 'cannot replace a release' unpacked/install.sh --trusted-key "$work/dev.pub"
   test "$active" = "$(realpath "$ROSCLAW_PREFIX/current")"
   candidate/install.sh --require-release
-  "$ROSCLAW_PREFIX/current/rollback.sh" --require-release
+  rollback="$ROSCLAW_PREFIX/current/rollback.sh"
+  reject 'manifest digest mismatch' "$rollback" --require-release --expected-manifest-sha256 "$(printf '%064d' 0)"
+  "$rollback" --require-release --expected-manifest-sha256 "$pin"
   echo "External signing, strict installation and rollback passed"
 )
 touch unpacked/unlisted

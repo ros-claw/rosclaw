@@ -1370,7 +1370,18 @@ For a signed 1.5 bundle use the trusted rollback script with the installed
 prefix and the external key for the rollback target. It verifies the
 `previous` payload and builds a fresh environment from its wheels. The
 `current` and `previous` links point into `releases/`. Prior builds remain
-there for recovery. Keep both linked builds. If the installer process dies
+there for recovery. Keep both linked builds. Reinstalling the identical
+manifest builds a fresh environment and keeps a distinct rollback target.
+If none exists, the previous link points to the most recent installed copy.
+Changing the manifest, even at the same version, rotates the previous build.
+
+Record the printed manifest SHA256 for each trusted installation. To select
+an exact build, pass `--expected-manifest-sha256 "$target_digest"` to
+`install.sh` or `rollback.sh` alongside `--require-release`. Use the approved
+digest for the target build from your release records. A mismatch stops the
+operation before installation. A match still requires the external key and
+signature checks.
+If the installer process dies
 during activation, keep the robot disarmed and rerun the saved authenticated
 installer with the same prefix and trust anchor. On acquiring the lock it
 restores the previous pointers and launchers before retrying. Preserve any
@@ -1500,7 +1511,11 @@ trusted publishing and independent approval configured for production.
    retries with a full rerun and review the new artifacts.
 2. Download `dist-<attempt>` from that CI/CD push to an empty directory.
    Run `python scripts/ci/verify_distributions.py dist --sha <full-sha>`
-   in a checkout of the same commit. Review the six archives, installation
+   in a checkout of the same commit. The checker validates all six commit
+   stamps and compares each installed payload with its source archive,
+   including the relocated Core resources and MuJoCo assets. A matching
+   package version alone cannot identify the reviewed build.
+   Review the six archives, installation
    and rollback evidence, field acceptance and independent assessment.
    Record the printed digest of the **SHA256SUMS file** with the decision.
 3. For a TestPyPI rehearsal, dispatch CI/CD on the default branch with

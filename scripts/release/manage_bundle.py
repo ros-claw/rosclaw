@@ -178,6 +178,15 @@ def activate(prefix, release):
             else:
                 inventory[path.name] = "absent"
         old = legacy.get(current) or (current.resolve(strict=True) if current.exists() else None)
+        # Preserve a distinct rollback build across a repair of the active one.
+        # With only identical copies, rotate to the most recent previous copy.
+        if old and previous.exists():
+            active_digest = digest(current / "manifest.json")
+            if (
+                active_digest == digest(release / "manifest.json")
+                and active_digest != digest(previous / "manifest.json")
+            ):
+                old = None
         prepared = transaction / "prepared"
         prepared.write_text(json.dumps(inventory))
         os.replace(prepared, pending)
@@ -349,6 +358,10 @@ def main():
     )
     parser.add_argument("--trusted-key", default=os.getenv("ROSCLAW_RELEASE_KEY"))
     parser.add_argument("--trusted-fingerprint")
+    parser.add_argument(
+        "--expected-manifest-sha256",
+        help="require this exact target manifest digest in addition to signature verification",
+    )
     parser.add_argument("--offline", action="store_true", help="compatibility flag, always offline")
     parser.add_argument("--allow-untrusted-dev", action="store_true", help="installation only")
     parser.add_argument("--require-release", action="store_true", help="reject development bundles")
@@ -365,6 +378,15 @@ def main():
         raise ValueError("keep the installation prefix and input bundle separate")
     with lock_prefix(prefix):
         source = (prefix / "previous").resolve(strict=True) if rollback else bootstrap
+        target_manifest = source / "manifest.json"
+        if target_manifest.is_symlink() or not target_manifest.is_file():
+            raise ValueError("missing or invalid bundle manifest")
+        manifest_sha256 = digest(target_manifest)
+        if (
+            args.expected_manifest_sha256 is not None
+            and args.expected_manifest_sha256 != manifest_sha256
+        ):
+            raise ValueError("target manifest digest mismatch")
         key = trust_anchor(args, source, prefix)
         provenance, source_info, paths = verify(source, key, installed=rollback)
         profile = source_info.get("signing_profile")
@@ -389,7 +411,10 @@ def main():
                 destination.parent.mkdir(exist_ok=True, parents=True)
                 shutil.copyfile(path, destination)
             manifest, info, _ = verify(release, key)
-            if (provenance, source_info) != (manifest, info):
+            if (
+                digest(release / "manifest.json") != manifest_sha256
+                or (provenance, source_info) != (manifest, info)
+            ):
                 raise ValueError("release changed during installation")
             for name in ("install.sh", "rollback.sh"):
                 (release / name).chmod(0o755)
@@ -402,6 +427,7 @@ def main():
         print(
             f"ROSClaw {manifest['version']} {info['rosclaw_commit']} ({args.operation}, {profile})"
         )
+        print(f"Manifest SHA256: {manifest_sha256}")
         print(f"Commands ready in {prefix / 'bin'}")
 
 

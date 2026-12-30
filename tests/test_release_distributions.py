@@ -26,11 +26,15 @@ def checksum(dist):
     return hashlib.sha256(raw).hexdigest()
 
 
-def build(dist, damage=None):
+def build(dist, damage=None, target=None):
     for name in PACKAGES:
         base = f"{name}-{VERSION}"
         metadata = f"Name: {name.replace('_', '-')}\nVersion: {VERSION}\n"
         stamp = ('{"commit":"' + SHA + '"}').encode()
+        stamp_path = f"{name}/_build_stamp.json"
+        bad_wheel = (damage == "wheel" and name == "rosclaw") or (name, "wheel") == target
+        bad_source = (damage == "source" and name == "rosclaw") or (name, "source") == target
+        code = f"{name}/__init__.py"
         if name != "rosclaw" and damage != "pin":
             metadata += f"Requires-Dist: rosclaw=={VERSION}\n"
         if damage == "name":
@@ -38,18 +42,59 @@ def build(dist, damage=None):
         if damage == "version":
             metadata = metadata.replace(VERSION, "1.4.0")
         with zipfile.ZipFile(dist / f"{base}-py3-none-any.whl", "w") as wheel:
-            wheel.writestr(f"{base}.dist-info/METADATA", metadata)
-            if name == "rosclaw":
-                wheel.writestr("rosclaw/_build_stamp.json", b"{}" if damage == "wheel" else stamp)
+            extra = "Requires-Dist: additional-library\n" if target == (name, "metadata") else ""
+            wheel.writestr(f"{base}.dist-info/METADATA", metadata + extra)
+            if target != (name, "absent"):
+                wheel.writestr(stamp_path, b"{}" if bad_wheel else stamp)
+            wheel.writestr(code, b"stale" if target == (name, "content") else b"current")
+            if name == "rosclaw" and target != (name, "skill"):
+                wheel.writestr("rosclaw/harness_data/skill.md", b"skill")
+            if name == "rosclaw_sandbox_mujoco" and target != (name, "asset"):
+                wheel.writestr(f"{name}/e-urdf-zoo/ur5e/robot.mjcf.xml", b"model")
+            if target == (name, "extra"):
+                wheel.writestr(f"{name}/extra.py", b"extra")
         with tarfile.open(dist / f"{base}.tar.gz", "w:gz") as source:
             entries = {"PKG-INFO": metadata.encode()}
+            entries[f"src/{stamp_path}"] = b"{}" if bad_source else stamp
+            entries[f"src/{code}"] = b"current"
             if name == "rosclaw":
-                entries["src/rosclaw/_build_stamp.json"] = b"{}" if damage == "source" else stamp
+                entries["pyproject.toml"] = (
+                    b"[tool.hatch.build.targets.wheel.force-include]\n"
+                    b'"plugins/harness" = "rosclaw/harness_data"\n'
+                )
+                entries["plugins/harness/skill.md"] = b"skill"
+            if name == "rosclaw_sandbox_mujoco":
+                entries["e-urdf-zoo/ur5e/robot.mjcf.xml"] = b"model"
+            if target == (name, "omitted"):
+                entries[f"src/{name}/omitted.py"] = b"required"
             for path, data in entries.items():
                 member = tarfile.TarInfo(f"{base}/{path}")
                 member.size = len(data)
                 source.addfile(member, io.BytesIO(data))
     return checksum(dist)
+
+
+@pytest.mark.parametrize("name", ["rosclaw_sandbox_lean", "rosclaw_sandbox_mujoco"])
+@pytest.mark.parametrize("damage", ["wheel", "source", "absent", "extra"])
+def test_sandbox_must_belong_to_the_same_build(tmp_path, name, damage):
+    digest = build(tmp_path, target=(name, damage))
+    with pytest.raises(ValueError, match="stamp|payload"):
+        verify(tmp_path, VERSION, SHA, digest)
+
+
+@pytest.mark.parametrize("name", PACKAGES)
+@pytest.mark.parametrize("damage", ["content", "omitted", "metadata"])
+def test_wheel_must_match_its_source_even_with_correct_stamps(tmp_path, name, damage):
+    digest = build(tmp_path, target=(name, damage))
+    with pytest.raises(ValueError, match="payload"):
+        verify(tmp_path, VERSION, SHA, digest)
+
+
+@pytest.mark.parametrize("target", [("rosclaw", "skill"), ("rosclaw_sandbox_mujoco", "asset")])
+def test_source_resources_must_reach_the_installed_path(tmp_path, target):
+    digest = build(tmp_path, target=target)
+    with pytest.raises(ValueError, match="payload"):
+        verify(tmp_path, VERSION, SHA, digest)
 
 
 def test_release_manifest(tmp_path):

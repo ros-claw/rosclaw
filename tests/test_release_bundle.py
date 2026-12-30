@@ -32,7 +32,7 @@ def fake_release(prefix: Path, name: str) -> Path:
     binary.mkdir(parents=True)
     for name in manager().COMMANDS:
         (binary / name).write_text(name)
-    (release / "manifest.json").write_text("{}")
+    (release / "manifest.json").write_text(json.dumps({"files": {"fixture": release.name}}))
     return release
 
 
@@ -58,6 +58,43 @@ def test_activation_restores_both_pointers_on_failed_public_probe(tmp_path, monk
     for name in bundle.COMMANDS:
         assert (prefix / "bin" / name).resolve() == active / ".venv/bin" / name
     assert new.is_dir()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reinstall_preserves_last_distinct_rollback_target(tmp_path, legacy):
+    bundle = manager()
+    prefix = prefix_at(tmp_path)
+    older, active, retry, newer = [fake_release(prefix, n) for n in ("old", "new", "retry", "next")]
+    for release in (older, active, retry, newer):
+        for command in bundle.COMMANDS:
+            launcher = release / ".venv/bin" / command
+            launcher.write_text("#!/bin/sh\nexit 0\n")
+            launcher.chmod(0o755)
+    shutil.copyfile(active / "manifest.json", retry / "manifest.json")
+    bundle.activate(prefix, older)
+    bundle.activate(prefix, active)
+    if legacy:
+        (prefix / "previous").unlink()
+        older = older.rename(prefix / "previous")
+    bundle.activate(prefix, retry)
+    assert (prefix / "current").resolve() == retry
+    assert (prefix / "previous").resolve() == older
+    bundle.activate(prefix, newer)
+    assert (prefix / "previous").resolve() == retry
+
+
+def test_repeated_same_build_keeps_most_recent_copy_if_no_distinct_release(tmp_path, monkeypatch):
+    bundle = manager()
+    prefix = prefix_at(tmp_path)
+    first, second, third = [fake_release(prefix, n) for n in ("one", "two", "three")]
+    for copy in (second, third):
+        shutil.copyfile(first / "manifest.json", copy / "manifest.json")
+    monkeypatch.setattr(bundle, "check_commands", lambda bin_dir: None)
+    bundle.activate(prefix, first)
+    bundle.activate(prefix, second)
+    assert (prefix / "previous").resolve() == first
+    bundle.activate(prefix, third)
+    assert (prefix / "previous").resolve() == second
 
 
 def test_first_install_failure_leaves_no_broken_launchers(tmp_path, monkeypatch):
@@ -325,3 +362,44 @@ def test_core_staging_preserves_only_required_zoo_inputs(tmp_path, checkout):
     assert output.strip() == commit
     files = {p.relative_to(stage): p.read_bytes() for p in (stage / zoo).rglob("*") if p.is_file()}
     assert files == {p: (repo / p).read_bytes() for p in required}
+
+
+@pytest.mark.parametrize("operation", ["install", "rollback"])
+@pytest.mark.parametrize("match", [False, True])
+def test_manifest_pin_checks_exact_target_and_still_requires_trust(tmp_path, operation, match):
+    prefix = prefix_at(tmp_path / "install")
+    current = fake_release(prefix, "active")
+    previous = fake_release(prefix, "prior")
+    (prefix / "current").symlink_to(current.relative_to(prefix))
+    (prefix / "previous").symlink_to(previous.relative_to(prefix))
+    bootstrap = tmp_path / "input"
+    bootstrap.mkdir()
+    installer = bootstrap / "manage_bundle.py"
+    shutil.copyfile(manager().__file__, installer)
+    (bootstrap / "manifest.json").write_text("{}")
+    target = previous if operation == "rollback" else bootstrap
+    key = target / "untrusted.pem"
+    key.touch()
+    pin = manager().digest((target if match else current) / "manifest.json")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(installer),
+            operation,
+            "--prefix",
+            str(prefix),
+            "--trusted-key",
+            str(key),
+            "--expected-manifest-sha256",
+            pin,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    expected = "external release key must be outside" if match else "manifest digest mismatch"
+    assert expected in result.stderr
+    assert (prefix / "current").resolve() == current
+    assert (prefix / "previous").resolve() == previous
+    assert set((prefix / "releases").iterdir()) == {current, previous}

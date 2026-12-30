@@ -159,8 +159,8 @@ include = [
     "/e-urdf-zoo/ur5e/robot.urdf",
 ]
 sources = {"src" = "", "e-urdf-zoo" = "rosclaw/eurdf_zoo_data"}
-# P0-5：构建戳被 .gitignore（不污工作树）——wheel 必须强制包含。
-artifacts = ["**/_build_stamp.json", "/src/rosclaw/skill/templates/default/.rosclaw/lock.yaml"]
+# Include only the Core stamp. CI also stamps the separately built Sandbox plugins.
+artifacts = ["/src/rosclaw/_build_stamp.json", "/src/rosclaw/skill/templates/default/.rosclaw/lock.yaml"]
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -183,7 +183,7 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.sdist]
 # uv rebuilds the wheel from this archive, so it needs the same stamp.
-artifacts = ["**/_build_stamp.json", "/src/rosclaw/skill/templates/default/.rosclaw/lock.yaml"]
+artifacts = ["/src/rosclaw/_build_stamp.json", "/src/rosclaw/skill/templates/default/.rosclaw/lock.yaml"]
 include = [
     "/src",
     "/integrations/ros_probe",

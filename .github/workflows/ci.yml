@@ -734,14 +734,16 @@ jobs:
           manifest-file: ${{ env.UV_INSTALL_MANIFEST }}
           checksum: '1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154'
 
-      # P0-5：wheel 打构建戳——安装一致性诊断（mixed build 检测）。
-      - name: Stamp wheel build commit
+      - name: Stamp Core and Sandbox distributions with the same commit
         run: |
           python - <<'PY'
           import json, os
-          with open("src/rosclaw/_build_stamp.json", "w") as fh:
-              json.dump({"commit": os.environ["GITHUB_SHA"]}, fh)
-              fh.write("\n")
+          from pathlib import Path
+          stamp = json.dumps({"commit": os.environ["GITHUB_SHA"]}) + "\n"
+          Path("src/rosclaw/_build_stamp.json").write_text(stamp)
+          for backend in ("lean", "mujoco"):
+              root = Path(f"packages/rosclaw-sandbox-{backend}/src/rosclaw_sandbox_{backend}")
+              (root / "_build_stamp.json").write_text(stamp)
           PY
 
       - name: Build distributions

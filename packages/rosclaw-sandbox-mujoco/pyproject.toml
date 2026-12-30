@@ -31,6 +31,9 @@ train = ["jax[cuda12]==0.10.2", "mujoco-mjx>=3.13.0,<3.14"]
 [project.entry-points."rosclaw.sandbox_plugins"]
 mujoco = "rosclaw_sandbox_mujoco:PLUGIN"
 
+[tool.hatch.build]
+artifacts = ["/src/rosclaw_sandbox_mujoco/_build_stamp.json"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/rosclaw_sandbox_mujoco"]
 

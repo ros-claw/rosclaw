@@ -13,5 +13,8 @@ dependencies = ["rosclaw==1.5.0a2"]
 [project.entry-points."rosclaw.sandbox_plugins"]
 lean = "rosclaw_sandbox_lean:check_proof"
 
+[tool.hatch.build]
+artifacts = ["/src/rosclaw_sandbox_lean/_build_stamp.json"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/rosclaw_sandbox_lean"]
