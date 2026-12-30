@@ -534,11 +534,16 @@ class ContactPushPhysics:
             or evidence.practice_id != practice_id
             or evidence.scenario != scenario
             or evidence.policy != policy
-            or not evidence.strict_replay
-            or not evidence.independently_verified
+            or evidence.strict_replay is not True
+            or evidence.independently_verified is not True
         ):
             return False
-        result = evidence.result
+        # A producer can rewrite the trace, receipt and their hashes together.
+        # Reconstruct the expected outcome from the evaluator's inputs, including
+        # genuine failed episodes. A faithful failure is valid evidence.
+        result = self.run(scenario, policy)
+        if result != evidence.result:
+            return False
         expected = (
             (
                 "trajectory_request.json",

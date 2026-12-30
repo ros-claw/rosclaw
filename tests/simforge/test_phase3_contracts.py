@@ -21,6 +21,7 @@ from rosclaw.simforge.contact_push_activation import activate_canary_and_rollbac
 from rosclaw.simforge.contact_push_arena import evaluate_contact_push_arena
 from rosclaw.simforge.contact_push_evaluation import (
     HiddenContactPushEvaluator,
+    _score_contact,
     create_contact_push_private_holdout,
     create_contact_push_signing_key,
     evaluate_contact_push_candidate,
@@ -53,7 +54,12 @@ from rosclaw.simforge.dataset_snapshot import (
     load_private_holdout,
     load_public_partition,
 )
-from rosclaw.simforge.evaluation import StressEvidence, _attest_stress_evidence
+from rosclaw.simforge.evaluation import (
+    EvidenceVerificationSource,
+    StressEvidence,
+    _attest_stress_evidence,
+    _evaluation_bundle_verified,
+)
 from rosclaw.simforge.failure_router_v2 import (
     FailureClass,
     FailureObservation,
@@ -1360,7 +1366,10 @@ def test_private_scenario_rejects_invalid_identity() -> None:
             replace(scenario, scenario_id=identifier)
 
 
-@pytest.mark.parametrize("mutation", ["none", "score", "swap", "trace", "receipt", "missing"])
+@pytest.mark.parametrize(
+    "mutation",
+    ["none", "score", "swap", "trace", "receipt", "missing", "false_success", "stationary"],
+)
 def test_contact_push_binds_paired_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
 ) -> None:
@@ -1393,6 +1402,45 @@ def test_contact_push_binds_paired_evidence(
             if mutation == "score":
                 return replace(
                     evidence, result=replace(evidence.result, success=not evidence.result.success)
+                )
+            if mutation in {"false_success", "stationary"}:
+                # Rewrite both documents and all dependent hashes. Integrity alone
+                # cannot establish that the requested policy produced these states.
+                result = evidence.result
+                if mutation == "false_success":
+                    assert not result.success
+                    result = replace(result, status=ContactPushStatus.SUCCESS, success=True)
+                else:
+                    assert any(state.object_x_m != 0 for state in result.trace)
+                    result = replace(
+                        result,
+                        trace=tuple(
+                            replace(state, object_x_m=0.0, object_velocity_mps=0.0)
+                            for state in result.trace
+                        ),
+                    )
+
+                def overwrite(name, doc):
+                    data = json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False).encode()
+                    (evidence.artifact_root / name).write_bytes(data)
+                    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+                states = self._states(evidence.episode_id, result)
+                state_hash = overwrite("trajectory_states.json", states)
+                receipt = self._receipt(
+                    evidence.scenario,
+                    evidence.policy,
+                    evidence.practice_id,
+                    result,
+                    evidence.request_hash,
+                    state_hash,
+                    result,
+                )
+                return replace(
+                    evidence,
+                    result=result,
+                    state_hash=state_hash,
+                    receipt_hash=overwrite("simulation_receipt.json", receipt),
                 )
             if mutation == "swap":
                 return recorded[0]
@@ -1427,10 +1475,35 @@ def test_contact_push_binds_paired_evidence(
 
     bundle, pairs = evaluate(scenarios)
     assert len(pairs) == bundle.paired_episodes == 2
-    assert bundle.attestation.artifact_hashes_valid is (mutation == "none")
+    valid = mutation == "none"
+    assert bundle.attestation.artifact_hashes_valid is valid
+    assert bundle.attestation.independently_verified is valid
+    assert bundle.aggregate_dict()["complete"] is valid
+    assert _evaluation_bundle_verified(bundle, EvidenceVerificationSource.PHYSICS_RECEIPTS) is valid
     with pytest.raises(ValueError, match="duplicate"):
         evaluate((scenarios[0], replace(scenarios[1], seed=scenarios[0].seed)))
     assert len(recorded) == 4
+
+    if mutation == "false_success":
+        recorded.clear()
+        holdout = generate_contact_push_scenarios(
+            ledger=SeedLedger(task_id=CONTACT_PUSH_TASK_ID, secret=b"y" * 32),
+            partition=Partition.HOLDOUT,
+            count=1,
+            root_seed=91,
+        )
+        private = {
+            "schema_version": "rosclaw.contact_push_private_holdout.v1",
+            "task_id": CONTACT_PUSH_TASK_ID,
+            "dataset_snapshot_hash": candidate.dataset_snapshot_hash,
+            "scenarios": [case.to_private_dict() for case in holdout],
+            "artifact_root": str(tmp_path),
+            "source_checkout": str(_CHECKOUT),
+            "bootstrap_seed": 3,
+        }
+        with pytest.raises(ValueError, match="incomplete ContactPush"):
+            _score_contact(private, candidate.to_dict(), candidate.candidate_hash)
+        assert len(recorded) == 2
 
 
 @pytest.mark.parametrize("flag", ["complete", "independently_verified", "strict_replay"])

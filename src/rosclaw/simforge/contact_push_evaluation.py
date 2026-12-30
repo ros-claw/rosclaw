@@ -107,10 +107,8 @@ def evaluate_contact_push_candidate(
                 physics_executed=(
                     baseline.result.physics_executed and candidate_evidence.result.physics_executed
                 ),
-                independently_verified=(
-                    baseline.independently_verified and candidate_evidence.independently_verified
-                ),
-                strict_replay=baseline.strict_replay and candidate_evidence.strict_replay,
+                independently_verified=artifacts_valid,
+                strict_replay=artifacts_valid,
                 artifact_hash_valid=artifacts_valid,
                 data_quality_valid=(
                     _result_finite(baseline.result) and _result_finite(candidate_evidence.result)
@@ -129,13 +127,10 @@ def evaluate_contact_push_candidate(
             candidate.task_card_hash,
         ),
     )
-    return (
-        _attest_evaluation_bundle(
-            bundle,
-            EvidenceVerificationSource.PHYSICS_RECEIPTS,
-        ),
-        tuple(evidence_pairs),
-    )
+    # Keep invalid pairs for diagnosis, but never attest their statistics.
+    if bundle.aggregate_dict()["complete"]:
+        bundle = _attest_evaluation_bundle(bundle, EvidenceVerificationSource.PHYSICS_RECEIPTS)
+    return bundle, tuple(evidence_pairs)
 
 
 def create_contact_push_private_holdout(
@@ -230,6 +225,8 @@ def _score_contact(
         source_checkout=Path(private["source_checkout"]),
         bootstrap_seed=private["bootstrap_seed"],
     )
+    if not bundle.aggregate_dict()["complete"]:
+        raise ValueError("incomplete ContactPush evidence")
     return bundle, contact_push_environment_hash()
 
 
