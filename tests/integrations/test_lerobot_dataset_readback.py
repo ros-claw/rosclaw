@@ -126,3 +126,76 @@ def test_worker_cache_is_local_by_default_and_respects_explicit_path(monkeypatch
     assert runner._build_env(request, None)["HF_DATASETS_CACHE"] == str(tmp_path / "datasets")
     monkeypatch.setenv("HF_DATASETS_CACHE", "/configured")
     assert runner._build_env(request, None)["HF_DATASETS_CACHE"] == "/configured"
+
+
+@pytest.mark.parametrize("source", ["policy", "Policy", "CORRECTED", "5", "unknown", "87"])
+def test_action_source_uses_the_same_codes_in_worker_and_sidecar(source):
+    from rosclaw.integrations.lerobot.dataset_vocab import build_rosclaw_vocab, encode
+
+    sidecar = build_rosclaw_vocab(["safety", "failure", "intervention", "action"])
+    assert sidecar.vocabularies == worker.DEFAULT_VOCAB
+    action = sidecar.vocabularies["rosclaw.action.source"]
+    assert worker._encode_label(source, action) == encode(source, action)
+    assert encode("CORRECTED", action) != 0
+    assert encode("NONE", sidecar.vocabularies["rosclaw.intervention.source"]) != 0
+
+
+def test_worker_preserves_every_camera_at_its_own_resolution(tmp_path):
+    from PIL import Image
+
+    for camera, size in [("front", (4, 2)), ("side", (3, 5))]:
+        Image.new("RGB", size).save(tmp_path / f"{camera}.png")
+    frame = {"observation": {"images": {"front": "front.png", "side": "side.png"}}}
+    episode = {"frames": [frame]}
+    features = worker._infer_features(episode, tmp_path, [])
+    assert features["observation.images.front"]["shape"] == [2, 4, 3]
+    assert features["observation.images.side"]["shape"] == [5, 3, 3]
+    episode["frames"].append({"observation": {"images": {"front": "front.png"}}})
+    with pytest.raises(worker._WorkerError, match="side"):
+        worker._infer_features(episode, tmp_path, [])
+
+
+@pytest.mark.parametrize("value", [True, -1, 2, "false", None])
+def test_contact_channels_cannot_be_inferred_from_truthiness(tmp_path, value):
+    from rosclaw.integrations.lerobot.practice_normalizer import NormalizationError, NormalizedFrame
+
+    entry = {"observation": {"contact": [value]}}
+    features = {"observation.contact": {"shape": [1]}}
+    if value is True:
+        assert NormalizedFrame.from_dict(entry).contact == [True]
+    else:
+        with pytest.raises(NormalizationError, match="contact"):
+            NormalizedFrame.from_dict(entry)
+        with pytest.raises(worker._WorkerError, match="contact"):
+            worker._build_lerobot_frame(entry, tmp_path, features, "task", False, [], {})
+    frame = worker._build_lerobot_frame({}, tmp_path, features, "task", False, [], {})
+    assert frame["observation.contact"].tolist() == [-1]
+
+
+@pytest.mark.parametrize("values", [None, [], [1], [1, 2, 3]])
+def test_worker_rejects_missing_or_changed_telemetry_before_writing(tmp_path, values, monkeypatch):
+    monkeypatch.setattr(worker, "_runtime_info", lambda: {})
+    episode = tmp_path / "episode.json"
+    data = {"frames": [{"observation": {"motor_current": v}} for v in (values, [1, 2])]}
+    episode.write_text(json.dumps(data))
+    out = tmp_path / "dataset"
+    result = worker._op_export_dataset({
+        "normalized_episode_path": str(episode), "output_dir": str(out),
+        "repo_id": "local/test", "profile": "physical", "features": {"missing_policy": "error"},
+    })
+    assert result["status"] == "error" and not out.exists()
+    assert result["error"]["code"] == ("motor_current_dim_mismatch" if values else "telemetry_missing")
+    assert "motor_current" in result["error"]["message"]
+
+
+def test_physical_profile_requires_at_least_one_telemetry_stream(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "_runtime_info", lambda: {})
+    episode = tmp_path / "episode.json"
+    episode.write_text(json.dumps({"frames": [{"observation": {"state": [1]}, "action": [1]}]}))
+    output = tmp_path / "out"
+    result = worker._op_export_dataset({
+        "normalized_episode_path": str(episode), "output_dir": str(output),
+        "repo_id": "local/test", "profile": "physical",
+    })
+    assert result["status"] == "error" and not output.exists()
+    assert result["error"]["code"] == "telemetry_missing"

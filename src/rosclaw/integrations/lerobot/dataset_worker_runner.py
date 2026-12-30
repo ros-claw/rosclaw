@@ -259,9 +259,7 @@ class LeRobotDatasetWorkerRunner:
         except Exception:  # noqa: BLE001
             return response
 
-        feature_groups = list(request.feature_groups)
-        if not feature_groups:
-            feature_groups = list(response.feature_groups_written or [])
+        feature_groups = list(response.feature_groups_written or [])
 
         sidecar_files: list[str] = list(response.files.sidecar_files or [])
 
@@ -271,11 +269,9 @@ class LeRobotDatasetWorkerRunner:
                     schema_version=ROSCLAW_EXTENSION_SCHEMA_VERSION,
                     required_features=["observation.state", "action"],
                     optional_feature_groups=feature_groups,
-                    rosclaw_fields=[
-                        k
-                        for k in request.features
-                        if not k.startswith("include_body") and k != "body_snapshot_mode"
-                    ],
+                    rosclaw_fields=sorted(
+                        key for key in response.dataset.features if key.startswith("rosclaw.")
+                    ),
                     dataset_format="lerobot_v3",
                 ),
                 output_root,
@@ -387,6 +383,8 @@ class LeRobotDatasetWorkerRunner:
         env = os.environ.copy()
         # Dataset writing is always offline in P2.
         env["HF_HUB_OFFLINE"] = "1"
+        env["HF_DATASETS_OFFLINE"] = "1"
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
         # Local Parquet readback takes a cache lock, even offline and with a read-only home.
         if self._temp_dir is not None:
             env.setdefault("HF_DATASETS_CACHE", str(self._temp_dir / "datasets"))

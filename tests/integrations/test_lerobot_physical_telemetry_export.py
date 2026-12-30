@@ -82,6 +82,9 @@ def test_physical_export_missing_policy_error(tmp_path: Path) -> None:
 
     episode_dir = tmp_path / "physical_missing"
     shutil.copytree(PHYSICAL_EPISODE, episode_dir)
+    # Preserve the fixture's sibling image paths so only telemetry is missing.
+    images = PHYSICAL_EPISODE.parent / "minimal_lerobot_episode" / "frames"
+    shutil.copytree(images, tmp_path / "minimal_lerobot_episode" / "frames")
     data = json.loads((episode_dir / "episode.json").read_text(encoding="utf-8"))
     del data["frames"][1]["observation"]["motor_current"]
     (episode_dir / "episode.json").write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -95,5 +98,35 @@ def test_physical_export_missing_policy_error(tmp_path: Path) -> None:
         missing_policy="error",
     )
     assert not response.ok
-    msg = response.error_message()
-    assert "telemetry_missing" in msg or "missing" in msg.lower()
+    assert response.error and response.error.code == "telemetry_missing"
+    assert "motor_current" in response.error_message()
+    assert not output_dir.exists()
+
+
+@pytest.mark.skipif(not lerobot_test_runtime_available(), reason="LeRobot runtime not available")
+@pytest.mark.usefixtures("real_lerobot_runtime_config")
+def test_multi_camera_export_retains_unknown_contact_and_action_source(tmp_path: Path) -> None:
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    episode = json.loads((PHYSICAL_EPISODE / "episode.json").read_text())
+    episode.setdefault("metadata", {})["source_dir"] = str(PHYSICAL_EPISODE)
+    frames = episode["frames"]
+    for frame in frames:
+        images = frame["observation"]["images"]
+        images["side"] = frames[-1]["observation"]["images"]["front"]
+    del frames[1]["observation"]["contact"]
+    src = tmp_path / "episode.json"
+    src.write_text(json.dumps(episode))
+    output = tmp_path / "multi"
+    response = run_dataset_export(
+        normalized_episode_path=str(src), output_dir=str(output), repo_id="local/multi",
+        fps=10.0, profile="physical", dataloader=True,
+    )
+    assert response.ok, response.error_message()
+    assert response.validation.dataloader_ok
+    data = pq.read_table(output / "data")
+    assert set(data.column_names) >= {"observation.images.front", "observation.images.side"}
+    assert data["observation.contact"][1].as_py() == [-1] * 6
+    assert data["rosclaw.action.source"].to_pylist() == [1] * len(frames)
+    schema = json.loads((output / "meta/rosclaw/schema.json").read_text())
+    assert schema["rosclaw_fields"] == sorted(k for k in data.column_names if k.startswith("rosclaw."))

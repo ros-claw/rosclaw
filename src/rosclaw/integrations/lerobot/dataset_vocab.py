@@ -33,6 +33,7 @@ ACTION_SOURCE_VOCAB: dict[str, int] = {
     "RULE": 3,
     "HOW_CORRECTION": 4,
     "REPLAY": 5,
+    "CORRECTED": 6,
 }
 
 INTERVENTION_SOURCE_VOCAB: dict[str, int] = {
@@ -41,6 +42,7 @@ INTERVENTION_SOURCE_VOCAB: dict[str, int] = {
     "HUMAN_KEYFRAME": 2,
     "POLICY_OVERRIDE": 3,
     "RULE_OVERRIDE": 4,
+    "NONE": 5,
 }
 
 FAILURE_CODE_VOCAB: dict[str, int] = {

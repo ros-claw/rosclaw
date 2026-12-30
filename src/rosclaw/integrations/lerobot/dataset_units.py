@@ -29,7 +29,7 @@ DEFAULT_UNIT_MAP: dict[str, dict[str, Any]] = {
     },
     "observation.contact": {
         "unit": "bool",
-        "description": "Binary contact flag per contact sensor",
+        "description": "Per sensor: -1 unknown, 0 no contact, 1 contact",
     },
     "observation.joint_velocity": {
         "unit": "rad_s",

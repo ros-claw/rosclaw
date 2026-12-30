@@ -337,6 +337,10 @@ class NormalizedFrame:
         def _bool_list(value: Any) -> list[bool] | None:
             if value is None:
                 return None
+            if not isinstance(value, list) or any(
+                type(v) not in (int, bool) or v not in (0, 1) for v in value
+            ):
+                raise NormalizationError("contact_invalid", "Expected binary contact channels.")
             return [bool(v) for v in value]
 
         return cls(

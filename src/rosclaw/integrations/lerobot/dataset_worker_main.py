@@ -72,6 +72,7 @@ DEFAULT_VOCAB: dict[str, dict[str, int]] = {
         "RULE": 3,
         "HOW_CORRECTION": 4,
         "REPLAY": 5,
+        "CORRECTED": 6,
     },
     "rosclaw.intervention.source": {
         "UNKNOWN": 0,
@@ -79,6 +80,7 @@ DEFAULT_VOCAB: dict[str, dict[str, int]] = {
         "HUMAN_KEYFRAME": 2,
         "POLICY_OVERRIDE": 3,
         "RULE_OVERRIDE": 4,
+        "NONE": 5,
     },
     "rosclaw.failure.code": {
         "UNKNOWN": 0,
@@ -365,9 +367,22 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
         )
 
     try:
-        features = _infer_features(episode, base_dir, feature_groups)
+        features = _infer_features(episode, base_dir, feature_groups, missing_policy=missing_policy)
     except _WorkerError as exc:
         return _error_response("export_dataset", exc.code, exc.message, exc.details)
+
+    written = [
+        group for group in feature_groups
+        if features.keys() & ROSCLAW_FEATURE_SPECS.get(group, {}).keys()
+    ]
+    if (
+        "physical_telemetry" in feature_groups
+        and "physical_telemetry" not in written
+        and request.get("allow_partial") is not True
+    ):
+        return _error_response(
+            "export_dataset", "telemetry_missing", "No physical telemetry streams in episode."
+        )
 
     use_videos, storage_mode = _resolve_visual_mode(writer_cfg, len(frames_data))
     camera_keys = sorted(k for k in features if k.startswith("observation.images."))
@@ -433,6 +448,8 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
                 source_aligned=source_aligned,
             )
             dataset.add_frame(frame)
+    except _WorkerError as exc:
+        return _error_response("export_dataset", exc.code, exc.message, exc.details)
     except Exception as exc:  # noqa: BLE001
         return _error_response(
             "export_dataset",
@@ -502,7 +519,7 @@ def _op_export_dataset(request: dict[str, Any]) -> dict[str, Any]:
             "validate_time_sec": validate_time,
         },
         api_info=api_info,
-        feature_groups_written=list(feature_groups),
+        feature_groups_written=written,
         requested_feature_groups=list(feature_groups),
         warnings=warnings,
     )
@@ -576,6 +593,8 @@ def _infer_features(
     episode: dict[str, Any],
     base_dir: Path,
     feature_groups: list[str],
+    *,
+    missing_policy: str = "nan",
 ) -> dict[str, Any]:
     frames = episode.get("frames", [])
     if not frames:
@@ -583,17 +602,9 @@ def _infer_features(
 
     state_dim: int | None = None
     action_dim: int | None = None
-    image_size: tuple[int, int] | None = None
-    image_camera: str | None = None
+    image_sizes: dict[str, tuple[int, int]] = {}
     telemetry_dims: dict[str, int] = {}
-    telemetry_fields = [
-        ("observation.motor_current", "motor_current"),
-        ("observation.joint_temperature", "joint_temperature"),
-        ("observation.force_torque", "force_torque"),
-        ("observation.contact", "contact"),
-        ("observation.joint_velocity", "joint_velocity"),
-        ("observation.joint_effort", "joint_effort"),
-    ]
+    telemetry = ROSCLAW_FEATURE_SPECS["physical_telemetry"] if "physical_telemetry" in feature_groups else {}
 
     for idx, frame in enumerate(frames):
         obs = frame.get("observation", {})
@@ -616,10 +627,17 @@ def _infer_features(
                 f"Action dimension mismatch at frame {idx}: expected {action_dim}, got {len(action)}.",
             )
 
-        for feature_key, attr_name in telemetry_fields:
-            values = obs.get(attr_name)
-            if values:
-                telemetry_dims.setdefault(feature_key, len(values))
+        for key in telemetry:
+            name = key.removeprefix("observation.")
+            values = obs.get(name)
+            if values is None or values == []:
+                continue
+            if not isinstance(values, list):
+                raise _WorkerError("telemetry_invalid", f"Expected {name} channels at frame {idx}.")
+            if name == "contact":
+                _validate_contact(values)
+            if telemetry_dims.setdefault(key, len(values)) != len(values):
+                raise _WorkerError(f"{name}_dim_mismatch", f"Inconsistent {name} at frame {idx}.")
 
         images = obs.get("images", {})
         for camera_name, image_rel in images.items():
@@ -641,15 +659,24 @@ def _infer_features(
                     f"Could not read image '{camera_name}' at {image_path}: {exc}",
                 ) from exc
 
-            if image_size is None:
-                image_size = size
-                image_camera = camera_name
-            elif size != image_size:
+            if image_sizes.setdefault(camera_name, size) != size:
                 raise _WorkerError(
                     "image_shape_mismatch",
                     f"Image shape mismatch for camera '{camera_name}' at frame {idx}: "
-                    f"expected {image_size} (from '{image_camera}'), got {size}.",
+                    f"expected {image_sizes[camera_name]}, got {size}.",
                 )
+
+    # Validate the union, including channels first seen after frame zero, before create().
+    for idx, frame in enumerate(frames):
+        obs = frame.get("observation", {})
+        for camera in image_sizes:
+            if not obs.get("images", {}).get(camera):
+                raise _WorkerError("image_file_not_found", f"Missing camera '{camera}' at frame {idx}.")
+        if missing_policy == "error":
+            for key in telemetry_dims:
+                name = key.removeprefix("observation.")
+                if not obs.get(name):
+                    raise _WorkerError("telemetry_missing", f"Missing {name} at frame {idx}.")
 
     features: dict[str, Any] = {}
     if state_dim is not None and state_dim > 0:
@@ -664,9 +691,8 @@ def _infer_features(
             "shape": [action_dim],
             "names": None,
         }
-    if image_size is not None and image_camera is not None:
-        h, w = image_size
-        features[f"observation.images.{image_camera}"] = {
+    for camera, (h, w) in sorted(image_sizes.items()):
+        features[f"observation.images.{camera}"] = {
             "dtype": "image",
             "shape": [h, w, 3],
             "names": ["height", "width", "channel"],
@@ -696,7 +722,15 @@ def _feature_info_dict(feature: dict[str, Any]) -> dict[str, Any]:
 def _encode_label(label: Any, vocab: dict[str, int], default: int = 0) -> int:
     if label is None:
         return default
-    return vocab.get(str(label), default)
+    # Keep the standalone writer in sync with dataset_vocab.encode.
+    key = str(label).upper()
+    if key in vocab:
+        return vocab[key]
+    try:
+        code = int(key)
+    except ValueError:
+        return default
+    return code if code in vocab.values() else default
 
 
 def _encode_bool(value: Any) -> int:
@@ -704,6 +738,11 @@ def _encode_bool(value: Any) -> int:
     if value is None:
         return -1
     return 1 if value else 0
+
+
+def _validate_contact(values: list[Any]) -> None:
+    if any(type(v) not in (int, bool) or v not in (0, 1) for v in values):
+        raise _WorkerError("contact_invalid", "Expected binary contact channels.")
 
 
 def _build_lerobot_frame(
@@ -810,37 +849,24 @@ def _build_lerobot_frame(
     if "rosclaw.success" in features:
         frame["rosclaw.success"] = np.array([_encode_bool(frame_data.get("success"))], dtype=np.int8)
 
-    obs = frame_data.get("observation", {})
-    telemetry_specs: dict[str, tuple[str, Any]] = {
-        "observation.motor_current": ("float32", float("nan")),
-        "observation.joint_temperature": ("float32", float("nan")),
-        "observation.force_torque": ("float32", float("nan")),
-        "observation.contact": ("int8", -1 if source_aligned else 0),
-        "observation.joint_velocity": ("float32", float("nan")),
-        "observation.joint_effort": ("float32", float("nan")),
-    }
-    for key, (dtype, fill_value) in telemetry_specs.items():
+    for key, spec in ROSCLAW_FEATURE_SPECS["physical_telemetry"].items():
         if key not in features:
             continue
-        expected_dim = int(features[key].get("shape", [1])[0])
-        attr_name = key.split(".", 1)[1]
-        raw = obs.get(attr_name)
-        if raw is None or len(raw) == 0:
+        dim = features[key]["shape"][0]
+        name = key.removeprefix("observation.")
+        raw = obs.get(name)
+        if raw is None or raw == []:
             if missing_policy == "error":
                 raise _WorkerError(
-                    "telemetry_missing",
-                    f"Missing {attr_name} at frame {frame_data.get('frame_index')} "
-                    f"but missing_policy=error.",
+                    "telemetry_missing", f"Missing {name} at frame {frame_data.get('frame_index')}."
                 )
-            raw = []
-        if len(raw) < expected_dim:
-            raw = list(raw) + [fill_value] * (expected_dim - len(raw))
-        elif len(raw) > expected_dim:
-            raw = list(raw)[:expected_dim]
-        if dtype == "int8":
-            frame[key] = np.array(raw if source_aligned else [int(bool(v)) for v in raw], dtype=np.int8)
-        else:
-            frame[key] = np.array([float(v) for v in raw], dtype=np.float32)
+            # Unknown contact must be distinct from measured absence on every clock.
+            raw = [-1 if name == "contact" else float("nan")] * dim
+        elif not isinstance(raw, list) or len(raw) != dim:
+            raise _WorkerError(f"{name}_dim_mismatch", f"Expected {dim} channels for {name}.")
+        elif name == "contact":
+            _validate_contact(raw)
+        frame[key] = np.array(raw, dtype=spec["dtype"])
 
     return frame
 

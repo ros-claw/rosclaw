@@ -135,7 +135,16 @@ rosclaw practice export --format lerobot --writer real --profile safety \
   satisfied.
 - `--missing-policy {error,drop-frame,fill-last,nan}`: how to handle missing
   physical telemetry values. Default `nan` fills missing float readings with
-  `NaN` and missing contact flags with `0`.
+  `NaN` and missing contact flags with `-1`. Measured contact is `1` and
+  measured absence is `0`. Older aligned exports used `0` for missing flags.
+  Re-export those episodes from source before relying on this distinction.
+  The physical profile requires at least one telemetry stream, unless
+  `--allow-partial` is set. With `error`, any gap in a recorded stream
+  stops the export before the writer creates a dataset. Channel counts
+  and each camera's own resolution must stay constant across frames.
+  Decode categorical sources using the exported `meta/rosclaw/vocab.json`.
+  Existing codes are stable. Action source `CORRECTED` uses 6 and explicit
+  intervention source `NONE` uses 5. Unknown labels still use 0.
 - `--visual-storage-mode {auto,images,videos}`: control image storage. Default
   `auto` uses per-frame images for short episodes and videos for long ones.
 - `--use-videos`: legacy alias for `--visual-storage-mode videos`.
