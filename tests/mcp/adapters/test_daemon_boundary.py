@@ -800,7 +800,9 @@ async def test_harness_rgbd_recheck_bound_to_original_receipt(client, monkeypatc
 
 
 @pytest.mark.parametrize("defer", [False, True])
-@pytest.mark.parametrize("change", ["id", "session", "card", "both_hashes", "malformed"])
+@pytest.mark.parametrize("change", [
+    "id", "session", "deadline", "card_deadline", "card", "both_hashes", "malformed",
+])
 async def test_mutated_review_is_rejected_before_raising_a_proposal(client, change, defer):
     from rosclaw.kernel.contracts import action_intent_hash
 
@@ -814,6 +816,14 @@ async def test_mutated_review_is_rejected_before_raising_a_proposal(client, chan
         prepared.action.action_id = "changed"
     elif change == "session":
         prepared.action.session_id = "changed"
+    elif change == "deadline":
+        prepared.action.deadline_at = None
+    elif change == "card_deadline":
+        from dataclasses import replace
+
+        # Even a freshly bound pair must agree on the deadline shown for review.
+        card = {**card, "deadline_at": None}
+        prepared = replace(prepared, approval_request=card)
     elif change == "card":
         card["display"]["parameters"]["target_m"] = True
     elif change == "both_hashes":
@@ -870,6 +880,22 @@ async def test_coordinator_checks_the_review_card_before_display_or_deferral(cli
         assert not ctx.messages and not daemon.proposals and not daemon.actions
         assert result["command_dispatched"] is False
         assert result["error_code"] == "OPERATOR_PROPOSAL_INTENT_MISMATCH"
+
+
+@pytest.mark.parametrize("deadline", [None, "2031-01-02T03:04:05Z"])
+async def test_confirmation_cannot_contradict_the_bound_deadline(client, deadline):
+    facade, daemon = client
+    prepared = facade.prepare_operator_action(
+        capability_id="lab.slide", arguments={"target_m": 1}, body_snapshot_hash="a" * 64,
+        deadline_at="2030-01-02T03:04:05Z",
+    )
+    with pytest.raises(MCPError) as error:
+        await facade.confirm_operator_action(
+            prepared, principal_id="op",
+            confirmation={"accepted": True, **prepared.approval_request, "deadline_at": deadline},
+        )
+    assert error.value.code == "OPERATOR_CONFIRMATION_INVALID"
+    assert not daemon.proposals and not daemon.sessions and not daemon.actions
 
 
 async def test_direct_confirmation_cannot_name_another_action_with_the_same_intent(client):

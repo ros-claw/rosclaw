@@ -203,6 +203,25 @@ async def test_legacy_daemon_must_never_receive_an_unowned_proposal(boundary, mo
     assert not dispatched and not facade._action_supervisors
 
 
+async def test_unsupervised_form_requires_wait_through_the_bound_deadline(boundary, monkeypatch):
+    facade, client, _service, dispatched = boundary
+    monkeypatch.setattr(facade, "_supervise_actions", False)
+    prepared = facade.prepare_operator_action(**_ACTION, timeout_sec=30.0)
+    assert prepared.action.deadline_at is not None
+
+    def unexpected_transport(*args, **kwargs):
+        pytest.fail("A short unsupervised wait must be refused before admission")
+
+    monkeypatch.setattr(client, "call", unexpected_transport)
+    with pytest.raises(MCPError) as error:
+        await facade.confirm_operator_action(
+            prepared, principal_id="operator", wait_timeout_sec=0.1,
+            confirmation={"accepted": True, **prepared.approval_request},
+        )
+    assert error.value.code == "REAL_TRANSPORT_REQUIRES_WAIT"
+    assert not dispatched and not facade._action_supervisors
+
+
 @pytest.mark.parametrize("async_prepare", [False, True])
 @pytest.mark.parametrize("when", ["during_form", "during_create"])
 async def test_accepted_form_cannot_cross_daemon_replacement(

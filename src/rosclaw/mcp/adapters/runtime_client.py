@@ -99,6 +99,7 @@ class PreparedOperatorAction:
             card = copy.deepcopy(self.approval_request)
             if (
                 self._digest(action, card) != self._binding
+                or card["deadline_at"] != action.to_dict()["deadline_at"]
                 or card["action_id"] != action.action_id
                 or action.session_id != action.action_id
                 or card["action_intent_hash"] != action_intent_hash(action)
@@ -1475,9 +1476,12 @@ class RuntimeClient:
             "The operator confirmation was not accepted or did not match the exact action.",
         )
         action, card = prepared.snapshot(invalid)
+        deadline = action.deadline_at
         expected_hash = card["action_intent_hash"]
         if (
-            confirmation.get("accepted") is not True
+            deadline is None
+            or confirmation.get("accepted") is not True
+            or confirmation.get("deadline_at", card["deadline_at"]) != card["deadline_at"]
             or confirmation.get("action_id", action.action_id) != action.action_id
             or confirmation.get("action_intent_hash") != expected_hash
         ):
@@ -1492,8 +1496,7 @@ class RuntimeClient:
         if (
             creation_id is not None
             and not self._supervise_actions
-            and wait_timeout_sec
-            < max(0.0, (action.deadline_at - datetime.now(UTC)).total_seconds())
+            and wait_timeout_sec < max(0.0, (deadline - datetime.now(UTC)).total_seconds())
         ):
             raise MCPError(
                 "REAL_TRANSPORT_REQUIRES_WAIT",
