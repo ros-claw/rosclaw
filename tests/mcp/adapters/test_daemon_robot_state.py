@@ -815,6 +815,7 @@ async def test_memory_replay_comparison_uses_daemon_freshness_and_binding(
 ):
     from rosclaw.daemon.receipt_feed import receipt_fact
     from rosclaw.mcp.tools import _query_physical_memory
+    from rosclaw.memory.seekdb_client import SeekDBSQLStore
 
     rpc, runtime, _, daemon = daemon_client
     monkeypatch.setattr(daemon.service, "_receipt_feed_scope", feed_scope)
@@ -828,14 +829,17 @@ async def test_memory_replay_comparison_uses_daemon_freshness_and_binding(
         "body_snapshot_hash": "revision", "evidence_domain": "REPLAY",
     }
     row = receipt_fact("site", "b" * 64, 1, "2026-12-01T00:00:00Z", receipt)
-    store = Mock()
-    store.read_receipt_facts.return_value = [row]
+    read_receipts = Mock(return_value=[row])
     monkeypatch.setenv("ROSCLAW_MEMORY_SCOPE", "site")
     monkeypatch.setenv("ROSCLAW_MEMORY_SEEKDB_URL", "seekdb://reader@fixture/rosclaw")
-    monkeypatch.setattr("rosclaw.memory.seekdb_client.SeekDBSQLStore", Mock(return_value=store))
+    # Preserve class identity for modules imported lazily during this call.
+    monkeypatch.setattr(SeekDBSQLStore, "read_receipt_facts", read_receipts)
     report = await _query_physical_memory({
         "body_id": "rh56-test", "action_id": "past", "allowed_domains": ["REPLAY"],
         "compare_current_body": True,
+    })
+    read_receipts.assert_called_once_with({
+        "scope_id": "site", "body_id": "rh56-test", "action_id": "past", "evidence_domain": "REPLAY",
     })
     assert report["authorization_granted"] is False
     assert report["usable_for_real_execution"] is False
