@@ -275,19 +275,17 @@ async def query_memory(
 # Publish the full selector schema. Validate once inside the tool so rejected
 # requests retain the normal trace, audit record and structured MCP error.
 async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> dict[str, Any]:
-    """Physical history only. Report absent documents as unknown. No free-text search.
-    Supply query as an object with body_id and allowed_domains.
-    For actions choose one execution domain and either action_id or episode_search.
-    Pin an action_id with evidence.digest_sha256 as expected_fact_sha256.
-    Keep body and domain fixed.
-    Preserve capability_id, fault_code and time filters. Omit episode_search.final_state
-    unless explicitly requested. For newest use top_k=1. Cite hits[0].value.action_id,
-    final_state, fault_code and hits[0].evidence.evidence_id directly. Only for original
-    errors use the hit's get_execution_receipt arguments. include_powercontext verifies
-    the first action's artifact and original Source. When the Source is required,
-    set include_powercontext="required" with action_id or episode_search and top_k=1.
-    Stop on ABSTAIN. Report missing sources separately.
-    Never infer permission or retry unrelated searches.
+    """Physical history only. No free-text search. Report absent documents as unknown.
+    Pass a query object. Keep body_id, allowed_domains and filters fixed.
+    Use one execution domain and action_id or episode_search.
+    Pin action_id with evidence.digest_sha256 as expected_fact_sha256.
+    Keep capability_id, fault_code and times. Omit episode_search.final_state
+    unless requested. For newest use top_k=1. Cite hits[0].value.action_id,
+    final_state, fault_code and hits[0].evidence.evidence_id. For original errors
+    use the hit's get_execution_receipt arguments. include_powercontext=true checks
+    the first action's Source. To require it use include_powercontext="required"
+    with action_id or episode_search and top_k=1. Stop on ABSTAIN.
+    Report missing sources separately. Never infer permission.
 
     Recordings use UNKNOWN for unlabeled or FIXTURE for mocks. Discover streams with
     practice_id or recording_id and recording_streams={}. With recording_window

@@ -185,6 +185,7 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path, hands
         assert len(instructions.encode()) < 2800
         assert memory_hint and len(memory_hint.encode()) < 1600
         assert "missing sources" in memory_hint
+        assert 'include_powercontext="required"' in memory_hint
         assert memory_hint and "episode_search.final_state" in memory_hint and "ABSTAIN" in memory_hint
         for guide in (memory_hint, instructions, skill.contents[0].text):
             assert "hits[0]" in guide and "top_k" in guide and "evidence_id" in guide
@@ -225,6 +226,10 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path, hands
         assert "scope_id" not in selectors
         assert "newest" in selectors["top_k"]["description"].lower()
         assert {"action_id", "episode_search", "recording_window", "recording_streams", "procedure"} <= selectors.keys()
+        modes = selectors["include_powercontext"]
+        assert modes["default"] is False
+        assert any(option.get("const") == "required" for option in modes["anyOf"])
+        assert any(option.get("type") == "boolean" for option in modes["anyOf"])
         assert "recording_streams" in memory_hint
         assert "recording_window" in selectors["recording_streams"]["description"]
         assert "omit recording_streams" in selectors["recording_window"]["description"].lower()
@@ -289,11 +294,17 @@ async def test_harness_profile_advertises_only_robot_tools(tmp_path: Path, hands
         assert json.loads(denied.content[0].text)["error"]["code"] == "INTERACTION_REQUIRED"
 
 
-async def _start_daemon(rosclaw_home: Path) -> tuple[asyncio.subprocess.Process, Path]:
+@pytest.fixture
+def daemon_socket():
+    # An isolated wheel test may run under a TMPDIR longer than sockaddr_un.
+    with TemporaryDirectory(prefix="rc-e2e-", dir="/tmp") as root:
+        yield Path(root) / "rosclawd.sock"
+
+
+async def _start_daemon(rosclaw_home: Path, socket_path: Path) -> asyncio.subprocess.Process:
     feed = rosclaw_home / "feed"
     feed.mkdir(mode=0o750, exist_ok=True)
     feed.chmod(0o750)
-    socket_path = rosclaw_home / "run" / "rosclawd.sock"
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
@@ -318,7 +329,7 @@ async def _start_daemon(rosclaw_home: Path) -> tuple[asyncio.subprocess.Process,
         if socket_path.exists():
             try:
                 await asyncio.to_thread(client.get_runtime_status)
-                return proc, socket_path
+                return proc
             except DaemonUnavailableError:
                 pass
         await asyncio.sleep(0.05)
@@ -337,12 +348,12 @@ async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
 
 
-async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
-    daemon, socket = await _start_daemon(tmp_path)
+async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path, daemon_socket):
+    daemon = await _start_daemon(tmp_path, daemon_socket)
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "rosclaw.entrypoint", "mcp", "serve", "--tool-profile", "harness"],
-        env={**_server_env(tmp_path), "ROSCLAW_DAEMON_SOCKET": str(socket)},
+        env={**_server_env(tmp_path), "ROSCLAW_DAEMON_SOCKET": str(daemon_socket)},
     )
     action_id = "harness-restart-receipt-fixture"
     async with (
@@ -382,7 +393,7 @@ async def test_harness_reads_original_daemon_receipt_after_restart(tmp_path):
             assert receipt["final_state"] == "FAILED"
             action_ref = result.structured_content["data"]["action_ref"]
             await _terminate_process(daemon)
-            daemon, _ = await _start_daemon(tmp_path)
+            daemon = await _start_daemon(tmp_path, daemon_socket)
 
             after = await session.read_resource(resources.resources[0].uri)
             assert json.loads(after.contents[0].text)["data"]["daemon_instance_id"] != reported["daemon_instance_id"]
@@ -793,10 +804,10 @@ async def _exercise_p0_tools(session: ClientSession, daemon_socket: Path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_stdio_smoke(tmp_path: Path) -> None:
+async def test_stdio_smoke(tmp_path: Path, daemon_socket: Path) -> None:
     """Discover and exercise every P0 tool through the stdio transport."""
     project_root, rosclaw_home = _prepare_server_workspace(tmp_path)
-    daemon_proc, socket_path = await _start_daemon(rosclaw_home)
+    daemon_proc = await _start_daemon(rosclaw_home, daemon_socket)
     try:
         params = StdioServerParameters(
             command=sys.executable,
@@ -814,7 +825,7 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
                 "--robot-id",
                 "sim_ur5e",
             ],
-            env=_server_env(rosclaw_home),
+            env={**_server_env(rosclaw_home), "ROSCLAW_DAEMON_SOCKET": str(daemon_socket)},
         )
 
         async with (
@@ -830,7 +841,7 @@ async def test_stdio_smoke(tmp_path: Path) -> None:
             assert discovered == EXPECTED_TOOLS
             assert (await session.list_resource_templates()).resource_templates == []
 
-            await _exercise_p0_tools(session, socket_path)
+            await _exercise_p0_tools(session, daemon_socket)
     finally:
         await _terminate_process(daemon_proc)
 
