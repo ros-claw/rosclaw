@@ -332,18 +332,15 @@ def stress_candidate(value: Any) -> ContactPushCandidate:
     """Bind a lossless candidate, including the policy and dataset used for each world."""
     if not isinstance(value, dict):
         raise ValueError("invalid stress candidate")
+    raw = dict(value)
+    raw.pop("candidate_hash", None)
     try:
-        candidate = ContactPushCandidate.from_dict(value)
+        canonical_contact_push_stress(raw)  # Enforce the stress payload size and finite numbers.
+        candidate = ContactPushCandidate.from_dict(raw)
     except (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError) as exc:
         raise ValueError("invalid stress candidate") from exc
-    raw = dict(value)
-    declared = raw.pop("candidate_hash", candidate.candidate_hash)
-    if (
-        declared != candidate.candidate_hash
-        or candidate.schema_version != "rosclaw.contact_push_candidate.v1"
-        or not _is_sha256(candidate.dataset_snapshot_hash)
-        or canonical_contact_push_stress(raw) != canonical_contact_push_stress(candidate.to_dict())
-    ):
+    declared = value.get("candidate_hash", candidate.candidate_hash)
+    if declared != candidate.candidate_hash or not _is_sha256(candidate.dataset_snapshot_hash):
         raise ValueError("inconsistent stress candidate")
     return candidate
 

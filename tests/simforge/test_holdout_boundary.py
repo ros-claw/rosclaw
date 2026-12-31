@@ -259,3 +259,51 @@ def test_interrupted_holdout_cleans_up_both_ends(inputs, monkeypatch, failure):
         holdout.HiddenHoldoutService(**inputs).evaluate(_threshold())
     assert len(connections) == 2 and all(conn.closed for conn in connections)
     assert multiprocessing.active_children() == children
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("constraints", {"hardware_authority": True}),
+        ("constraints", {"safety_limits_immutable": 1, "hardware_authority": False,
+                         "candidate_whitelist_only": True}),
+        ("human_involvement", None),
+        ("schema_version", "rosclaw.contact_push_candidate.v9"),
+        ("claimed_success", True),
+    ],
+)
+def test_holdout_rejects_lossy_contact_proposals_before_evaluation(monkeypatch, field, bad):
+    candidate = _contact()
+    private = {
+        "task_id": CONTACT_PUSH_TASK_ID,
+        "schema_version": "rosclaw.contact_push_private_holdout.v1",
+        "dataset_snapshot_hash": candidate.dataset_snapshot_hash,
+        "scenarios": [],
+    }
+    value = {**candidate.to_dict(), field: bad}
+    monkeypatch.setattr(contact, "evaluate_contact_push_candidate",
+                        lambda **kwargs: pytest.fail("invalid proposal reached evaluation"))
+    with pytest.raises(ValueError):
+        contact._score_contact(private, value, candidate.candidate_hash)
+
+
+def test_contact_candidate_rejects_unbound_policy_fields():
+    candidate = _contact()
+    value = candidate.to_dict()
+    assert ContactPushCandidate.from_dict(json.loads(json.dumps(value))) == candidate
+    value["static_policy"]["force_limit_n"] = 1000
+    with pytest.raises(ValueError):
+        ContactPushCandidate.from_dict(value)
+
+
+def test_stress_hash_is_envelope_metadata_only():
+    from rosclaw.simforge.contact_push_stress import stress_candidate
+
+    candidate = _contact()
+    value = {**candidate.to_dict(), "candidate_hash": candidate.candidate_hash}
+    assert stress_candidate(value) == candidate
+    assert stress_candidate(candidate.to_dict()) == candidate
+    with pytest.raises(ValueError):
+        stress_candidate({**value, "candidate_hash": _digest(b"other")})
+    with pytest.raises(ValueError):
+        stress_candidate({**value, "force_limit_n": 1000})

@@ -2259,3 +2259,22 @@ def test_release_cli_refuses_ambiguous_fields(tmp_path, invalid):
     path.write_text(invalid, encoding="utf-8")
     with pytest.raises(SystemExit, match="invalid SimForge JSON"):
         _read_json(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("schema_version", "rosclaw.contact_push_contextual_policy.v9"),
+        ("training_rows", "33"),
+        ("velocity_calibration", True),
+        ("force_limit_n", 1000),
+    ],
+)
+def test_learned_contact_candidate_requires_exact_model_contract(field, bad):
+    value = json.loads(
+        (_CHECKOUT / "tests/fixtures/simforge/contact-push-pre-activation.json").read_bytes()
+    )["candidate"]
+    ContactPushCandidate.from_dict(value)
+    value["learned_policy"][field] = bad
+    with pytest.raises(ValueError):
+        ContactPushCandidate.from_dict(value)

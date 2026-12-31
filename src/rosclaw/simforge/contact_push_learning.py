@@ -456,6 +456,8 @@ class ContextualPolicyModel:
     schema_version: str = "rosclaw.contact_push_contextual_policy.v1"
 
     def __post_init__(self) -> None:
+        if self.schema_version != "rosclaw.contact_push_contextual_policy.v1":
+            raise ValueError("unsupported contextual policy schema")
         if not self.dataset_snapshot_hash.startswith("sha256:"):
             raise ValueError("learned policy must reference a dataset snapshot")
         if self.feature_names != _MODEL_FEATURES or self.output_names != _MODEL_OUTPUTS:
@@ -582,6 +584,8 @@ class ContactPushCandidate:
     schema_version: str = "rosclaw.contact_push_candidate.v1"
 
     def __post_init__(self) -> None:
+        if self.schema_version != "rosclaw.contact_push_candidate.v1":
+            raise ValueError("unsupported ContactPush candidate schema")
         if not self.candidate_id.startswith("candidate_"):
             raise ValueError("contact-push candidate id must start with candidate_")
         if self.candidate_type is ContactPushCandidateType.LEARNED_POLICY:
@@ -703,7 +707,7 @@ class ContactPushCandidate:
         static_value = value.get("static_policy")
         learned_value = value.get("learned_policy")
         involvement = value.get("human_involvement") or {}
-        return cls(
+        candidate = cls(
             candidate_id=str(value["candidate_id"]),
             candidate_type=ContactPushCandidateType(str(value["candidate_type"])),
             parent_policy_hash=str(value["parent_policy_hash"]),
@@ -728,6 +732,11 @@ class ContactPushCandidate:
             human_involvement=HumanInvolvement(**involvement),
             schema_version=str(value.get("schema_version", "rosclaw.contact_push_candidate.v1")),
         )
+        # Never score a normalized substitute. Compare canonical JSON so
+        # booleans, numbers and strings stay distinct across IPC.
+        if _hash_json(value) != candidate.candidate_hash:
+            raise ValueError("ContactPush candidate does not match its exact contract")
+        return candidate
 
 
 @dataclass(frozen=True)
