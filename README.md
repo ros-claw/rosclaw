@@ -624,6 +624,11 @@ Add [`--include-powercontext`](plugins/powercontext-physical/README.md#verify-an
 to verify the corresponding artifact and source lineage using a scoped viewer.
 With `--episode-search`, the same flag checks the first returned action.
 In MCP use `include_powercontext: true` alongside `episode_search` or `action_id`.
+If the answer depends on the original PowerContext Source, use
+`--require-powercontext` or `include_powercontext: "required"` instead. Supply
+one action ID or an episode search with `top_k: 1` (`--top-k 1`). On `ABSTAIN`,
+report the gap. Do not infer a decision from an independent action record.
+
 The CLI and `query_memory` return the same evidence references and body revisions. `expert_status` and `omissions` identify unavailable sources, budget
 limits and timeouts. The same query can use `--recording-id` with `--domain UNKNOWN`
 to retrieve a sealed Practice recording reference. Set `ROSCLAW_PRACTICE_DATA_ROOT`

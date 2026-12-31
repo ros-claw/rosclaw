@@ -117,6 +117,7 @@ SeekDB 先按授权范围、本体、证据域和终态筛选，再取最新匹�
 
 数据工具可在 SeekDB 索引封存的 MCAP，并按摘要核验原始文件。
 PowerContext 支持按 Scope 召回历史回执，并对已有独立评估的仿真经验发起人工审核。
+需要核验原件时，在 `query_memory` 中使用 `include_powercontext: "required"`，指定一个 `action_id`，或使用 `episode_search` 并设 `top_k: 1`。CLI 对应 `--require-powercontext`。若原件缺失、授权不足或资料已撤回，查询会返回 `ABSTAIN`，请说明证据缺口。仅查询历史事实时仍可用 `--include-powercontext`，此时能独立核实的 SeekDB 记录会保留。
 投递延迟时，可用 [rosclaw db fact-outbox](INSTALL.md#inspect-a-fact-queue) 离线查看积压和死信。修复原因后，按原记录 ID 单独恢复。
 每种事实和投递目的地使用各自的队列。离线暂存可先于首次在线绑定，重启后应使用原数据库、队列和进度文件。
 历史证据和仿真版本均有明确的适用域。

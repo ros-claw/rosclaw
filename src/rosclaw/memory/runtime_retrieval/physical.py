@@ -813,6 +813,10 @@ def run_physical_reads(
         assert exact_fact is not None and archive_sha256 is None
         lookup = (lambda _: results["task-episodic"]) if query.action_id is not None else exact_fact
         _link_artifact(report, query, lookup, artifact_lookup, deadline)
+        if query.include_powercontext == "required":
+            # Check after linking and byte budgeting. A valid SQL fact alone
+            # cannot answer a question that requires the original Source.
+            report["hits"] = [hit for hit in report["hits"] if "powercontext" in hit]
     if report["hits"] or report[body_field] is not None:
         report["status"] = "PARTIAL" if omissions else "FOUND"
     else:
@@ -899,7 +903,9 @@ def _link_artifact(
                 return {"status": "VERIFIED_FACT_REQUIRED"}
             if monotonic() >= deadline:
                 return {"status": "TIMEOUT"}
-            return verified_link(fact, lookup, deadline)
+            return verified_link(
+                fact, lookup, deadline, require_source=query.include_powercontext == "required"
+            )
 
         future = _bounded_read(_Read(expert, verify))
         try:

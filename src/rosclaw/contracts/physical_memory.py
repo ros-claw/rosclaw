@@ -214,9 +214,13 @@ class PhysicalMemoryQuery(BaseModel):
         default=None,
         description="With action_id only, select the exact indexed fact using the hit's evidence.digest_sha256.",
     )
-    include_powercontext: bool = Field(
+    include_powercontext: bool | Literal["required"] = Field(
         default=False,
-        description="Verify the PowerContext artifact and Source for action_id or the first returned episode_search hit.",
+        description=(
+            "true checks the first action and retains independent facts. "
+            "'required' returns one action only with a verified PowerContext artifact and "
+            "original Source. Use action_id or episode_search with top_k=1, alone."
+        ),
     )
     episode_search: EpisodeSearch | None = None
     compare_current_body: bool = False
@@ -258,6 +262,15 @@ class PhysicalMemoryQuery(BaseModel):
             raise ValueError("a receipt digest requires an exact action_id")
         if self.include_powercontext and self.action_id is None and self.episode_search is None:
             raise ValueError("PowerContext verification requires an action_id or episode_search")
+        if self.include_powercontext == "required" and (
+            self.compare_current_body
+            or self.recent_recordings
+            or self.practice_id is not None
+            or self.recording_id is not None
+            or self.procedure is not None
+            or (self.episode_search is not None and self.top_k != 1)
+        ):
+            raise ValueError("required PowerContext verification covers one action only")
         if self.action_id is not None and self.episode_search is not None:
             raise ValueError("select an exact action or an episode search")
         if (self.action_id or self.episode_search) and len(

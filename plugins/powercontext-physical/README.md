@@ -129,6 +129,15 @@ rosclaw memory physical --body ROBOT_INSTANCE --domain SHADOW \
   --action-id ACTION_ID --include-powercontext
 ```
 
+When a verified original is essential, use `--require-powercontext` in place
+of `--include-powercontext`. In `query_memory`, set `include_powercontext` to
+the string `"required"`. Use an exact action or an episode search with
+`top_k: 1` (`--top-k 1`). Query other evidence separately. Missing, retired,
+unreadable or mismatched evidence produces `ABSTAIN` with no hit (CLI exit 1).
+Inspect `omissions.powercontext` and stop. A raw search result alone yields
+`SOURCE_UNVERIFIED`. The original action Source can establish what was
+recorded for that action. A separate decision needs its own source.
+
 In `query_memory`, use `include_powercontext: true` with an exact action ID
 or with `episode_search`. A search checks only the first returned action,
 reading back its unique fact and matching all its evidence fields under the

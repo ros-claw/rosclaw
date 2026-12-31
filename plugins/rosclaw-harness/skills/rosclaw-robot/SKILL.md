@@ -91,6 +91,11 @@ For indexed history alone, replace `episode_search` with the selected
 `action_id` and set `expected_fact_sha256` to its `evidence.digest_sha256`.
 Keep body and domain fixed. The operator configures scope. Stop if the
 selected record is missing or ambiguous.
+When the answer requires the original PowerContext Source, set
+`include_powercontext: "required"` with only `action_id` or `episode_search`
+and `top_k: 1`. On abstention, report the gap and stop. Never relax that
+requirement or use a historical action to infer a separate decision.
+
 For a PowerContext reference, set `include_powercontext: true` in the same
 query as `episode_search` (checks the first returned action) or `action_id`
 (checks that exact action). Cite `hits[].powercontext.source_id` for the original

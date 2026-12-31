@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -18,7 +19,16 @@ from rosclaw_receipts.physical import (
     validate_powercontext_scope,
 )
 
-ArtifactLookup = Callable[[HistoricalReceipt, float], dict[str, Any]]
+
+@dataclass(frozen=True)
+class _VerifiedRevision:
+    """Local viewer result after reading the Source and checking live governance."""
+
+    item: dict[str, Any]
+
+
+_LookupResult = dict[str, Any] | _VerifiedRevision
+ArtifactLookup = Callable[[HistoricalReceipt, float], _LookupResult]
 _MAX_BYTES = 64 * 1024
 
 
@@ -30,7 +40,7 @@ def configured_lookup() -> ArtifactLookup | None:
     if not socket or not scope or not token:
         return None
 
-    def read(receipt: HistoricalReceipt, deadline: float) -> dict[str, Any]:
+    def read(receipt: HistoricalReceipt, deadline: float) -> _LookupResult:
         validate_powercontext_scope(scope)
         if not Path(socket).is_absolute() or not re.fullmatch(r"[!-~]{1,4096}", token):
             raise ValueError("Invalid PowerContext viewer binding")
@@ -53,7 +63,7 @@ async def _read_revision(
     token: str,
     receipt: HistoricalReceipt,
     deadline: float,
-) -> dict[str, Any]:
+) -> _LookupResult:
     import httpx2
 
     timeout = min(0.5, deadline - monotonic())
@@ -119,7 +129,7 @@ async def _read_revision(
             raise _InvalidArtifactError("ARTIFACT_WITHDRAWN")
         if state.get("lifecycle_state") != "active":
             raise _InvalidArtifactError
-        return {"results": [item]}
+        return _VerifiedRevision(item)
 
 
 async def _viewer_json(response: Any, scope: str) -> dict[str, Any]:
@@ -162,14 +172,17 @@ def _matches(item: Any, receipt: HistoricalReceipt) -> bool:
     )
 
 
-def verified_link(fact: dict[str, Any], lookup: ArtifactLookup, deadline: float) -> dict[str, Any]:
+def verified_link(
+    fact: dict[str, Any], lookup: ArtifactLookup, deadline: float, *, require_source: bool = False
+) -> dict[str, Any]:
     """Reject mismatched, ambiguous or derived records. Never return generated text."""
     try:
         receipt = HistoricalReceipt.from_history(fact)
     except (KeyError, ValueError):
         return {"status": "UNSUPPORTED_RECEIPT"}
     try:
-        matches = lookup(receipt, deadline).get("results")
+        response = lookup(receipt, deadline)
+        matches = [response.item] if isinstance(response, _VerifiedRevision) else response.get("results")
     except _InvalidArtifactError as exc:
         return {"status": exc.status}
     except PermissionError:
@@ -185,6 +198,10 @@ def verified_link(fact: dict[str, Any], lookup: ArtifactLookup, deadline: float)
     item = matches[0]
     if not _matches(item, receipt):
         return {"status": "ARTIFACT_MISMATCH"}
+    # A search payload can corroborate identity but cannot attest to those
+    # two reads, even if the JSON itself claims to be verified.
+    if require_source and not isinstance(response, _VerifiedRevision):
+        return {"status": "SOURCE_UNVERIFIED"}
     return {
         "status": "FOUND",
         "link": {

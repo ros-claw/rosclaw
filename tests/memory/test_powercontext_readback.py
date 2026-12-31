@@ -388,8 +388,9 @@ def test_exact_budget_keeps_an_existing_hit_when_artifact_metadata_will_not_fit(
         "source_slow",
     ],
 )
+@pytest.mark.parametrize("required", [False, True])
 def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
-    pc_socket_path, monkeypatch, capsys, fault
+    pc_socket_path, monkeypatch, capsys, fault, required
 ):
     import socketserver
     from http.server import BaseHTTPRequestHandler
@@ -576,7 +577,7 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
         "SHADOW",
         "--action-id",
         "slide-2",
-        "--include-powercontext",
+        "--require-powercontext" if required else "--include-powercontext",
     ]
     monkeypatch.setattr("sys.argv", ["rosclaw", *argv])
     with socketserver.UnixStreamServer(endpoint, Handler) as server:
@@ -584,7 +585,7 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
         worker.start()
         try:
             start = monotonic()
-            assert _dispatch(argv) == 0
+            assert _dispatch(argv) == (1 if required and fault != "none" else 0)
             duration = monotonic() - start
         finally:
             server.shutdown()
@@ -592,7 +593,6 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     output = capsys.readouterr().out
     assert "local-viewer" not in output and "private-writer" not in output
     report = json.loads(output)
-    (hit,) = report["hits"]
     assert "private annotations" not in output
     if fault == "none" or fault.startswith(("source_", "gov_")):
         assert sources == [
@@ -614,10 +614,16 @@ def test_cli_reads_only_operator_bound_viewer_socket_and_respects_limits(
     else:
         assert not governance
     if fault == "none":
+        (hit,) = report["hits"]
         assert hit["powercontext"]["revision"] == 2
     else:
-        assert "powercontext" not in hit
-        assert report["status"] == "PARTIAL"
+        if required:
+            assert report["status"] == "ABSTAIN" and not report["hits"]
+            assert "slide-2" not in output
+        else:
+            (hit,) = report["hits"]
+            assert "powercontext" not in hit
+            assert report["status"] == "PARTIAL"
         if fault in {"gov_missing", "missing"}:
             assert report["omissions"]["powercontext"] == "ARTIFACT_NOT_FOUND"
         elif fault in ("gov_retired", "gov_deprecated"):
@@ -818,3 +824,73 @@ def test_latest_receipt_requires_unique_current_evidence(monkeypatch, fault):
         assert actual.digest_sha256 == store.row["content_hash"]
     else:
         assert actual is None
+
+
+def test_required_source_returns_only_the_verified_action(monkeypatch):
+    from rosclaw.memory.runtime_retrieval.powercontext import _VerifiedRevision
+
+    store = episode_store(monkeypatch)
+    opts = {"include_powercontext": "required"}
+    for read, args in [(retrieve, opts), (search, {**opts, "top_k": 1})]:
+        report = read(store, lambda *_: _VerifiedRevision(artifact(store)), **args)
+        (hit,) = report["hits"]
+        assert hit["value"]["action_id"] == "slide-2"
+        assert hit["powercontext"]["revision"] == 2
+        assert report["authorization_granted"] is False
+
+        def unavailable(*_):
+            raise TimeoutError
+
+        for lookup, limits in [
+            (None, {}),
+            (unavailable, {}),
+            (lambda *_: {"results": []}, {}),
+            (lambda *_: {"results": [artifact(store)] * 2}, {}),
+            (lambda *_: {"results": [artifact(store)]}, {"max_experts": 1}),
+            (lambda *_: {"results": [artifact(store)]}, {"max_bytes": 1024}),
+        ]:
+            failed = read(store, lookup, **args, **limits)
+            assert failed["status"] == "ABSTAIN"
+            assert failed["hits"] == [] and failed["omissions"]["powercontext"]
+            assert "slide-" not in json.dumps(failed)
+
+
+@pytest.mark.parametrize("params", [
+    {"compare_current_body": True},
+    {"recent_recordings": True, "allowed_domains": ["SHADOW", "FIXTURE"]},
+    {"action_id": None, "episode_search": {"capability_id": "lab.slide"}, "top_k": 2},
+])
+def test_required_source_rejects_unlinked_evidence(params):
+    with pytest.raises(ValueError, match="one action"):
+        query(include_powercontext="required", **params)
+
+
+async def test_required_source_abstains_through_cli_and_mcp(monkeypatch, capsys):
+    from rosclaw.entrypoint import _dispatch
+    from rosclaw.mcp.tools import _query_physical_memory
+
+    def run(request):
+        assert request.include_powercontext == "required"
+        return build_retrieval_facade().retrieve_physical(
+            request, store=Store(), trusted_scope_id="lab"
+        )
+
+    monkeypatch.setattr("rosclaw.memory.physical_cli.query_configured_physical_memory", run)
+    argv = ["memory", "physical", "--body", "sled", "--domain", "SHADOW",
+            "--action-id", "slide-2", "--require-powercontext"]
+    monkeypatch.setattr("sys.argv", ["rosclaw", *argv])
+    assert _dispatch(argv) == 1
+    cli = json.loads(capsys.readouterr().out)
+    result = await _query_physical_memory(query(include_powercontext="required").model_dump(mode="json"))
+    for report in (cli, result):
+        assert report["status"] == "ABSTAIN" and not report["hits"]
+        assert "slide-2" not in json.dumps(report)
+    assert "Do not infer" in result["guidance"]
+
+
+def test_required_source_rejects_artifact_search_without_source_read():
+    store = Store()
+    report = retrieve(store, lambda *_: {"results": [artifact(store)], "verified": True},
+                      include_powercontext="required")
+    assert report["status"] == "ABSTAIN" and not report["hits"]
+    assert report["omissions"]["powercontext"] == "SOURCE_UNVERIFIED"

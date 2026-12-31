@@ -375,7 +375,16 @@ def add_physical_memory_parsers(memory_subparsers: Any) -> None:
     p.add_argument("--purpose", choices=["DIAGNOSIS", "HISTORY", "PLAN"], default="DIAGNOSIS")
     p.add_argument("--action-id")
     p.add_argument("--expected-fact-sha256", help=pin_help)
-    p.add_argument(
+    pc = p.add_mutually_exclusive_group()
+    pc.add_argument(
+        "--require-powercontext",
+        dest="include_powercontext",
+        action="store_const",
+        const="required",
+        default=False,
+        help="Withhold unverified hits. Use --action-id or --episode-search --top-k 1 alone",
+    )
+    pc.add_argument(
         "--include-powercontext",
         action="store_true",
         help="Verify a PowerContext artifact for --action-id or the first returned --episode-search hit",

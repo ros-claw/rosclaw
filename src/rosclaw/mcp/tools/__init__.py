@@ -284,7 +284,9 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
     unless explicitly requested. For newest use top_k=1. Cite hits[0].value.action_id,
     final_state, fault_code and hits[0].evidence.evidence_id directly. Only for original
     errors use the hit's get_execution_receipt arguments. include_powercontext verifies
-    the first action's artifact and original Source. Stop on ABSTAIN. Report missing sources separately.
+    the first action's artifact and original Source. When the Source is required,
+    set include_powercontext="required" with action_id or episode_search and top_k=1.
+    Stop on ABSTAIN. Report missing sources separately.
     Never infer permission or retry unrelated searches.
 
     Recordings use UNKNOWN for unlabeled or FIXTURE for mocks. Discover streams with
@@ -332,6 +334,11 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
             )
         elif isinstance(query.get("recording_search"), dict):
             hint = _recording_search_hint(query)
+        elif query.get("include_powercontext") == "required":
+            hint = (
+                "Keep include_powercontext='required', body_id and allowed_domains. "
+                "Use action_id or episode_search with top_k=1, without other selectors."
+            )
         elif query.get("include_powercontext") is True and (
             query.get("episode_search") is not None or not query.get("action_id")
         ):
@@ -361,7 +368,12 @@ async def _query_physical_memory(query: SkipValidation[PhysicalMemoryQuery]) -> 
         )
     response = {**result, "usable_for_real_execution": False}
     guidance = None
-    if result["status"] == "ABSTAIN":
+    if request.include_powercontext == "required" and result["status"] == "ABSTAIN":
+        guidance = (
+            "Stop. No verified PowerContext Source for this action. Report the evidence gap. "
+            "Do not infer an outcome or decision, change filters or relax verification."
+        )
+    elif result["status"] == "ABSTAIN":
         guidance = (
             "Stop this search. Report the evidence gap and any independently supported "
             "answers. Do not broaden filters or switch to sensor data for documents. "
