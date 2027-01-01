@@ -109,13 +109,15 @@ def test_server_workflows_use_qualified_runner():
     for name in ("data-flywheel-gate.yml", "seekdb-engine-gate.yml"):
         jobs = yaml.safe_load((REPO_ROOT / ".github/workflows" / name).read_text())["jobs"]
         installers = [
-            job for job in jobs.values()
+            job
+            for job in jobs.values()
             if any("scripts/seekdb/install_1_4.sh" in step.get("run", "") for step in job["steps"])
         ]
         assert installers
         for job in installers:
             assert job["runs-on"] in {
-                os_id.replace("ubuntu", "ubuntu-") for os_id, arch in _supported_pairs()
+                os_id.replace("ubuntu", "ubuntu-")
+                for os_id, arch in _supported_pairs()
                 if arch == "amd64"
             }
 
@@ -141,7 +143,28 @@ def test_full_regression_prepares_pinned_model_before_embedded_tests():
     workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text())
     steps = workflow["jobs"]["full-regression"]["steps"]
     serial = next(i for i, step in enumerate(steps) if step.get("id") == "serial")
-    assert any(".github/fixtures/prepare-minilm.sh" in s.get("run", "") for s in steps[:serial])
+    prepare = next(
+        s for s in steps[:serial] if ".github/fixtures/prepare-minilm.sh" in s.get("run", "")
+    )
+    assert prepare.get("if") == "success() || failure()"
+
+
+def test_seekdb_h1_prepares_pinned_model_before_projection_tests():
+    import yaml
+
+    workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/seekdb-engine-gate.yml").read_text())
+    steps = workflow["jobs"]["gate-h1-server"]["steps"]
+    prepare = next(
+        i
+        for i, step in enumerate(steps)
+        if ".github/fixtures/prepare-minilm.sh" in step.get("run", "")
+    )
+    projection = next(
+        i
+        for i, step in enumerate(steps)
+        if "tests/storage/test_versioned_projection.py" in step.get("run", "")
+    )
+    assert prepare < projection
 
 
 def test_flywheel_and_core_use_ubuntu_archives_for_osmesa():
@@ -150,7 +173,9 @@ def test_flywheel_and_core_use_ubuntu_archives_for_osmesa():
     for name in ("ci.yml", "data-flywheel-gate.yml"):
         jobs = yaml.safe_load((REPO_ROOT / ".github/workflows" / name).read_text())["jobs"]
         installs = [
-            step["run"] for job in jobs.values() for step in job.get("steps", [])
+            step["run"]
+            for job in jobs.values()
+            for step in job.get("steps", [])
             if "libosmesa6" in step.get("run", "")
         ]
         assert installs
