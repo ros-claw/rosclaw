@@ -1,5 +1,10 @@
 # Native Agent 迁移说明（原 Pi Engine 迁移指南，NA-FIX-9 后）
 
+> **1.5 现状。** Native Agent、`rosclaw chat` 和内置 TUI 已退役，见
+> [ADR-0024](adr/0024-native-retirement.md)。当前接入方式是外部宿主通过
+> MCP / SDK / CLI 使用 `rosclawd`。旧会话请用
+> `rosclaw migrate export-native-sessions` 归档。下文保留 2026-08 的迁移记录。
+
 日期：2026-08-06（取代 2026-08-05 Developer Preview 版）
 
 ## 当前阶段：Native Agent 为默认（阶段 3/4 已完成）

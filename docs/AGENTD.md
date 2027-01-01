@@ -1,5 +1,10 @@
 # ROSClaw Native Agent（rosclaw-agentd）
 
+> **1.5 现状。** `rosclaw-agentd`、`rosclaw chat` 和 Native 任务编排已退役，
+> 见 [ADR-0024](adr/0024-native-retirement.md)。新部署使用外部宿主和
+> `rosclaw agent install`。下文是退役前的 Native Agent 说明，不能作为当前
+> 安装或执行路径。
+
 > Maturity: **experimental**（ADR-0000）。这是 ROSClaw 自有的原生 Agent 进程：
 > 不依赖 Codex/Claude Code/OpenClaw 即可对话、规划、调用工具并完成 SIMULATION
 > 任务。物理执行边界仍唯一属于 `rosclawd`（ADR-0001/0006）。
