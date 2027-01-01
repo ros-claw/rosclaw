@@ -77,5 +77,5 @@ The response contains:
 ## Safety note
 
 This demo uses read-only / simulation tools only. It never commands motion.
-Real-motion requests must go through `validate_trajectory` and operator
-confirmation per the ROSClaw P0 safety contract.
+Real-motion requests must go through `request_guarded_action`, operator
+confirmation, and a daemon-issued permit.
