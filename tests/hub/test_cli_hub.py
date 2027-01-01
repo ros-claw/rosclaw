@@ -503,6 +503,27 @@ def test_install_local_json(skill_valid_dir, monkeypatch, tmp_path, capsys) -> N
     assert "g1-pick-place" in data["ref"]
 
 
+def test_install_fixture_registry_reference(
+    fake_registry_path, store, monkeypatch, tmp_path, capsys
+) -> None:
+    """The Quick Start registry reference installs after sync."""
+    monkeypatch.setenv("ROSCLAW_HOME", str(tmp_path))
+    store.login(str(fake_registry_path), "fake-valid-token", insecure_local=True)
+    assert cmd_hub_sync(_namespace(registry=None, clear=False)) == 0
+    capsys.readouterr()
+
+    args = _install_args(
+        "rosclaw://hardware_mcp/rosclaw/unitree-g1@1.0.0",
+        allow_real_robot=True,
+    )
+    rc = cmd_hub_install(args)
+    assert rc == 0
+    assert "unitree-g1" in capsys.readouterr().out
+
+    assert cmd_hub_list(_namespace(installed=True, json=False)) == 0
+    assert "unitree-g1" in capsys.readouterr().out
+
+
 def test_uninstall_not_installed(capsys) -> None:
     """hub uninstall fails gracefully when the asset is not installed."""
     args = _namespace(ref="rosclaw://skill/rosclaw/not-here@1.0.0", yes=True, json=False)

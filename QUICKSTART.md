@@ -112,8 +112,10 @@ rosclaw hub login --registry http://localhost:8787 --token fake-valid-token --in
 rosclaw hub sync
 rosclaw hub search g1
 
-# Install, list, and uninstall an asset
-rosclaw hub install rosclaw://hardware_mcp/rosclaw/unitree-g1@1.0.0 --yes
+# Install, list, and uninstall an asset.
+# --yes accepts the license prompt. --allow-real-robot records the asset
+# permission request; it does not start a robot or grant execution.
+rosclaw hub install rosclaw://hardware_mcp/rosclaw/unitree-g1@1.0.0 --yes --allow-real-robot
 rosclaw hub list --installed
 rosclaw hub uninstall rosclaw://hardware_mcp/rosclaw/unitree-g1@1.0.0 --yes
 ```
@@ -142,4 +144,6 @@ See [docs/hub/README.md](docs/hub/README.md) for the full Hub documentation and 
 - Explore `rosclaw sandbox --help` for simulation options.
 - Check `rosclaw doctor --full` for optional capability gaps.
 - Browse [docs/hub/](docs/hub/) for the asset distribution workflow.
-- Publish your first asset with `rosclaw hub publish --dry-run`.
+- Dry-run a signed publish with the Hub fixture key:
+  `rosclaw hub publish tests/fixtures/hub_assets/skill_valid --dry-run --sign --signing-key tests/fixtures/hub_keys/fixture-private.pem --signing-key-id rosclaw-hub-fixture-v1`.
+  `rosclaw hub publish` requires an asset directory. A signed publish also needs a PKCS8 PEM key.

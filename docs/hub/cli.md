@@ -351,8 +351,12 @@ Registry install example:
 
 ```bash
 rosclaw hub sync
-rosclaw hub install rosclaw://hardware_mcp/rosclaw/unitree-g1@1.0.0 --yes
+rosclaw hub install rosclaw://hardware_mcp/rosclaw/unitree-g1@1.0.0 --yes --allow-real-robot
 ```
+
+The fixture registry serves installable bundles for the catalog assets.
+`--allow-real-robot` records the permission request. It does not start a
+robot or grant execution.
 
 ### `rosclaw hub uninstall`
 

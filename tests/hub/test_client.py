@@ -148,6 +148,24 @@ def test_fetch_bundle_success(tmp_path: Path) -> None:
     assert client.fetch_bundle(ref) == b"bundle bytes"
 
 
+def test_fake_registry_serves_catalog_bundles() -> None:
+    """The documented fake registry includes an installable bundle per catalog asset."""
+    client = FakeRegistryClient(str(FAKE_REGISTRY))
+    for entry in client.sync():
+        ref = AssetRef(
+            entry["asset"]["type"],
+            entry["asset"]["namespace"],
+            entry["asset"]["name"],
+            entry["asset"]["version"],
+        )
+        bundle = client.fetch_bundle(ref)
+        assert bundle[:2] == b"\x1f\x8b"
+        with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:gz") as archive:
+            manifest = archive.extractfile("manifest.yaml")
+            assert manifest is not None
+            assert manifest.read() == client.fetch_manifest(ref)
+
+
 def test_fetch_bundle_requires_version() -> None:
     """fetch_bundle rejects references without a version."""
     client = FakeRegistryClient(str(FAKE_REGISTRY))
