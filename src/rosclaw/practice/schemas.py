@@ -122,9 +122,9 @@ class PracticeEventEnvelope(PracticeCaptureMetadata):
     skill_id: str | None = None
     action_id: str | None = None
     policy_id: str | None = None
-    tenant_id: str | None = Field(None, strict=True)
-    project_id: str | None = Field(None, strict=True)
-    site_id: str | None = Field(None, strict=True)
+    tenant_id: str | None = Field(default=None, strict=True)
+    project_id: str | None = Field(default=None, strict=True)
+    site_id: str | None = Field(default=None, strict=True)
 
     payload: dict[str, Any] = Field(default_factory=dict)
     payload_ref: dict[str, str] = Field(default_factory=dict)
