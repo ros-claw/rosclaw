@@ -229,7 +229,7 @@ Environment variables: `ROSCLAW_MCP_TRANSPORT`, `ROSCLAW_MCP_HOST`,
 
 ## Safety boundaries
 
-- `validate_trajectory` and `sandbox_run` are restricted to planning and simulation. They do not command hardware.
+- The default harness profile does not advertise `validate_trajectory` or `sandbox_run`. Simulation checks use `rosclaw demo run ur5e-reach` or `rosclaw sandbox validate-evidence`.
 - `request_action` submits SHADOW work. `request_guarded_action` submits an
   exact REAL request only after independent operator confirmation and
   daemon-owned permit validation.

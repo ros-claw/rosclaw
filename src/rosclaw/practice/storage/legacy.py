@@ -16,7 +16,12 @@ import yaml
 from rosclaw.contracts.common import fact_time_key
 from rosclaw.practice.storage import recovery
 from rosclaw.practice.storage.catalog import PracticeCatalog
-from rosclaw.practice.storage.events import manifest_identity, recording_identity, recording_parts
+from rosclaw.practice.storage.events import (
+    MIGRATION_FORMAT,
+    manifest_identity,
+    recording_identity,
+    recording_parts,
+)
 from rosclaw.practice.storage.layout import PracticeLayout
 from rosclaw.storage.snapshot_files import (
     _check_reference,
@@ -415,7 +420,7 @@ def _prepare(
         src = _metadata(layout, catalog, pid)
         stream = _stream(layout, catalog, src, copy)
         source = {
-            "format": recovery.MIGRATION_FORMAT,
+            "format": MIGRATION_FORMAT,
             "catalog_sha256": hashlib.file_digest(handle, "sha256").hexdigest(),
             "writer": src["writer"],
             "closed_at": src["closed"],

@@ -1,5 +1,11 @@
 # ROSClaw v1.0 API Reference
 
+> **1.5 note.** This page documents the pre-1.5 Native Agent surface.
+> `rosclaw.agent_runtime` and the in-process LLM providers were retired with
+> Native Agent (ADR-0024). Current hosts use MCP, the SDK and the CLI.
+> See [MCP usage](MCP_USAGE.md), [QUICKSTART.md](../QUICKSTART.md) and
+> [ARCHITECTURE.md](../ARCHITECTURE.md). The examples below are historical.
+
 > **Quick Start** — All public APIs with correct import paths and usage examples.
 
 ---
@@ -136,6 +142,11 @@ hub.update_robot_description("UR5e 6-DOF arm")
 ---
 
 ## 6. LLM Provider
+
+> Retired in 1.5. These imports are not part of the Core package. Issue
+> [#819](https://github.com/ros-claw/rosclaw/issues/819) referred to
+> `DEFAULT_MODEL = "gpt-4o"` on this removed provider. Model choice now
+> belongs to the external host.
 
 ```python
 from rosclaw.agent_runtime import (

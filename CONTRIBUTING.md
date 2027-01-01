@@ -80,7 +80,9 @@ ci: update GitHub Actions workflow
 git push origin feature/your-feature-name
 ```
 
-Then open a Pull Request against the `main` branch.
+Then open a Pull Request against the branch you started from. For the 1.5
+preview that is `refactor/1.5-convergence`. `main` remains the 1.3 Internal
+Alpha line.
 
 ## PR Process
 

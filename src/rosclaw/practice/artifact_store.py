@@ -74,9 +74,16 @@ class ArtifactStore:
         return base
 
     def artifact_dir(
-        self, session_id: str, episode_id: str | None, artifact_type: str,
+        self,
+        session_id: str,
+        episode_id: str | None,
+        artifact_type: str,
     ) -> Path:
-        base = self._directory(session_id, episode_id) / "artifacts" / _token(artifact_type, "artifact type")
+        base = (
+            self._directory(session_id, episode_id)
+            / "artifacts"
+            / _token(artifact_type, "artifact type")
+        )
         with open_directory(base.absolute(), create=True):
             return base
 
@@ -84,23 +91,41 @@ class ArtifactStore:
         return self._directory(session_id, episode_id) / "artifact_manifest.yaml"
 
     def _artifact_path(
-        self, artifact_id: str, artifact_type: str, ext: str,
-        session_id: str, episode_id: str | None,
+        self,
+        artifact_id: str,
+        artifact_type: str,
+        ext: str,
+        session_id: str,
+        episode_id: str | None,
     ) -> Path:
         directory = self.artifact_dir(session_id, episode_id, artifact_type)
         return directory / (_token(artifact_id, "artifact ID") + ext)
 
     def local_path(
-        self, entry: dict[str, Any], *, session_id: str, episode_id: str | None,
+        self,
+        entry: dict[str, Any],
+        *,
+        session_id: str,
+        episode_id: str | None,
     ) -> Path:
         """Reconstruct a derived artifact's path from its owning episode and type."""
         if entry.get("session_id") != session_id or entry.get("episode_id") != episode_id:
             raise ValueError("artifact belongs to a different recording")
         directory = self._directory(session_id, episode_id) / "artifacts"
-        kind = _token(entry.get("artifact_type"), "artifact type")
-        key = _token(entry.get("artifact_id"), "artifact ID")
+        artifact_type = entry.get("artifact_type")
+        artifact_id = entry.get("artifact_id")
+        if not isinstance(artifact_type, str):
+            raise ValueError("a bounded artifact type is required")
+        if not isinstance(artifact_id, str):
+            raise ValueError("a bounded artifact ID is required")
+        kind = _token(artifact_type, "artifact type")
+        key = _token(artifact_id, "artifact ID")
         reference = entry.get("path")
-        if not isinstance(reference, str) or Path(reference).suffix not in {".jsonl", ".parquet", ".yaml"}:
+        if not isinstance(reference, str) or Path(reference).suffix not in {
+            ".jsonl",
+            ".parquet",
+            ".yaml",
+        }:
             raise ValueError("invalid artifact file reference")
         path = directory / kind / (key + Path(reference).suffix)
         return self._layout.local_reference(path, reference)
@@ -214,8 +239,15 @@ class ArtifactStore:
                     pass
         publish_private(path, data)
         return self._register(
-            path, artifact_id, artifact_type, session_id, episode_id, metadata,
-            sha256=sha256, size_bytes=len(data), manifest=manifest,
+            path,
+            artifact_id,
+            artifact_type,
+            session_id,
+            episode_id,
+            metadata,
+            sha256=sha256,
+            size_bytes=len(data),
+            manifest=manifest,
         )
 
     def _fingerprint(self, path: Path) -> tuple[str, int]:
@@ -229,7 +261,10 @@ class ArtifactStore:
         session_id: str,
         episode_id: str | None,
         metadata: dict[str, Any] | None,
-        *, sha256: str, size_bytes: int, manifest: dict[str, Any],
+        *,
+        sha256: str,
+        size_bytes: int,
+        manifest: dict[str, Any],
     ) -> ArtifactRecord:
         record = ArtifactRecord(
             artifact_id=artifact_id,
@@ -257,22 +292,28 @@ class ArtifactStore:
             except (yaml.YAMLError, TypeError, RecursionError) as exc:
                 raise ValueError("invalid artifact manifest") from exc
             if (
-                not isinstance(manifest, dict) or manifest.get("schema_version") != self.SCHEMA_VERSION
-                or manifest.get("session_id") != session_id or manifest.get("episode_id") != episode_id
+                not isinstance(manifest, dict)
+                or manifest.get("schema_version") != self.SCHEMA_VERSION
+                or manifest.get("session_id") != session_id
+                or manifest.get("episode_id") != episode_id
                 or not isinstance(manifest.get("artifacts"), dict)
             ):
                 raise ValueError("invalid artifact manifest")
             for key, entry in manifest["artifacts"].items():
                 if not isinstance(entry, dict) or entry.get("artifact_id") != key:
                     raise ValueError("invalid manifest artifact ID")
-                entry["path"] = str(self.local_path(entry, session_id=session_id, episode_id=episode_id))
+                entry["path"] = str(
+                    self.local_path(entry, session_id=session_id, episode_id=episode_id)
+                )
                 try:
                     record = ArtifactRecord(**entry)
                 except TypeError as exc:
                     raise ValueError("invalid manifest artifact") from exc
                 if (
-                    not isinstance(record.sha256, str) or len(record.sha256) != 64
-                    or type(record.size_bytes) is not int or record.size_bytes < 0
+                    not isinstance(record.sha256, str)
+                    or len(record.sha256) != 64
+                    or type(record.size_bytes) is not int
+                    or record.size_bytes < 0
                 ):
                     raise ValueError("invalid artifact digest or size")
             return manifest
@@ -289,7 +330,9 @@ class ArtifactStore:
         path = self.manifest_path(session_id, episode_id)
         manifest["session_id"] = session_id
         manifest["episode_id"] = episode_id
-        publish_private(path, yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True).encode())
+        publish_private(
+            path, yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True).encode()
+        )
 
     def _find_in_manifest(
         self, manifest: dict[str, Any], artifact_id: str

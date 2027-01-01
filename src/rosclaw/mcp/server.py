@@ -35,8 +35,19 @@ def _discovery_schema(schema: dict[str, Any], name: str) -> dict[str, Any]:
     for group in ("properties", "$defs"):
         if group in schema:
             result[group] = {
-                key: _discovery_schema(value, key) for key, value in schema[group].items()
+                key: _discovery_schema(value, key) if isinstance(value, dict) else value
+                for key, value in schema[group].items()
             }
+    for group in ("anyOf", "oneOf", "allOf", "prefixItems"):
+        items = schema.get(group)
+        if isinstance(items, list):
+            result[group] = [
+                _discovery_schema(item, name) if isinstance(item, dict) else item for item in items
+            ]
+    for group in ("items", "additionalProperties", "not"):
+        value = schema.get(group)
+        if isinstance(value, dict):
+            result[group] = _discovery_schema(value, name)
     return result
 
 
@@ -149,7 +160,11 @@ def build_server(
             )
         else:
             tools = HARNESS_TOOLS if tool_profile == "harness" else tuple(P0_TOOLS)
-            guidance = f"{READINESS_GUIDE}\nFor action requests, check" if tool_profile == "harness" else "Check"
+            guidance = (
+                f"{READINESS_GUIDE}\nFor action requests, check"
+                if tool_profile == "harness"
+                else "Check"
+            )
             instructions = (
                 f"{guidance} get_runtime_status for daemon readiness, then get_robot_state and "
                 "list_body_capabilities for the robot. Use request_guarded_action "
@@ -181,9 +196,7 @@ def build_server(
                 with CancelScope(shield=True):
                     await client.aclose()
 
-    async def bind_session(
-        ctx: ServerRequestContext[Any], call_next: CallNext
-    ) -> HandlerResult:
+    async def bind_session(ctx: ServerRequestContext[Any], call_next: CallNext) -> HandlerResult:
         # The SDK may dispatch in a different task from lifespan. Bind both
         # tools and resources to this transport, including public-only sessions.
         token = tool_session.set(ctx.lifespan_context)

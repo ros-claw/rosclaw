@@ -38,21 +38,23 @@ Promotion gate moves the patch to champion if it improves success rate.
 
 ## Commands
 
+The closed loop above is the intended product path. The commands below are
+the current verified simulation check. `rosclaw sandbox run --task pick_red_cube`
+has no registered executor and exits with `EXECUTOR_UNAVAILABLE`.
+
 ```bash
-# 1. Install and first boot
-curl -sSL https://rosclaw.io/get | bash
-rosclaw firstboot
+# 1. First boot in an offline workspace
+rosclaw firstboot --yes --profile offline --no-telemetry
 
 # 2. Link the robot body
 rosclaw body init --robot sim_ur5e
 
-# 3. Run the skill in simulation
-rosclaw sandbox run --robot sim_ur5e --world tabletop --task pick_red_cube
-
-# 4. Inspect the recorded episode
-rosclaw practice list
-rosclaw practice show <last-episode-id>
+# 3. Run the verified MuJoCo reach demo
+rosclaw demo run ur5e-reach
+rosclaw explain latest
 ```
+
+Expect `SIMULATION`, `COMPLETED`, and `TASK_VERIFIED` on the same receipt.
 
 ## What happens under the hood
 
@@ -60,7 +62,7 @@ rosclaw practice show <last-episode-id>
 2. **Capability Routing**: The Provider picks a `pick_red_cube` skill candidate and checks compatibility.
 3. **Sandbox Validation**: The trajectory is pre-played in MuJoCo against the e-URDF. If a collision is predicted, the action is blocked or modified.
 4. **Execution**: The validated trajectory is dispatched to the simulation.
-5. **Practice Capture**: The episode is recorded as MCAP + JSONL events.
+5. **Receipt**: `rosclaw explain latest` reads the simulation receipt. A practice session is recorded separately with `rosclaw practice start`.
 6. **Memory**: The failure or success pattern is indexed for recall.
 7. **How Intervention**: If the grasp slips, How returns an injection with a suggested force or approach adjustment.
 8. **Knowledge Compilation**: Know turns the episode into a TaskCard with constraints and evidence.

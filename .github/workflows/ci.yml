@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, develop, 'refactor/1.5', 'refactor/1.5-second-pass', 'refactor/1.5-convergence']
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, 'refactor/1.5', 'refactor/1.5-second-pass', 'refactor/1.5-convergence']
   workflow_dispatch:
     inputs:
       publish_testpypi:
@@ -369,11 +369,13 @@ jobs:
           --junitxml=ci-evidence/parallel.xml
 
       - uses: actions/cache@v4
+        if: success() || failure()
         with:
           path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
           key: pyseekdb-minilm-${{ hashFiles('src/rosclaw/embedding/minilm.sha256') }}
 
       - name: Verify pinned SeekDB embedding model
+        if: success() || failure()
         run: bash .github/fixtures/prepare-minilm.sh
 
       - name: Run resource-sensitive suite (serial — wall-clock and embedded engine)
