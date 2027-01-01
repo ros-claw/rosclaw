@@ -4757,6 +4757,10 @@ def _main() -> int:
     sandbox_parser = subparsers.add_parser("sandbox", help="Sandbox commands")
     sandbox_subparsers = sandbox_parser.add_subparsers(dest="sandbox_command")
     sandbox_subparsers.add_parser("list-worlds", help="List available sandbox worlds")
+    sandbox_subparsers.add_parser(
+        "validate-evidence",
+        help="Check a local recording, proof, trajectory, or numeric property",
+    )
     sandbox_verify_parser = sandbox_subparsers.add_parser(
         "verify", help="Run a deterministic MuJoCo sandbox verification case"
     )
