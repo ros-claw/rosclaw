@@ -98,6 +98,14 @@ jobs:
       - name: Lifecycle adversarial tests L1-L10 (real engines, scratch homes)
         run: pytest tests/integration/seekdb/test_lifecycle_identity.py -q -m integration
 
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
+          key: pyseekdb-minilm-${{ hashFiles('src/rosclaw/embedding/minilm.sha256') }}
+
+      - name: Verify pinned SeekDB embedding model
+        run: bash .github/fixtures/prepare-minilm.sh
+
       - name: Check SQL concurrency, scoped retrieval, replay and restore recovery
         env:
           ROSCLAW_TEST_SEEKDB_RESTORE_PORT: "2881"
@@ -116,14 +124,6 @@ jobs:
           python scripts/ci/verify_seekdb.py "$RUNNER_TEMP/exact-sql.xml"
           PYTHONPATH="$PWD/examples/rh56_rps/src${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
             examples/rh56_rps/tests/test_rosclaw_integration.py -q -o addopts=""
-
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/pyseekdb/onnx_models/all-MiniLM-L6-v2/onnx
-          key: pyseekdb-minilm-${{ hashFiles('src/rosclaw/embedding/minilm.sha256') }}
-
-      - name: Verify pinned SeekDB embedding model
-        run: bash .github/fixtures/prepare-minilm.sh
 
       - name: Verify native index diagnostics and fleet delivery on disposable databases
         env:

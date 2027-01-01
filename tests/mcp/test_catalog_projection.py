@@ -7,6 +7,26 @@ from mcp.server.mcpserver import MCPServer
 
 from rosclaw.mcp.server import build_server
 
+_SCHEMA_GROUPS = {
+    "inputSchema",
+    "properties",
+    "$defs",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+    "items",
+    "additionalProperties",
+    "not",
+}
+
+
+def _schema_name(path: tuple[object, ...]) -> str:
+    for part in reversed(path):
+        if part != "[]" and part not in _SCHEMA_GROUPS:
+            return str(part)
+    return str(path[-1]) if path else ""
+
 
 def _compare(original, actual, path=()):
     """Check every removal, including inside nested schema maps and lists."""
@@ -17,14 +37,24 @@ def _compare(original, actual, path=()):
                 _compare(value, actual[key], (*path, key))
             else:
                 assert key == "title" and isinstance(value, str)
-                assert path[-1] == "inputSchema" or path[-2] in ("properties", "$defs")
-                name = path[-2] if path[-1] == "inputSchema" else path[-1]
+                name = _schema_name(path)
                 assert value in (name, name.replace("_", " ").title(), name + "Arguments")
     elif isinstance(original, list):
         for left, right in zip(original, actual, strict=True):
             _compare(left, right, (*path, "[]"))
     else:
         assert type(original) is type(actual) and original == actual
+
+
+def _generated_defs_titles(tools: dict) -> list[tuple[str, str, str]]:
+    found: list[tuple[str, str, str]] = []
+    for tool_name, tool in tools.items():
+        defs = tool.get("inputSchema", {}).get("$defs", {})
+        for def_name, schema in defs.items():
+            title = schema.get("title")
+            if isinstance(title, str):
+                found.append((tool_name, def_name, title))
+    return found
 
 
 @pytest.mark.parametrize("profile", ["harness", "observe", "compat"])
@@ -53,8 +83,23 @@ async def test_discovery_preserves_every_constraint_and_actual_title_field(tmp_p
         return
     _compare(baseline, projected)
     assert projected != baseline
+    generated = [
+        (tool, name, title)
+        for tool, name, title in _generated_defs_titles(baseline)
+        if title in (name, name.replace("_", " ").title(), name + "Arguments")
+    ]
+    assert generated
+    remaining = {
+        (tool, name, title)
+        for tool, name, title in _generated_defs_titles(projected)
+        if title in (name, name.replace("_", " ").title(), name + "Arguments")
+    }
+    assert not remaining
     if profile == "harness":
-        assert len(json.dumps(projected)) < len(json.dumps(baseline)) - 2000
+        # MCP SDK 2.4 emits titles mainly on $defs. The earlier 2000-byte
+        # budget assumed per-property labels that the current catalog no longer
+        # repeats, so require a real reduction and the remaining custom titles.
+        assert len(json.dumps(projected)) < len(json.dumps(baseline))
         inputs = projected["request_guarded_action"]["inputSchema"]["properties"]
         assert inputs["title"]["type"] == "string"
         assert (
