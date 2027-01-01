@@ -483,6 +483,57 @@ def test_multi_device_comparison_preserves_distinct_named_records(repo):
     assert {r.memory_id for r in MemoryRetriever(repo).retrieve(query)} == {"first", "second"}
 
 
+def test_successful_intervention_remains_eligible_for_recovery_retrieval() -> None:
+    from rosclaw.memory.retrieval import QueryTerms
+
+    terms = QueryTerms("grasp slip golden_grasp recovery close fingers fully")
+    recovered = MemoryItem(
+        memory_type="intervention",
+        robot_id="golden_flywheel_bot",
+        title="how.recovery.applied (success)",
+        document=(
+            "Intervention how.recovery.applied executed with outcome success: "
+            '{"failure_signature": "grasp slip golden_grasp"}'
+        ),
+        outcome="success",
+        evidence_refs=["evt_recovery"],
+    )
+    failed_attempt = MemoryItem(
+        memory_type="intervention",
+        robot_id="golden_flywheel_bot",
+        title="how.recovery.applied (failure)",
+        document=(
+            "Intervention how.recovery.applied executed with outcome failure: "
+            '{"failure_signature": "grasp slip golden_grasp"}'
+        ),
+        outcome="failure",
+        evidence_refs=["evt_failed_recovery"],
+    )
+    unknown = MemoryItem(
+        memory_type="intervention",
+        robot_id="golden_flywheel_bot",
+        title="how.recovery.applied (unknown)",
+        document=(
+            "Intervention how.recovery.applied executed with outcome unknown: "
+            '{"failure_signature": "grasp slip golden_grasp"}'
+        ),
+        outcome="unknown",
+        evidence_refs=["evt_unknown"],
+    )
+    successful_failure = MemoryItem(
+        memory_type="failure",
+        robot_id="golden_flywheel_bot",
+        title="sim golden_grasp recovered",
+        document="grasp slip golden_grasp",
+        outcome="success",
+        evidence_refs=["evt_failure"],
+    )
+    assert terms.supports_intervention(recovered)
+    assert terms.supports_intervention(failed_attempt)
+    assert not terms.supports_intervention(unknown)
+    assert not terms.supports_intervention(successful_failure)
+
+
 def test_declared_history_excluded_only_from_filtered_search(repo):
     for key, body in (("prior", "旧文档：motor 30mV"), ("current", "motor 20mV")):
         repo.store(MemoryItem(

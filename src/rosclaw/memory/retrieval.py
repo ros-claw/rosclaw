@@ -424,9 +424,17 @@ class QueryTerms:
         self, item: MemoryItem, *, query: MemoryQuery | None = None
     ) -> bool:
         """A common body or generic failure word cannot establish the same fault."""
+        # Failure memories record the fault. Intervention memories record the
+        # recovery attempt, and distillation stores a successful recovery as
+        # outcome "success". HOW and the Golden Flywheel both need that record.
+        outcome_ok = (
+            item.outcome == "failure"
+            if item.memory_type == "failure"
+            else item.outcome in {"failure", "success"}
+        )
         if (
             item.memory_type not in {"failure", "intervention"}
-            or item.outcome != "failure"
+            or not outcome_ok
             or not SafetyRetrievalPolicy().has_evidence(item)
             or not _matches_identity(self.exact, item)
         ):
