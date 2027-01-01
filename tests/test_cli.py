@@ -502,6 +502,16 @@ class TestSandboxCommands:
         assert "mock" in captured.out
         assert code == 0
 
+    def test_sandbox_help_lists_validate_evidence(self, capsys):
+        from rosclaw.cli import main
+
+        sys.argv = ["rosclaw", "sandbox", "--help"]
+        with pytest.raises(SystemExit) as exited:
+            main()
+        captured = capsys.readouterr()
+        assert exited.value.code == 0
+        assert "validate-evidence" in captured.out
+
     def test_sandbox_validate_found(self, capsys):
         from rosclaw.cli import main
 
