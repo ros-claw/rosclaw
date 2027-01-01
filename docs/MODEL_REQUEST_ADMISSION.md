@@ -1,5 +1,9 @@
 # Native model-request admission
 
+> **1.5 status.** Native Agent and `rosclaw chat` are retired. See
+> [ADR-0024](adr/0024-native-retirement.md). Current hosts own model
+> requests. The notes below describe the retired Native runtime.
+
 Set `ROSCLAW_NATIVE_MODEL_REQUEST_ADMISSION` for a single `rosclaw chat` invocation to enable a local request allowance in Native Pi.
 
 ```sh
