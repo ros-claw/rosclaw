@@ -142,4 +142,6 @@ See [docs/hub/README.md](docs/hub/README.md) for the full Hub documentation and 
 - Explore `rosclaw sandbox --help` for simulation options.
 - Check `rosclaw doctor --full` for optional capability gaps.
 - Browse [docs/hub/](docs/hub/) for the asset distribution workflow.
-- Publish your first asset with `rosclaw hub publish --dry-run`.
+- Dry-run a signed publish with the Hub fixture key:
+  `rosclaw hub publish tests/fixtures/hub_assets/skill_valid --dry-run --sign --signing-key tests/fixtures/hub_keys/fixture-private.pem --signing-key-id rosclaw-hub-fixture-v1`.
+  `rosclaw hub publish` requires an asset directory. A signed publish also needs a PKCS8 PEM key.
